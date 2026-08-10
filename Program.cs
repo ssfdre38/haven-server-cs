@@ -96,6 +96,7 @@ public class Program
         {
             var requestedPort = builder.Configuration.GetValue("Port", 18799);
             var port = FindAvailablePort(requestedPort);
+            builder.Configuration["Port"] = port.ToString();
 
             if (port != requestedPort)
             {
@@ -654,18 +655,39 @@ public class Program
         return null;
     }
 
+    public static bool IsPortAvailable(int port)
+    {
+        try
+        {
+            // 1. Query OS kernel active TCP listener table
+            var globalProps = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties();
+            var tcpListeners = globalProps.GetActiveTcpListeners();
+            if (Array.Exists(tcpListeners, endpoint => endpoint.Port == port))
+            {
+                return false;
+            }
+
+            // 2. Test binding an exclusive socket
+            using var socket = new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetwork,
+                System.Net.Sockets.SocketType.Stream,
+                System.Net.Sockets.ProtocolType.Tcp);
+            socket.ExclusiveAddressUse = true;
+            socket.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Any, port));
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static int FindAvailablePort(int startingPort)
     {
-        for (int port = startingPort; port < startingPort + 20; port++)
+        for (int port = startingPort; port < startingPort + 30; port++)
         {
-            try
-            {
-                using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Any, port);
-                listener.Start();
-                listener.Stop();
-                return port;
-            }
-            catch { }
+            if (IsPortAvailable(port)) return port;
         }
         return startingPort;
     }
