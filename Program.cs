@@ -94,7 +94,15 @@ public class Program
         // Configure Kestrel based on network settings in configuration
         builder.WebHost.ConfigureKestrel(options =>
         {
-            var port = builder.Configuration.GetValue("Port", 18799);
+            var requestedPort = builder.Configuration.GetValue("Port", 18799);
+            var port = FindAvailablePort(requestedPort);
+
+            if (port != requestedPort)
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine($"[startup] Notice: Port {requestedPort} is in use by another process. Auto-binding to available port {port}.");
+                Console.ResetColor();
+            }
             
             var bindInterface = builder.Configuration["BindInterface"]?.Trim();
             if (!string.IsNullOrEmpty(bindInterface))
@@ -644,5 +652,21 @@ public class Program
         }
         catch { }
         return null;
+    }
+
+    public static int FindAvailablePort(int startingPort)
+    {
+        for (int port = startingPort; port < startingPort + 20; port++)
+        {
+            try
+            {
+                using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Any, port);
+                listener.Start();
+                listener.Stop();
+                return port;
+            }
+            catch { }
+        }
+        return startingPort;
     }
 }
