@@ -820,8 +820,8 @@ public class AdminController : ControllerBase
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "[backend-test] Connection test failed for backend {Id}", id);
-            return Ok(new { ok = false, error = "Backend connection failed — check URL and API key." });
+            _log.LogWarning("[backend-test] Connection test failed for backend {Id}: {Message}", id, ex.Message);
+            return Ok(new { ok = false, error = $"Backend connection failed: {ex.Message}" });
         }
     }
 
