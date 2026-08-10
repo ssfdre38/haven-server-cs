@@ -134,22 +134,37 @@ public class HardwareProfiler
         Console.WriteLine($"[profiler] System profiled: {profile.CpuCores} CPU Cores, {profile.TotalRamGb:F1} GB RAM, CUDA GPU: {(profile.HasCuda ? "DETECTED" : "NOT DETECTED")}");
         Console.WriteLine($"[profiler] Recommended model size: {profile.RecommendedModelSize}, Threads: {profile.OptimalThreads}, GPU Layers: {profile.GpuLayers}");
 
-        // 2. Scan for local GGUF models in ./models
-        var modelsDir = Path.Combine(AppContext.BaseDirectory, "models");
-        if (!Directory.Exists(modelsDir))
+        // 2. Scan for local GGUF models in ./models, user home, and gemma4-turbo-family
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var searchDirs = new[]
         {
-            Directory.CreateDirectory(modelsDir);
+            Path.Combine(AppContext.BaseDirectory, "models"),
+            Path.Combine(userProfile, "gemma4-turbo-family"),
+            Path.Combine(userProfile, "models"),
+            Path.Combine(userProfile, ".ollama", "models"),
+            "./models",
+            "."
+        };
+
+        string? modelPath = null;
+        foreach (var dir in searchDirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            var ggufFiles = Directory.GetFiles(dir, "*.gguf");
+            if (ggufFiles.Length > 0)
+            {
+                modelPath = ggufFiles[0];
+                break;
+            }
         }
 
-        var ggufFiles = Directory.GetFiles(modelsDir, "*.gguf");
-        if (ggufFiles.Length == 0)
+        if (string.IsNullOrEmpty(modelPath))
         {
-            Console.WriteLine($"[profiler] No local GGUF models found in '{modelsDir}'. Local server will not auto-start.");
+            Console.WriteLine($"[profiler] No local GGUF models found in search directories. Local server will not auto-start.");
             return;
         }
 
-        var modelPath = ggufFiles[0]; // Auto-pick the first model
-        Console.WriteLine($"[profiler] Found local model: {Path.GetFileName(modelPath)}");
+        Console.WriteLine($"[profiler] Found local GGUF model: {Path.GetFileName(modelPath)} ({modelPath})");
 
         // 3. Locate llama-server executable
         var exeName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "llama-server.exe" : "llama-server";
@@ -157,7 +172,7 @@ public class HardwareProfiler
 
         if (string.IsNullOrEmpty(exePath))
         {
-            Console.WriteLine("[profiler] Warning: 'llama-server' executable not found in ./bin or system PATH. Cannot auto-start local backend.");
+            Console.WriteLine("[profiler] Warning: 'llama-server' executable not found in system search paths. Cannot auto-start local backend.");
             return;
         }
 
@@ -205,13 +220,20 @@ public class HardwareProfiler
 
     private string? FindExecutable(string name)
     {
-        // Check base directory
-        var localPath = Path.Combine(AppContext.BaseDirectory, name);
-        if (File.Exists(localPath)) return localPath;
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var candidates = new[]
+        {
+            Path.Combine(localAppData, @"Programs\Ollama\lib\ollama", name),
+            Path.Combine(AppContext.BaseDirectory, name),
+            Path.Combine(AppContext.BaseDirectory, "bin", name),
+            Path.Combine("./bin", name),
+            Path.Combine("./", name)
+        };
 
-        // Check ./bin directory
-        var binPath = Path.Combine(AppContext.BaseDirectory, "bin", name);
-        if (File.Exists(binPath)) return binPath;
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate)) return candidate;
+        }
 
         // Check system PATH
         var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
