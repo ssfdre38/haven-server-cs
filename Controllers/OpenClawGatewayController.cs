@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using AshServer.AI;
 using AshServer.Chat;
@@ -50,6 +51,7 @@ public class OpenClawGatewayController : ControllerBase
         _mcp = mcp;
     }
 
+    [AllowAnonymous]
     [HttpGet("health")]
     [HttpGet("status")]
     public IActionResult GetStatus()
@@ -65,6 +67,7 @@ public class OpenClawGatewayController : ControllerBase
         });
     }
 
+    [AllowAnonymous]
     [HttpGet("models")]
     public IActionResult GetModels()
     {
