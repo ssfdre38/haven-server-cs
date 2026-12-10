@@ -40,8 +40,8 @@ fi
 if is_up "http://127.0.0.1:$LLM_PORT/health"; then
     ok "haven-cpp already online at http://127.0.0.1:$LLM_PORT"
 elif command -v haven-server >/dev/null 2>&1; then
-    info "Starting haven-server on port $LLM_PORT..."
-    nohup haven-server --host 127.0.0.1 --port "$LLM_PORT" >/tmp/haven-cpp.log 2>&1 &
+    info "Starting haven-server on port $LLM_PORT (shared HMB: $HMB_VAULT)..."
+    nohup haven-server --host 127.0.0.1 --port "$LLM_PORT" --hmb "$HMB_VAULT" >/tmp/haven-cpp.log 2>&1 &
 else
     warn "haven-server binary not found in PATH."
 fi

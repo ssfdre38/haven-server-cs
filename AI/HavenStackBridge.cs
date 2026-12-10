@@ -243,11 +243,28 @@ public class HavenHmbService
 
     public string BaseUrl => _profiler.ActiveLlmUrl.TrimEnd('/');
 
+    private HttpRequestMessage CreateReq(HttpMethod method, string path, HttpContent? content = null)
+    {
+        var req = new HttpRequestMessage(method, $"{BaseUrl}{path}") { Content = content };
+        if (!string.IsNullOrEmpty(_profiler.InternalApiKey))
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _profiler.InternalApiKey);
+        return req;
+    }
+
+    public async Task<(int StatusCode, string RawJson)> LoadLlmModelAsync(string model, CancellationToken ct = default)
+    {
+        var payload = JsonSerializer.Serialize(new { model });
+        using var req = CreateReq(HttpMethod.Post, "/v1/models/load", new StringContent(payload, Encoding.UTF8, "application/json"));
+        using var resp = await Http.SendAsync(req, ct);
+        return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync(ct));
+    }
+
     public async Task<JsonElement?> GetStatsAsync(CancellationToken ct = default)
     {
         try
         {
-            using var resp = await Http.GetAsync($"{BaseUrl}/api/memories/stats", ct);
+            using var req = CreateReq(HttpMethod.Get, "/api/memories/stats");
+            using var resp = await Http.SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode) return null;
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
             return doc.RootElement.Clone();
@@ -261,7 +278,8 @@ public class HavenHmbService
     public async Task<(int StatusCode, string RawJson)> SearchRawAsync(string query, CancellationToken ct = default)
     {
         var q = Uri.EscapeDataString(query ?? "");
-        using var resp = await Http.GetAsync($"{BaseUrl}/api/memories/search?q={q}", ct);
+        using var req = CreateReq(HttpMethod.Get, $"/api/memories/search?q={q}");
+        using var resp = await Http.SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
         return ((int)resp.StatusCode, body);
     }
@@ -278,8 +296,8 @@ public class HavenHmbService
             content = content.Trim(),
             category = string.IsNullOrWhiteSpace(category) ? "EPISODIC" : category.Trim().ToUpperInvariant()
         });
-        using var reqContent = new StringContent(payload, Encoding.UTF8, "application/json");
-        using var resp = await Http.PostAsync($"{BaseUrl}/api/memories", reqContent, ct);
+        using var req = CreateReq(HttpMethod.Post, "/api/memories", new StringContent(payload, Encoding.UTF8, "application/json"));
+        using var resp = await Http.SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
         return ((int)resp.StatusCode, body);
     }

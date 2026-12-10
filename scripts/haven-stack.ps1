@@ -124,8 +124,10 @@ Write-Host "==================================================================" 
 if (Test-HttpHealth "http://127.0.0.1:$LlmPort/health") {
     Ok "haven-cpp already online at http://127.0.0.1:$LlmPort"
 } elseif ($HavenCppExe) {
-    Info "Launching haven-cpp ($HavenCppExe) on port $LlmPort..."
-    Start-Process -FilePath $HavenCppExe -ArgumentList "--host 127.0.0.1 --port $LlmPort" -WorkingDirectory (Split-Path -Parent $HavenCppExe) -WindowStyle Hidden
+    $llmArgs = "--host 127.0.0.1 --port $LlmPort"
+    if ($HmbVault) { $llmArgs += " --hmb `"$HmbVault`"" }
+    Info "Launching haven-cpp ($HavenCppExe) on port $LlmPort (shared HMB: $HmbVault)..."
+    Start-Process -FilePath $HavenCppExe -ArgumentList $llmArgs -WorkingDirectory (Split-Path -Parent $HavenCppExe) -WindowStyle Hidden
 } else {
     Warn "haven-server.exe not found. Build C:\Users\admin\source\haven-cpp or place it in .\bin\"
 }

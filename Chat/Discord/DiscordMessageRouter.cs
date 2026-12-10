@@ -24,12 +24,16 @@ public class DiscordMessageRouter
     private readonly IConfiguration    _config;
     private readonly PluginManager     _plugins;
     private readonly McpManager        _mcp;
+    private readonly RagService?       _rag;
+    private readonly HavenDiffusionService? _diffusion;
+    private readonly HavenHmbService?       _hmb;
 
     // In-memory conversation history cache: conversationId → messages
     private readonly ConcurrentDictionary<string, List<ChatMessage>> _cache = new();
 
     public DiscordMessageRouter(Database db, BackendManager backends, PersonalityLoader personality,
-        IConfiguration config, PluginManager plugins, McpManager mcp)
+        IConfiguration config, PluginManager plugins, McpManager mcp,
+        RagService? rag = null, HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null)
     {
         _db          = db;
         _backends    = backends;
@@ -37,6 +41,9 @@ public class DiscordMessageRouter
         _config      = config;
         _plugins     = plugins;
         _mcp         = mcp;
+        _rag         = rag;
+        _diffusion   = diffusion;
+        _hmb         = hmb;
     }
 
     /// <summary>
@@ -100,7 +107,7 @@ public class DiscordMessageRouter
             if (useAgent)
             {
                 var (backend, modelName) = await _backends.Resolve(modelId);
-                var runner = new AgentRunner(backend, modelName, _plugins, _mcp, maxIterations: maxTurns);
+                var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, maxIterations: maxTurns, diffusion: _diffusion, hmb: _hmb);
                 await foreach (var evt in runner.Run(aiMessages).WithCancellation(ct))
                 {
                     switch (evt.Type)

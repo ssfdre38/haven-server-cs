@@ -23,6 +23,7 @@
     "LlmUrl": "http://127.0.0.1:11436",
     "DiffusionUrl": "http://127.0.0.1:1235",
     "DiffusionPort": 1235,
+    "InternalApiKey": "",
     "HmbVaultPath": "",
     "ModelsDir": "",
     "DiffusionModelsDir": "",

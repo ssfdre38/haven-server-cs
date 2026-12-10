@@ -39,6 +39,7 @@ public class HardwareProfiler
     public string ActiveDiffusionUrl { get; private set; } = $"http://127.0.0.1:{DefaultDiffusionPort}";
     public string ActiveDiffusionEngine { get; private set; } = "offline";
     public string SharedHmbVaultPath { get; private set; } = "";
+    public string? InternalApiKey => _config["HavenStack:InternalApiKey"]?.Trim() is { Length: > 0 } k ? k : null;
 
     public HardwareProfiler(Database db, IConfiguration config, BackendManager? backends = null)
     {
@@ -180,9 +181,11 @@ public class HardwareProfiler
         {
             var args = $"--host 127.0.0.1 --port {port}";
             if (!string.IsNullOrEmpty(modelPath)) args += $" --model \"{modelPath}\"";
+            if (!string.IsNullOrEmpty(SharedHmbVaultPath)) args += $" --hmb \"{SharedHmbVaultPath}\"";
+            if (!string.IsNullOrEmpty(InternalApiKey)) args += $" --api-key \"{InternalApiKey}\"";
             if (profile.HasCuda) args += " --gpu";
 
-            Console.WriteLine($"[haven-stack] Spawning Haven C++ LLM runtime: {havenExe} {args}");
+            Console.WriteLine($"[haven-stack] Spawning Haven C++ LLM runtime: {havenExe} --host 127.0.0.1 --port {port} ...");
             if (TrySpawnProcess(havenExe, args, Path.GetDirectoryName(havenExe), out _llmProcess))
             {
                 ActiveLlmEngine = "haven-cpp";
@@ -319,7 +322,7 @@ public class HardwareProfiler
         var existing = backends.FirstOrDefault(b => NormalizeLocalUrl(b.BaseUrl).Equals(normalized, StringComparison.OrdinalIgnoreCase));
         if (existing == null)
         {
-            await _db.CreateBackend(name, type, baseUrl.TrimEnd('/'), null);
+            await _db.CreateBackend(name, type, baseUrl.TrimEnd('/'), InternalApiKey);
             _backends?.Invalidate();
             Console.WriteLine($"[haven-stack] Registered '{name}' ({type}) at {baseUrl.TrimEnd('/')} in database.");
         }

@@ -164,6 +164,28 @@ public class HavenStackController : ControllerBase
         }
     }
 
+    // ── Live haven-cpp Model Hot-Swap ────────────────────────────────────────
+
+    public record LoadLlmModelRequest(string Model);
+
+    [Authorize]
+    [HttpPost("llm/load")]
+    public async Task<IActionResult> LoadLlmModel([FromBody] LoadLlmModelRequest req, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(req.Model))
+            return BadRequest(new { ok = false, error = "Field 'model' is required." });
+
+        try
+        {
+            var (status, raw) = await _hmb.LoadLlmModelAsync(req.Model, ct);
+            return new ContentResult { StatusCode = status, Content = raw, ContentType = "application/json" };
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(503, new { ok = false, error = $"haven-cpp unreachable at {_hmb.BaseUrl}: {ex.Message}" });
+        }
+    }
+
     // ── Shared 64-bit HMB Vault Routes ────────────────────────────────────────
 
     [AllowAnonymous]

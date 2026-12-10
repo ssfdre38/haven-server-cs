@@ -49,7 +49,7 @@ public class OllamaBackend : IAiBackend
             .ToList();
     }
 
-    public async IAsyncEnumerable<string> StreamChat(
+    public virtual async IAsyncEnumerable<string> StreamChat(
         string model, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
@@ -94,7 +94,7 @@ public class OllamaBackend : IAiBackend
         }
     }
 
-    public async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
+    public virtual async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
     {
         var payload = JsonSerializer.Serialize(new
         {
@@ -116,9 +116,9 @@ public class OllamaBackend : IAiBackend
 
 public class OpenAiCompatBackend : IAiBackend
 {
-    private readonly string _baseUrl;
-    private readonly string _apiKey;
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
+    protected readonly string _baseUrl;
+    protected readonly string _apiKey;
+    protected static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     public OpenAiCompatBackend(string baseUrl, string? apiKey)
     {
@@ -126,7 +126,7 @@ public class OpenAiCompatBackend : IAiBackend
         _apiKey = apiKey ?? "none";
     }
 
-    public async Task<List<string>> ListModels()
+    public virtual async Task<List<string>> ListModels()
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
         if (_apiKey != "none") req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
@@ -182,7 +182,7 @@ public class OpenAiCompatBackend : IAiBackend
         return result;
     }
 
-    public async IAsyncEnumerable<string> StreamChat(
+    public virtual async IAsyncEnumerable<string> StreamChat(
         string model, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
@@ -236,7 +236,7 @@ public class OpenAiCompatBackend : IAiBackend
         }
     }
 
-    public async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
+    public virtual async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
     {
         var payload = JsonSerializer.Serialize(new
         {
@@ -258,6 +258,116 @@ public class OpenAiCompatBackend : IAiBackend
         var jsonStr = await resp.Content.ReadAsStringAsync(ct);
         using var doc = JsonDocument.Parse(jsonStr);
         return doc.RootElement.GetProperty("choices")[0].GetProperty("message").Clone();
+    }
+}
+
+// ── Sovereign Haven C++ backend (OpenAI + Vision + Live Model Hot-Swap) ───────
+
+public class HavenCppBackend : OpenAiCompatBackend
+{
+    private readonly SemaphoreSlim _swapLock = new(1, 1);
+    private volatile string? _activeModel;
+
+    public HavenCppBackend(string baseUrl, string? apiKey) : base(baseUrl, apiKey) { }
+
+    public string? ActiveModel => _activeModel;
+
+    public override async Task<List<string>> ListModels()
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
+        if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        using var resp = await Http.SendAsync(req);
+        resp.EnsureSuccessStatusCode();
+        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            return new List<string>();
+
+        var models = new List<string>();
+        foreach (var item in data.EnumerateArray())
+        {
+            if (!item.TryGetProperty("id", out var idEl)) continue;
+            var id = idEl.GetString();
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            models.Add(id);
+            if (item.TryGetProperty("active", out var actEl) && actEl.ValueKind == JsonValueKind.True)
+                _activeModel = id;
+        }
+        return models;
+    }
+
+    public async Task<(bool Ok, string Message)> LoadModelAsync(string model, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(model) || model.Equals("default", StringComparison.OrdinalIgnoreCase))
+            return (true, _activeModel ?? "default");
+
+        await _swapLock.WaitAsync(ct);
+        try
+        {
+            if (string.Equals(_activeModel, model, StringComparison.OrdinalIgnoreCase))
+                return (true, _activeModel!);
+
+            var payload = JsonSerializer.Serialize(new { model });
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/models/load")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+
+            using var resp = await Http.SendAsync(req, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            if (resp.IsSuccessStatusCode)
+            {
+                _activeModel = model;
+                Console.WriteLine($"[haven-cpp] Hot-swapped active model -> {model}");
+                return (true, body);
+            }
+            return (false, body);
+        }
+        finally
+        {
+            _swapLock.Release();
+        }
+    }
+
+    public override async IAsyncEnumerable<string> StreamChat(
+        string model, List<ChatMessage> messages,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        if (!string.IsNullOrWhiteSpace(model) && !model.Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            // Refresh active model once if unknown
+            if (_activeModel == null)
+            {
+                try { await ListModels(); } catch { }
+            }
+            if (!string.Equals(_activeModel, model, StringComparison.OrdinalIgnoreCase))
+            {
+                try { await LoadModelAsync(model, ct); }
+                catch (Exception ex) { Console.Error.WriteLine($"[haven-cpp] Hot-swap warning for '{model}': {ex.Message}"); }
+            }
+        }
+
+        await foreach (var tok in base.StreamChat(model, messages, ct))
+            yield return tok;
+    }
+
+    public override async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
+    {
+        if (!string.IsNullOrWhiteSpace(model) && !model.Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_activeModel == null)
+            {
+                try { await ListModels(); } catch { }
+            }
+            if (!string.Equals(_activeModel, model, StringComparison.OrdinalIgnoreCase))
+            {
+                try { await LoadModelAsync(model, ct); }
+                catch (Exception ex) { Console.Error.WriteLine($"[haven-cpp] Hot-swap warning for '{model}': {ex.Message}"); }
+            }
+        }
+        return await base.ChatWithTools(model, messages, tools, ct);
     }
 }
 
@@ -290,7 +400,7 @@ public class AnthropicBackend : IAiBackend
             .ToList();
     }
 
-    public async IAsyncEnumerable<string> StreamChat(
+    public virtual async IAsyncEnumerable<string> StreamChat(
         string model, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
@@ -438,7 +548,7 @@ public class GeminiBackend : IAiBackend
             .ToList();
     }
 
-    public async IAsyncEnumerable<string> StreamChat(
+    public virtual async IAsyncEnumerable<string> StreamChat(
         string model, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
@@ -494,7 +604,7 @@ public class GeminiBackend : IAiBackend
         }
     }
 
-    public async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
+    public virtual async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
     {
         var systemMsg = messages.FirstOrDefault(m => m.Role == "system");
         var contents = new List<object>();
@@ -668,10 +778,11 @@ public class BackendManager
 
     internal static IAiBackend MakeBackend(AiBackend row, GoogleOAuthService? oauth = null) => row.Type switch
     {
-        "openai" or "openai_compat" or "haven_cpp" or "haven" => new OpenAiCompatBackend(row.BaseUrl, row.ApiKey),
-        "anthropic"                                           => new AnthropicBackend(row.BaseUrl, row.ApiKey),
-        "gemini" or "gemini_oauth"                            => new GeminiBackend(row.BaseUrl, row.ApiKey, row.Type, oauth),
-        _                                                     => new OllamaBackend(row.BaseUrl)
+        "haven_cpp" or "haven"         => new HavenCppBackend(row.BaseUrl, row.ApiKey),
+        "openai" or "openai_compat"    => new OpenAiCompatBackend(row.BaseUrl, row.ApiKey),
+        "anthropic"                    => new AnthropicBackend(row.BaseUrl, row.ApiKey),
+        "gemini" or "gemini_oauth"     => new GeminiBackend(row.BaseUrl, row.ApiKey, row.Type, oauth),
+        _                              => new OllamaBackend(row.BaseUrl)
     };
 
     public static string MakeModelId(int backendId, string modelName) => $"{backendId}:{modelName}";
@@ -768,7 +879,7 @@ public class BackendManager
             "No AI backends are configured. Add a backend via the admin panel (/admin/backends).");
     }
 
-    public async IAsyncEnumerable<string> StreamChat(
+    public virtual async IAsyncEnumerable<string> StreamChat(
         string modelId, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
     {

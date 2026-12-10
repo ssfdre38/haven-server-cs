@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Ash Chat</title>
+<title>Haven Chat — Sovereign Local AI</title>
 <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
 <link rel="apple-touch-icon" href="/static/icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -396,6 +396,9 @@
         <div class="header-subtitle" id="chat-model-label">Select a model</div>
       </div>
       <div class="header-actions">
+        <button class="icon-btn" onclick="openDiffusionStudio()" title="Open Haven Diffusion Image Studio" style="border-color:rgba(167,139,250,0.4);color:var(--accent);">
+          🎨 Image Studio
+        </button>
         <div class="export-dropdown" id="export-dropdown" style="display:none">
           <button class="icon-btn" onclick="toggleExportMenu(event)" title="Export conversation">
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 1v8M4 6l3 3 3-3M2 10v2h10v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -422,8 +425,8 @@
           <div class="welcome-sub">Your local AI assistant. Ask me anything — I'm running entirely on your machine.</div>
           <div class="welcome-chips">
             <div class="chip" onclick="quickPrompt('Explain how transformers work')">Explain transformers</div>
+            <div class="chip" onclick="quickPrompt('/imagine minimal glowing cyan hexagon emblem on dark obsidian background')">🎨 /imagine artwork</div>
             <div class="chip" onclick="quickPrompt('Write a Python function to sort a list of dicts')">Python code</div>
-            <div class="chip" onclick="quickPrompt('What\\'s the difference between async and sync?')">Async vs sync</div>
             <div class="chip" onclick="quickPrompt('Help me debug this error:')">Debug an error</div>
           </div>
         </div>
@@ -445,7 +448,7 @@
           </button>
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div class="input-hint">Press <kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for new line</div>
+          <div class="input-hint">Press <kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> new line · Type <code>/imagine prompt</code> for Haven Diffusion</div>
           <div class="agent-toggle">
             <label for="agent-mode-toggle">
               <input type="checkbox" id="agent-mode-toggle" onchange="onAgentModeChange()">
@@ -458,6 +461,62 @@
   </main>
 </div>
 <button id="scroll-btn" onclick="scrollBottom()" title="Scroll to bottom"><svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2 4l5 5 5-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+
+<!-- Haven Diffusion Image Studio Modal -->
+<div class="modal-overlay" id="diffusion-modal" style="display:none" onclick="if(event.target===this)closeDiffusionStudio()">
+  <div class="modal" style="max-width:680px;width:94vw;max-height:90vh;overflow-y:auto;">
+    <div class="modal-header">
+      <span class="modal-title">🎨 Haven Diffusion Image Studio</span>
+      <button class="modal-close" onclick="closeDiffusionStudio()">×</button>
+    </div>
+    <div style="padding:16px 20px;display:flex;flex-direction:column;gap:12px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div>
+          <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">Checkpoint Model</label>
+          <select id="diff-model" class="model-select"><option value="">Default loaded checkpoint</option></select>
+        </div>
+        <div>
+          <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">LoRA Overlay (Optional)</label>
+          <select id="diff-lora" class="model-select"><option value="">None</option></select>
+        </div>
+      </div>
+      <div>
+        <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">Prompt</label>
+        <textarea id="diff-prompt" rows="3" style="width:100%;background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:10px;font-family:inherit;font-size:13px;resize:vertical;" placeholder="Describe the image to generate locally via haven-diffusion…"></textarea>
+      </div>
+      <div>
+        <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">Negative Prompt (Optional)</label>
+        <input id="diff-neg" type="text" style="width:100%;background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px;font-family:inherit;font-size:13px;" placeholder="blurry, distorted, low quality">
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;">
+        <div>
+          <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">Size</label>
+          <select id="diff-size" class="model-select">
+            <option value="512x512" selected>512 × 512</option>
+            <option value="768x512">768 × 512 (Landscape)</option>
+            <option value="512x768">512 × 768 (Portrait)</option>
+            <option value="1024x1024">1024 × 1024 (SDXL/FLUX)</option>
+          </select>
+        </div>
+        <div>
+          <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">Steps</label>
+          <input id="diff-steps" type="number" min="1" max="50" value="8" style="width:100%;background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:7px 10px;font-size:13px;">
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+          <button id="diff-gen-btn" class="new-chat-btn" style="margin-top:0;justify-content:center;font-weight:600;" onclick="runDiffusionStudio()">✨ Generate</button>
+        </div>
+      </div>
+      <div id="diff-status" style="font-size:12px;color:var(--text-muted);"></div>
+      <div id="diff-preview-wrap" style="display:none;text-align:center;background:#0a0a0e;border:1px solid var(--border);border-radius:12px;padding:12px;">
+        <img id="diff-preview-img" style="max-width:100%;max-height:420px;border-radius:8px;cursor:zoom-in;" onclick="viewImageFull(this)">
+        <div style="margin-top:10px;display:flex;gap:8px;justify-content:center;">
+          <a id="diff-download-link" class="icon-btn" download="haven_gen.png">⬇ Download PNG</a>
+          <button class="icon-btn" onclick="sendStudioImageToChat()">💬 Post to Chat</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- Settings Modal -->
 <div class="modal-overlay" id="settings-modal" style="display:none" onclick="closeSettingsOnBg(event)">
@@ -922,6 +981,14 @@ function buildFileContext(attachments) {
 function sendMessage() {
   const field = document.getElementById('input-field');
   const text = field.value.trim();
+  if (text.toLowerCase().startsWith('/imagine ') && !isStreaming) {
+    const imgPrompt = text.slice(9).trim();
+    if (imgPrompt) {
+      field.value = ''; autoResize(field); updateSendBtn();
+      runInlineImagine(imgPrompt);
+      return;
+    }
+  }
   if ((!text && pendingAttachments.length === 0) || isStreaming || !ws || ws.readyState !== WebSocket.OPEN) return;
   hideWelcome();
 
@@ -981,9 +1048,10 @@ function appendMessage(role, content, streaming, images, timestamp) {
 
   let imagesHtml = '';
   if (images && images.length > 0) {
-    imagesHtml = `<div class="msg-images">${images.map(b64 =>
-      `<img class="msg-image" src="data:image/jpeg;base64,${b64}" onclick="viewImageFull(this)">`
-    ).join('')}</div>`;
+    imagesHtml = `<div class="msg-images">${images.map(b64 => {
+      const mime = b64.startsWith('iVBOR') ? 'image/png' : (b64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg');
+      return `<img class="msg-image" src="data:${mime};base64,${b64}" onclick="viewImageFull(this)">`;
+    }).join('')}</div>`;
   }
 
   const copyId = 'copy-' + Math.random().toString(36).slice(2, 8);
@@ -1039,11 +1107,28 @@ function renderMarkdown(el, text) {
   el.querySelectorAll('pre code').forEach(block => {
     try { Prism.highlightElement(block); } catch {}
   });
+  // Hydrate authenticated Haven Diffusion gallery images inline
+  el.querySelectorAll('img[data-haven-gallery]').forEach(async img => {
+    const src = img.getAttribute('data-haven-gallery');
+    if (!src) return;
+    try {
+      const r = await fetch(src, { headers: token ? { Authorization: 'Bearer ' + token } : {} });
+      if (r.ok) {
+        const blob = await r.blob();
+        img.src = URL.createObjectURL(blob);
+      }
+    } catch {}
+  });
   scrollBottom();
 }
 
 function parseMarkdown(text) {
   let html = escHtml(text);
+
+  // Inline Haven Diffusion gallery markdown images: ![alt](/api/diffusion/gallery/...)
+  html = html.replace(/!\[([^\]]*)\]\((\/api\/diffusion\/gallery\/[A-Za-z0-9._%-]+)\)/g, (_, alt, url) =>
+    `<div style="margin:8px 0;"><img class="msg-image" alt="${alt}" data-haven-gallery="${url}" style="max-width:420px;border-radius:10px;cursor:zoom-in;" onclick="viewImageFull(this)"></div>`
+  );
 
   // Code blocks (``` lang \n code ```)
   html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
@@ -1528,6 +1613,107 @@ function copyPairingCode() {
   if (!pairingCode) return;
   navigator.clipboard.writeText(pairingCode);
   toast('Pairing code copied to clipboard!', 'success');
+}
+
+// ── Haven Diffusion Native Image Studio & /imagine ────────────────────────
+let lastStudioImage = null;
+
+async function openDiffusionStudio() {
+  document.getElementById('diffusion-modal').style.display = 'flex';
+  const statusEl = document.getElementById('diff-status');
+  statusEl.textContent = 'Querying live haven-diffusion checkpoints & LoRAs…';
+  try {
+    const [mRes, lRes] = await Promise.all([
+      fetch('/api/diffusion/models'),
+      fetch('/api/diffusion/loras')
+    ]);
+    const mData = await mRes.json();
+    const lData = await lRes.json();
+    const mSel = document.getElementById('diff-model');
+    const lSel = document.getElementById('diff-lora');
+    mSel.innerHTML = '<option value="">Default loaded checkpoint</option>' +
+      (mData.models || []).map(m => `<option value="${escHtml(m)}">${escHtml(m)}</option>`).join('');
+    lSel.innerHTML = '<option value="">None</option>' +
+      (lData.loras || []).map(l => `<option value="${escHtml(l)}">${escHtml(l)}</option>`).join('');
+    statusEl.textContent = `Connected · ${(mData.models || []).length} checkpoint(s), ${(lData.loras || []).length} LoRA(s) ready.`;
+  } catch (e) {
+    statusEl.textContent = 'Haven Diffusion offline — start haven-diff-server or run haven-stack.ps1.';
+  }
+}
+
+function closeDiffusionStudio() {
+  document.getElementById('diffusion-modal').style.display = 'none';
+}
+
+async function runDiffusionStudio() {
+  const prompt = document.getElementById('diff-prompt').value.trim();
+  if (!prompt) { toast('Enter a prompt first', 'error'); return; }
+  const btn = document.getElementById('diff-gen-btn');
+  const statusEl = document.getElementById('diff-status');
+  const [w, h] = (document.getElementById('diff-size').value || '512x512').split('x').map(Number);
+  const steps = parseInt(document.getElementById('diff-steps').value, 10) || 8;
+  const model = document.getElementById('diff-model').value;
+  const lora = document.getElementById('diff-lora').value;
+  const neg = document.getElementById('diff-neg').value.trim();
+
+  const body = { prompt, width: w, height: h, steps };
+  if (neg) body.negative_prompt = neg;
+  if (model) body.model = model;
+  if (lora) body.loras = [{ name: lora, weight: 0.85 }];
+
+  btn.disabled = true;
+  statusEl.textContent = `Generating ${w}×${h} (${steps} steps) locally on haven-diffusion…`;
+  try {
+    const res = await fetch('/api/diffusion/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const b64 = data.data?.[0]?.b64_json;
+    if (!b64) throw new Error('No image returned');
+    const dataUrl = 'data:image/png;base64,' + b64;
+    lastStudioImage = { prompt, b64, dataUrl, url: data.data?.[0]?.url || '' };
+    document.getElementById('diff-preview-img').src = dataUrl;
+    document.getElementById('diff-download-link').href = dataUrl;
+    document.getElementById('diff-preview-wrap').style.display = '';
+    statusEl.textContent = `Done! Generated ${w}×${h} locally via haven-diffusion.`;
+  } catch (e) {
+    statusEl.textContent = 'Generation failed: ' + e.message;
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function sendStudioImageToChat() {
+  if (!lastStudioImage) return;
+  hideWelcome();
+  appendMessage('assistant', `🎨 **Haven Diffusion** — *${lastStudioImage.prompt}*`, false, [lastStudioImage.b64]);
+  closeDiffusionStudio();
+}
+
+async function runInlineImagine(prompt) {
+  hideWelcome();
+  appendMessage('user', `/imagine ${prompt}`, false);
+  handleTyping(true);
+  try {
+    const res = await fetch('/api/diffusion/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ prompt, width: 512, height: 512, steps: 8 })
+    });
+    const data = await res.json();
+    removeTyping();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const b64 = data.data?.[0]?.b64_json;
+    if (!b64) throw new Error('No image returned');
+    appendMessage('assistant', `🎨 Generated locally via **Haven Diffusion**: *${prompt}*`, false, [b64]);
+  } catch (e) {
+    removeTyping();
+    appendMessage('assistant', `⚠️ Haven Diffusion error: ${e.message}`, false);
+  }
 }
 </script>
 </body>
