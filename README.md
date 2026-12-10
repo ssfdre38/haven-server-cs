@@ -1,18 +1,43 @@
-# 🌸 Ash Server
+# ⬡ Haven Server CS (`haven-server-cs`)
+
+*(Formerly Ash Server — unified under the Haven Sovereign Full-Stack AI Suite)*
 
 <p align="center">
-  <img src="docs/logo.png" alt="Ash Server — Secure AI Orchestrator" width="600">
+  <img src="docs/logo.png" alt="Haven Server CS — Sovereign Full-Stack AI Control Plane" width="600">
 </p>
 
-> **Security-first, privacy-first, locally-running AI backend** — built as a hardened alternative to OpenClaw, powered by [gemma4-turbo](https://ollama.com/ssfdre38/gemma4-turbo).
+> **Hardened, local-first `.NET 10` AI Control Plane** uniting bare-metal **`haven-cpp`** (LLM + SigLIP Vision + 64-bit HMB), bare-metal **`haven-diffusion`** (Clean-Room SD1.5 / SDXL / FLUX / Diffusion Forge `HavenBundle` + Multi-LoRA), and **RBAC / OAuth / Discord / Slack / Telegram / MCP / P2P Compute Grid** into one end-to-end sovereign AI stack.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![.NET 10](https://img.shields.io/badge/.NET-10-purple)](https://dotnet.microsoft.com/download)
-[![Model: gemma4-turbo](https://img.shields.io/badge/Model-gemma4--turbo-orange)](https://ollama.com/ssfdre38/gemma4-turbo)
+[![Haven Stack](https://img.shields.io/badge/Haven%20Stack-End--to--End%20Sovereign-06b6d4)](https://barrersoftware.com/products.html)
 
 ---
 
-## Why Ash Server Exists
+## The Haven Full-Stack Architecture
+
+| Component | Binary / Runtime | Default Port | Role |
+| :--- | :--- | :---: | :--- |
+| **`haven-cpp`** | `haven-server` (ISO C++20) | `11436` | Bare-metal LLM, native SigLIP Vision, CUDA / TPU v6e / AVX2, 64-bit HMB vault |
+| **`haven-diffusion`** | `haven-diff-server` (ISO C++20) | `1235` | Clean-room SD1.5 / SDXL / FLUX / `HavenBundle` generation, Multi-LoRA, ESRGAN, shared `--hmb` |
+| **`haven-server-cs`** | `haven-server-cs` (`.NET 10`) | `18799` | Unified Control Plane: Web UI, JWT/RBAC, PromptGuard, Discord/Slack/Telegram, MCP, OpenAI `/v1/chat/completions` + `/v1/images/generations`, P2P Grid |
+
+**One-command full-stack launch:**
+```powershell
+# Windows (attaches to live haven-cpp & haven-diffusion, or launches them cleanly)
+.\scripts\haven-stack.ps1
+.\scripts\haven-stack.ps1 -Status
+.\scripts\haven-stack.ps1 -BootstrapModels
+```
+```bash
+# Linux / macOS
+./scripts/haven-stack.sh
+./scripts/haven-stack.sh --status
+```
+
+---
+
+## Why Haven Server CS Exists
 
 Self-hosted AI platforms like [OpenClaw](https://github.com/badlogic/lemmy) have grown rapidly — but without security foundations. The result is a class of real vulnerabilities:
 

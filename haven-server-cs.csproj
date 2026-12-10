@@ -4,8 +4,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <RootNamespace>ash_server_cs</RootNamespace>
-    <AssemblyName>ash-server</AssemblyName>
+    <RootNamespace>haven_server_cs</RootNamespace>
+    <AssemblyName>haven-server-cs</AssemblyName>
     <!-- Single-file publish defaults (overridable per publish profile) -->
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>

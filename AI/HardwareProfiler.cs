@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AshServer.Data;
@@ -24,13 +26,25 @@ public class HardwareProfiler
 {
     private readonly Database _db;
     private readonly IConfiguration _config;
-    private Process? _llamaProcess;
-    private const int LocalPort = 11436;
+    private readonly BackendManager? _backends;
+    private Process? _llmProcess;
+    private Process? _diffusionProcess;
+    private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromSeconds(2) };
+    private const int DefaultLlmPort = 11436;
+    private const int DefaultDiffusionPort = 1235;
 
-    public HardwareProfiler(Database db, IConfiguration config)
+    public HardwareProfile? LastProfile { get; private set; }
+    public string ActiveLlmUrl { get; private set; } = $"http://127.0.0.1:{DefaultLlmPort}";
+    public string ActiveLlmEngine { get; private set; } = "offline";
+    public string ActiveDiffusionUrl { get; private set; } = $"http://127.0.0.1:{DefaultDiffusionPort}";
+    public string ActiveDiffusionEngine { get; private set; } = "offline";
+    public string SharedHmbVaultPath { get; private set; } = "";
+
+    public HardwareProfiler(Database db, IConfiguration config, BackendManager? backends = null)
     {
         _db = db;
         _config = config;
+        _backends = backends;
     }
 
     public HardwareProfile ProfileSystem()
@@ -45,22 +59,17 @@ public class HardwareProfiler
         // 2. Detect RAM
         profile.TotalRamGb = GetTotalRamGb();
         if (profile.TotalRamGb < 8)
-        {
             profile.RecommendedModelSize = "2b";
-        }
         else if (profile.TotalRamGb <= 16)
-        {
-            profile.RecommendedModelSize = "9b"; // e.g. Gemma 4 Nano / 9B
-        }
+            profile.RecommendedModelSize = "9b"; // e.g. Gemma 4 Nano / E4B
         else
-        {
-            profile.RecommendedModelSize = "27b"; // e.g. Gemma 4 Turbo / 27B
-        }
+            profile.RecommendedModelSize = "27b"; // e.g. Ava 26B-A4B MoE / Gemma 4 Turbo
 
         // 3. Detect NVIDIA CUDA GPU via nvidia-smi
         profile.HasCuda = DetectCuda();
-        profile.GpuLayers = profile.HasCuda ? 999 : 0; // Offload all layers if GPU is present
+        profile.GpuLayers = profile.HasCuda ? 999 : 0;
 
+        LastProfile = profile;
         return profile;
     }
 
@@ -70,35 +79,24 @@ public class HardwareProfiler
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                // Use P/Invoke to call GlobalMemoryStatusEx for exact Windows RAM
-                var memStatus = new MEMORYSTATUSEX();
-                memStatus.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+                var memStatus = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)) };
                 if (GlobalMemoryStatusEx(ref memStatus))
-                {
                     return memStatus.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
-                }
             }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && File.Exists("/proc/meminfo"))
             {
-                // Parse /proc/meminfo on Linux
-                if (File.Exists("/proc/meminfo"))
+                var memLine = File.ReadAllLines("/proc/meminfo")
+                    .FirstOrDefault(l => l.StartsWith("MemTotal:", StringComparison.OrdinalIgnoreCase));
+                if (memLine != null)
                 {
-                    var lines = File.ReadAllLines("/proc/meminfo");
-                    var memLine = lines.FirstOrDefault(l => l.StartsWith("MemTotal:", StringComparison.OrdinalIgnoreCase));
-                    if (memLine != null)
-                    {
-                        var parts = memLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length > 1 && long.TryParse(parts[1], out var kb))
-                        {
-                            return kb / (1024.0 * 1024.0);
-                        }
-                    }
+                    var parts = memLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length > 1 && long.TryParse(parts[1], out var kb))
+                        return kb / (1024.0 * 1024.0);
                 }
             }
         }
         catch { }
 
-        // Fallback to GC total memory if system-level detection fails
         return GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0);
     }
 
@@ -109,13 +107,12 @@ public class HardwareProfiler
             var psi = new ProcessStartInfo
             {
                 FileName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "nvidia-smi.exe" : "nvidia-smi",
-                Arguments = "-L", // List GPUs briefly
+                Arguments = "-L",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-
             using var process = Process.Start(psi);
             if (process != null)
             {
@@ -129,116 +126,332 @@ public class HardwareProfiler
 
     public async Task InitializeLocalBackendAsync()
     {
-        // 1. Profile system
         var profile = ProfileSystem();
-        Console.WriteLine($"[profiler] System profiled: {profile.CpuCores} CPU Cores, {profile.TotalRamGb:F1} GB RAM, CUDA GPU: {(profile.HasCuda ? "DETECTED" : "NOT DETECTED")}");
-        Console.WriteLine($"[profiler] Recommended model size: {profile.RecommendedModelSize}, Threads: {profile.OptimalThreads}, GPU Layers: {profile.GpuLayers}");
+        Console.WriteLine($"[haven-stack] Hardware profiled: {profile.CpuCores} physical cores, {profile.TotalRamGb:F1} GB RAM, CUDA: {(profile.HasCuda ? "DETECTED" : "CPU-AVX2")}");
+        Console.WriteLine($"[haven-stack] Recommended tier: {profile.RecommendedModelSize}, Threads: {profile.OptimalThreads}, GPU Layers: {profile.GpuLayers}");
 
-        // 2. Scan for local GGUF models in ./models, user home, and gemma4-turbo-family
+        SharedHmbVaultPath = ResolveSharedHmbVaultPath();
+        if (!string.IsNullOrEmpty(SharedHmbVaultPath))
+            Console.WriteLine($"[haven-stack] Shared 64-bit HMB vault: {SharedHmbVaultPath}");
+
+        var autoStart = _config.GetValue("HavenStack:AutoStart", true);
+        await InitializeLlmEngineAsync(profile, autoStart);
+        await InitializeDiffusionEngineAsync(autoStart);
+    }
+
+    private async Task InitializeLlmEngineAsync(HardwareProfile profile, bool autoStart)
+    {
+        var configuredUrl = (_config["HavenStack:LlmUrl"] ?? $"http://127.0.0.1:{DefaultLlmPort}").TrimEnd('/');
+        ActiveLlmUrl = configuredUrl;
+
+        // 1. Check if haven-cpp or another local LLM server is ALREADY running on configuredUrl
+        var liveEngine = await ProbeHealthEngineAsync(configuredUrl);
+        if (liveEngine != null)
+        {
+            ActiveLlmEngine = liveEngine;
+            Console.WriteLine($"[haven-stack] Attached to live LLM engine '{liveEngine}' at {configuredUrl}");
+            await EnsureBackendRegisteredAsync(
+                liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase) ? "Haven C++ Local" : "Local LLM Engine",
+                liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase) ? "haven_cpp" : "openai_compat",
+                configuredUrl);
+            return;
+        }
+
+        if (!autoStart)
+        {
+            Console.WriteLine($"[haven-stack] HavenStack:AutoStart is false; skipping local LLM launch.");
+            return;
+        }
+
+        var port = ExtractPort(configuredUrl, DefaultLlmPort);
+        var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+
+        // 2. Prefer Sovereign Haven C++ (haven-server) first
+        var havenExe = FindExecutable(isWin ? "haven-server.exe" : "haven-server", extraDirs: new[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "source", "haven-cpp"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "source", "haven-cpp", "build"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "haven-cpp")
+        });
+
+        var modelPath = FindLocalGgufModel();
+
+        if (!string.IsNullOrEmpty(havenExe))
+        {
+            var args = $"--host 127.0.0.1 --port {port}";
+            if (!string.IsNullOrEmpty(modelPath)) args += $" --model \"{modelPath}\"";
+            if (profile.HasCuda) args += " --gpu";
+
+            Console.WriteLine($"[haven-stack] Spawning Haven C++ LLM runtime: {havenExe} {args}");
+            if (TrySpawnProcess(havenExe, args, Path.GetDirectoryName(havenExe), out _llmProcess))
+            {
+                ActiveLlmEngine = "haven-cpp";
+                await EnsureBackendRegisteredAsync("Haven C++ Local", "haven_cpp", configuredUrl);
+                return;
+            }
+        }
+
+        // 3. Fallback to legacy llama-server if haven-server is not installed
+        if (string.IsNullOrEmpty(modelPath))
+        {
+            Console.WriteLine("[haven-stack] No haven-server binary or local GGUF model found. Configure a backend in /admin.html.");
+            return;
+        }
+
+        var llamaExe = FindExecutable(isWin ? "llama-server.exe" : "llama-server");
+        if (string.IsNullOrEmpty(llamaExe))
+        {
+            Console.WriteLine("[haven-stack] Neither 'haven-server' nor 'llama-server' found in search paths.");
+            return;
+        }
+
+        var llamaArgs = $"-m \"{modelPath}\" -c 2048 -t {profile.OptimalThreads} -ngl {profile.GpuLayers} --port {port} --embedding";
+        Console.WriteLine($"[haven-stack] Spawning fallback llama-server: {llamaExe} {llamaArgs}");
+        if (TrySpawnProcess(llamaExe, llamaArgs, Path.GetDirectoryName(llamaExe), out _llmProcess))
+        {
+            ActiveLlmEngine = "llama-cpp";
+            await EnsureBackendRegisteredAsync("Local Llama.cpp", "openai_compat", configuredUrl);
+        }
+    }
+
+    private async Task InitializeDiffusionEngineAsync(bool autoStart)
+    {
+        var configuredUrl = _config["HavenStack:DiffusionUrl"]?.Trim().TrimEnd('/');
+        var candidateUrls = new List<string>();
+        if (!string.IsNullOrWhiteSpace(configuredUrl)) candidateUrls.Add(configuredUrl);
+        foreach (var p in new[] { DefaultDiffusionPort, 1234, 8085 })
+        {
+            var u = $"http://127.0.0.1:{p}";
+            if (!candidateUrls.Contains(u, StringComparer.OrdinalIgnoreCase))
+                candidateUrls.Add(u);
+        }
+
+        // 1. Probe already-running haven-diff-server instances first
+        foreach (var url in candidateUrls)
+        {
+            var engine = await ProbeHealthEngineAsync(url);
+            if (engine != null && engine.Contains("diffusion", StringComparison.OrdinalIgnoreCase))
+            {
+                ActiveDiffusionUrl = url;
+                ActiveDiffusionEngine = engine;
+                Console.WriteLine($"[haven-stack] Attached to live diffusion engine '{engine}' at {url}");
+                return;
+            }
+        }
+
+        if (!autoStart)
+        {
+            Console.WriteLine("[haven-stack] HavenStack:AutoStart is false; skipping local haven-diff-server launch.");
+            return;
+        }
+
+        // 2. Discover haven-diff-server binary
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        var diffExe = FindExecutable(isWin ? "haven-diff-server.exe" : "haven-diff-server", extraDirs: new[]
+        {
+            Path.Combine(userProfile, "source", "haven-diffusion-cpp", "build"),
+            Path.Combine(userProfile, "source", "haven-diffusion-cpp"),
+            Path.Combine(userProfile, "source", "haven-diffusion", "build"),
+            Path.Combine(userProfile, "HavenDiffusion")
+        });
+
+        if (string.IsNullOrEmpty(diffExe))
+        {
+            Console.WriteLine("[haven-stack] 'haven-diff-server' not found; image generation will stay standby until started or configured.");
+            return;
+        }
+
+        var port = _config.GetValue("HavenStack:DiffusionPort", ExtractPort(configuredUrl ?? "", DefaultDiffusionPort));
+        ActiveDiffusionUrl = $"http://127.0.0.1:{port}";
+
+        var args = $"--host 127.0.0.1 --port {port}";
+        var modelsDir = ResolveFirstExistingDir(
+            _config["HavenStack:DiffusionModelsDir"],
+            Path.Combine(userProfile, "stable-diffusion-cpp", "models"),
+            Path.Combine(userProfile, "HavenDiffusion", "models"));
+        var lorasDir = ResolveFirstExistingDir(
+            _config["HavenStack:DiffusionLorasDir"],
+            Path.Combine(userProfile, "stable-diffusion-cpp", "models", "lora-models"),
+            Path.Combine(userProfile, "HavenDiffusion", "loras"));
+
+        if (!string.IsNullOrEmpty(modelsDir)) args += $" --models-dir \"{modelsDir}\"";
+        if (!string.IsNullOrEmpty(lorasDir)) args += $" --loras-dir \"{lorasDir}\"";
+        if (!string.IsNullOrEmpty(SharedHmbVaultPath)) args += $" --hmb \"{SharedHmbVaultPath}\"";
+
+        Console.WriteLine($"[haven-stack] Spawning Haven Diffusion runtime: {diffExe} {args}");
+        if (TrySpawnProcess(diffExe, args, Path.GetDirectoryName(diffExe), out _diffusionProcess))
+        {
+            ActiveDiffusionEngine = "haven-diffusion";
+        }
+    }
+
+    public async Task<string?> ProbeHealthEngineAsync(string baseUrl, CancellationToken ct = default)
+    {
+        try
+        {
+            using var resp = await ProbeHttp.GetAsync($"{baseUrl.TrimEnd('/')}/health", ct);
+            if (!resp.IsSuccessStatusCode) return null;
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("engine", out var eng) && eng.ValueKind == JsonValueKind.String)
+                return eng.GetString();
+            if (doc.RootElement.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.String)
+                return st.GetString();
+            return "online";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task EnsureBackendRegisteredAsync(string name, string type, string baseUrl)
+    {
+        var backends = await _db.GetAllBackends();
+        var normalized = baseUrl.TrimEnd('/');
+        var existing = backends.FirstOrDefault(b => b.BaseUrl.TrimEnd('/').Equals(normalized, StringComparison.OrdinalIgnoreCase));
+        if (existing == null)
+        {
+            await _db.CreateBackend(name, type, normalized, null);
+            _backends?.Invalidate();
+            Console.WriteLine($"[haven-stack] Registered '{name}' ({type}) at {normalized} in database.");
+        }
+    }
+
+    private string? FindLocalGgufModel()
+    {
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var customDir = _config["HavenStack:ModelsDir"];
         var searchDirs = new[]
         {
+            customDir,
             Path.Combine(AppContext.BaseDirectory, "models"),
             Path.Combine(userProfile, "gemma4-turbo-family"),
             Path.Combine(userProfile, "models"),
-            Path.Combine(userProfile, ".ollama", "models"),
+            Path.Combine(userProfile, "source", "haven-cpp", "models"),
             "./models",
             "."
         };
 
-        string? modelPath = null;
+        var preferredModels = new[]
+        {
+            "gemma4.5-e4b-iq4xs.gguf",
+            "ava-26b-a4b-iq4xs.gguf",
+            "gemma-4-12B-it-IQ4_XS.gguf",
+            "haven-chat-v5.0.gguf",
+            "haven-chat-v4.0.gguf",
+            "haven-chat-v3.0.3.gguf"
+        };
+
         foreach (var dir in searchDirs)
         {
-            if (!Directory.Exists(dir)) continue;
-            var ggufFiles = Directory.GetFiles(dir, "*.gguf");
-            if (ggufFiles.Length > 0)
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+
+            foreach (var pref in preferredModels)
             {
-                modelPath = ggufFiles[0];
-                break;
+                var target = Path.Combine(dir, pref);
+                if (File.Exists(target)) return target;
             }
+
+            try
+            {
+                var ggufFiles = Directory.GetFiles(dir, "*.gguf")
+                    .Where(f => !Path.GetFileName(f).Contains("mmproj", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                if (ggufFiles.Length > 0) return ggufFiles[0];
+            }
+            catch { }
         }
 
-        if (string.IsNullOrEmpty(modelPath))
+        return null;
+    }
+
+    private string ResolveSharedHmbVaultPath()
+    {
+        var configured = _config["HavenStack:HmbVaultPath"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(configured)) return configured;
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var candidates = new[]
         {
-            Console.WriteLine($"[profiler] No local GGUF models found in search directories. Local server will not auto-start.");
-            return;
-        }
+            Path.Combine(userProfile, "source", "ag2-discord-gateway", "data", "memory_vault.hmb"),
+            Path.Combine(userProfile, "source", "haven-cpp", "wwwroot", "aura_vault.hmb"),
+            Path.Combine(AppContext.BaseDirectory, "haven_vault.hmb")
+        };
 
-        Console.WriteLine($"[profiler] Found local GGUF model: {Path.GetFileName(modelPath)} ({modelPath})");
+        foreach (var c in candidates)
+            if (File.Exists(c)) return c;
 
-        // 3. Locate llama-server executable
-        var exeName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "llama-server.exe" : "llama-server";
-        var exePath = FindExecutable(exeName);
+        return Path.Combine(AppContext.BaseDirectory, "haven_vault.hmb");
+    }
 
-        if (string.IsNullOrEmpty(exePath))
-        {
-            Console.WriteLine("[profiler] Warning: 'llama-server' executable not found in system search paths. Cannot auto-start local backend.");
-            return;
-        }
+    private static string? ResolveFirstExistingDir(params string?[] dirs)
+    {
+        foreach (var d in dirs)
+            if (!string.IsNullOrWhiteSpace(d) && Directory.Exists(d)) return d;
+        return null;
+    }
 
-        // 4. Spawn llama-server in the background with --embedding enabled for local RAG
-        string args = $"-m \"{modelPath}\" -c 2048 -t {profile.OptimalThreads} -ngl {profile.GpuLayers} --port {LocalPort} --embedding";
-        Console.WriteLine($"[profiler] Spawning local backend: {exePath} {args}");
+    private static int ExtractPort(string url, int fallback)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Port > 0)
+            return uri.Port;
+        return fallback;
+    }
 
+    private static bool TrySpawnProcess(string exePath, string args, string? workDir, out Process? proc)
+    {
+        proc = null;
         try
         {
             var startInfo = new ProcessStartInfo
             {
                 FileName = exePath,
                 Arguments = args,
+                WorkingDirectory = string.IsNullOrWhiteSpace(workDir) ? AppContext.BaseDirectory : workDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
 
-            var binDir = Path.GetDirectoryName(exePath);
-            if (!string.IsNullOrEmpty(binDir))
-            {
-                startInfo.EnvironmentVariables["LD_LIBRARY_PATH"] = binDir;
-            }
+            if (!string.IsNullOrEmpty(workDir))
+                startInfo.EnvironmentVariables["LD_LIBRARY_PATH"] = workDir;
 
-            _llamaProcess = new Process { StartInfo = startInfo };
-            _llamaProcess.Start();
-
-            // Register the backend in the database if it doesn't exist
-            var backends = await _db.GetAllBackends();
-            var localBackendUrl = $"http://127.0.0.1:{LocalPort}";
-            var exists = backends.Any(b => b.BaseUrl.TrimEnd('/') == localBackendUrl);
-
-            if (!exists)
-            {
-                await _db.CreateBackend("Local Llama.cpp", "openai_compat", localBackendUrl, null);
-                Console.WriteLine("[profiler] Registered 'Local Llama.cpp' in the database.");
-            }
+            proc = new Process { StartInfo = startInfo };
+            proc.Start();
+            return true;
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[profiler] Failed to start llama-server: {ex.Message}");
+            Console.Error.WriteLine($"[haven-stack] Failed to spawn '{exePath}': {ex.Message}");
+            return false;
         }
     }
 
-    private string? FindExecutable(string name)
+    private string? FindExecutable(string name, string[]? extraDirs = null)
     {
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var candidates = new[]
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var candidates = new List<string>();
+        if (extraDirs != null)
+            candidates.AddRange(extraDirs.Select(d => Path.Combine(d, name)));
+
+        candidates.AddRange(new[]
         {
-            Path.Combine(localAppData, @"Programs\Ollama\lib\ollama", name),
             Path.Combine(AppContext.BaseDirectory, name),
             Path.Combine(AppContext.BaseDirectory, "bin", name),
+            Path.Combine(userProfile, "gemma4-turbo-family", "llama-cpp", name),
+            Path.Combine(userProfile, "haven-server-cpp-plugin", "build", name),
             Path.Combine("./bin", name),
             Path.Combine("./", name)
-        };
+        });
 
         foreach (var candidate in candidates)
-        {
             if (File.Exists(candidate)) return candidate;
-        }
 
-        // Check system PATH
         var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-        var paths = pathEnv.Split(Path.PathSeparator);
-        foreach (var path in paths)
+        foreach (var path in pathEnv.Split(Path.PathSeparator))
         {
             try
             {
@@ -253,20 +466,25 @@ public class HardwareProfiler
 
     public void StopLocalBackend()
     {
+        StopManagedProcess(ref _llmProcess, "LLM");
+        StopManagedProcess(ref _diffusionProcess, "Diffusion");
+    }
+
+    private static void StopManagedProcess(ref Process? proc, string label)
+    {
         try
         {
-            if (_llamaProcess != null && !_llamaProcess.HasExited)
+            if (proc != null && !proc.HasExited)
             {
-                _llamaProcess.Kill(true);
-                _llamaProcess.Dispose();
-                _llamaProcess = null;
-                Console.WriteLine("[profiler] Stopped local llama-server process.");
+                proc.Kill(true);
+                proc.Dispose();
+                Console.WriteLine($"[haven-stack] Stopped managed {label} process.");
             }
         }
         catch { }
+        finally { proc = null; }
     }
 
-    // Win32 memory struct and P/Invoke
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
     private struct MEMORYSTATUSEX
     {

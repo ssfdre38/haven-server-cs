@@ -13,11 +13,21 @@
   "Host": "0.0.0.0",
   "Port": 18799,
 
-  "DatabasePath": "ash_server.db",
+  "DatabasePath": "haven_server.db",
   "PersonalityDir": "personality",
   "DefaultModel": "",
   "RequireAuth": true,
   "AllowRegistration": true,
+  "HavenStack": {
+    "AutoStart": true,
+    "LlmUrl": "http://127.0.0.1:11436",
+    "DiffusionUrl": "http://127.0.0.1:1235",
+    "DiffusionPort": 1235,
+    "HmbVaultPath": "",
+    "ModelsDir": "",
+    "DiffusionModelsDir": "",
+    "DiffusionLorasDir": ""
+  },
   "Mcp": {
     "Servers": []
   },
@@ -58,6 +68,11 @@
   "PromptGuard": {
     "MaxMessageLength": 8000,
     "BlockOnDetect": true
+  },
+  "GoogleOAuth": {
+    "ProjectId": "",
+    "ClientSecretPath": "google_client_secret.json",
+    "TokenPath": "google_oauth_tokens.json"
   }
 }
 

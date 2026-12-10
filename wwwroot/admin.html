@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Ash Admin</title>
+<title>Haven Server CS — Admin Control Plane</title>
 <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
 <link rel="apple-touch-icon" href="/static/icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -281,7 +281,7 @@ select.form-input{cursor:pointer}
         <div style="flex:1;">
           <h3 style="font-size:14px; font-weight:600; color:#f59e0b; margin:0 0 4px 0;">Public Network Exposure Detected!</h3>
           <p style="font-size:12.5px; color:var(--text-muted); margin:0; line-height:1.5;">
-            Your Ash Server is currently listening on all network interfaces and is accessible via a public IP address. To prevent brute-force or scanner attacks:
+            Your Haven Server CS is currently listening on all network interfaces and is accessible via a public IP address. To prevent brute-force or scanner attacks:
             <br>
             1. Configure <strong>"Host": "127.0.0.1"</strong> or bind to your private mesh VPN IP (like Tailscale) in <code style="background:var(--surface2); padding:1px 5px; border-radius:3px;">config.json</code>.
             2. Run a secure mesh VPN (Tailscale) on the host for private, encrypted remote access.
@@ -329,6 +329,30 @@ select.form-input{cursor:pointer}
           <div class="stat-card"><div class="stat-label">Conversations</div><div class="stat-value" id="stat-conversations">—</div></div>
           <div class="stat-card"><div class="stat-label">Messages</div><div class="stat-value" id="stat-messages">—</div></div>
           <div class="stat-card"><div class="stat-label">Plugins</div><div class="stat-value" id="stat-plugins">—</div><div class="stat-sub" id="stat-plugins-enabled"></div></div>
+        </div>
+        <div class="card" style="margin-bottom:20px;">
+          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center;">
+            <span>⬡ Haven Sovereign Full-Stack Engines</span>
+            <button class="btn btn-sm" onclick="loadHavenStackStatus()">↺ Refresh Stack</button>
+          </div>
+          <table class="kv-table">
+            <tr>
+              <td>LLM Runtime (haven-cpp)</td>
+              <td><span id="stack-llm-badge" class="badge badge-muted">Checking…</span> <span id="stack-llm-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
+            </tr>
+            <tr>
+              <td>Diffusion Runtime (haven-diffusion)</td>
+              <td><span id="stack-diff-badge" class="badge badge-muted">Checking…</span> <span id="stack-diff-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
+            </tr>
+            <tr>
+              <td>64-Bit HMB Memory Vault</td>
+              <td><span id="stack-hmb-badge" class="badge badge-muted">Checking…</span> <span id="stack-hmb-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
+            </tr>
+            <tr>
+              <td>Unified OpenAI Gateway</td>
+              <td class="mono txt-muted">/v1/chat/completions · /v1/images/generations · /v1/models</td>
+            </tr>
+          </table>
         </div>
         <div class="card">
           <div class="card-title">Server Info</div>
@@ -547,6 +571,7 @@ select.form-input{cursor:pointer}
             <div class="form-group"><label class="form-label">Type</label>
               <select id="nb-type" class="form-input" onchange="updateBackendPlaceholder()">
                 <optgroup label="Local / Self-hosted">
+                  <option value="haven_cpp">Haven C++ (Sovereign Bare-Metal)</option>
                   <option value="ollama">Ollama</option>
                   <option value="lmstudio">LM Studio</option>
                   <option value="llamacpp">llama.cpp</option>
@@ -569,7 +594,8 @@ select.form-input{cursor:pointer}
                 </optgroup>
                 <optgroup label="Cloud — Native API">
                   <option value="anthropic">Anthropic Claude</option>
-                  <option value="gemini">Google Gemini</option>
+                  <option value="gemini">Google Gemini (API Key)</option>
+                  <option value="gemini_oauth">Google Gemini (OAuth / Google Cloud)</option>
                 </optgroup>
                 <optgroup label="Custom">
                   <option value="openai_compat">Other OpenAI-compatible</option>
@@ -588,6 +614,39 @@ select.form-input{cursor:pointer}
         <div class="card">
           <div class="card-title">Connected Backends <button class="btn btn-sm btn-primary" onclick="toggleAddForm()">+ Add Backend</button></div>
           <div id="backends-list"><div class="empty"><div class="empty-icon">🤖</div><p class="txt-muted">No backends configured yet. Add one above, or <a href="https://ollama.com/download" target="_blank" style="color:var(--accent);">install Ollama</a> and it will be detected automatically.</p></div></div>
+        </div>
+        <div class="card" style="margin-top:16px;">
+          <div class="card-title">Google OAuth (Gemini Cloud) <button class="btn btn-sm" onclick="loadGoogleOAuthStatus()">↺ Refresh</button></div>
+          <div id="goauth-summary" style="margin-bottom:12px;font-size:13px;color:var(--text-muted);">Loading OAuth status…</div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">GCP Project ID (<code>x-goog-user-project</code>)</label>
+              <input type="text" id="goauth-project-id" class="form-input" placeholder="ash-server-oauth">
+            </div>
+            <div class="form-group">
+              <label class="form-label">OAuth Scopes</label>
+              <input type="text" id="goauth-scopes" class="form-input" placeholder="https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language.retriever">
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Paste <code>client_secret.json</code> <span class="txt-muted">(optional — Desktop or Web app JSON from Google Auth Platform)</span></label>
+            <textarea id="goauth-client-json" class="form-input" rows="3" placeholder='{"installed":{"client_id":"...","project_id":"ash-server-oauth","client_secret":"..."}}' style="font-family:'JetBrains Mono',monospace;font-size:12px;"></textarea>
+          </div>
+          <div class="row-gap" style="flex-wrap:wrap;margin-bottom:12px;">
+            <button class="btn btn-sm btn-primary" onclick="saveGoogleOAuthConfig()">Save Config</button>
+            <button class="btn btn-sm btn-primary" onclick="startGoogleOAuth()">Authorize with Google</button>
+            <button class="btn btn-sm" onclick="addGeminiOAuthBackend()">+ Add Gemini OAuth Backend</button>
+            <button class="btn btn-sm btn-danger" onclick="revokeGoogleOAuth()">Disconnect</button>
+          </div>
+          <div class="form-row" id="goauth-manual-row" style="align-items:flex-end;">
+            <div class="form-group" style="flex:1;">
+              <label class="form-label">Headless / Manual Callback URL or Code <span class="txt-muted">(if redirecting on a remote machine)</span></label>
+              <input type="text" id="goauth-manual-code" class="form-input" placeholder="Paste redirected http://127.0.0.1:.../callback?code=... URL or auth code">
+            </div>
+            <div class="form-group">
+              <button class="btn btn-sm" onclick="exchangeGoogleOAuthCode()">Exchange Code</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1287,7 +1346,7 @@ function formatDateTime(dateStr, fallback = '—') {
       if (d.require_auth && token === 'noauth') { window.location.href = '/'; return; }
     }
   } catch {}
-  loadStats(); loadBackends(); loadUsers(); loadAnalytics(); loadPlugins(); loadMcp(); loadConfigToMenu(); loadRoles(); loadAllIdentities(); loadChannels(); loadChatProviders(); loadMeshNetworkStatus(); checkPublicExposure();
+  loadStats(); loadBackends(); loadGoogleOAuthStatus(); loadUsers(); loadAnalytics(); loadPlugins(); loadMcp(); loadConfigToMenu(); loadRoles(); loadAllIdentities(); loadChannels(); loadChatProviders(); loadMeshNetworkStatus(); checkPublicExposure();
   const raw = token !== 'noauth' ? token.split('.')[1] : null;
   if (raw) {
     try {
@@ -1336,7 +1395,35 @@ async function loadStats() {
     // Show setup banner when no model is detected
     const banner = document.getElementById('setup-banner');
     if (banner) banner.style.display = s.server?.model ? 'none' : '';
+    loadHavenStackStatus();
   } catch (err) { console.error('loadStats:', err); }
+}
+
+async function loadHavenStackStatus() {
+  const setBadge = (id, ok, text) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'badge ' + (ok ? 'badge-success' : 'badge-muted');
+  };
+  try {
+    const resp = await fetch('/api/stack/status');
+    const st = await resp.json();
+    const llm = st.llm || {};
+    const diff = st.diffusion || {};
+    const hmb = st.hmb || {};
+    setBadge('stack-llm-badge', !!llm.online, llm.online ? 'ONLINE' : 'OFFLINE');
+    document.getElementById('stack-llm-detail').textContent = `${llm.engine || 'haven-cpp'} · ${llm.url || ''} · ${llm.model_count ?? 0} model(s)`;
+    setBadge('stack-diff-badge', !!diff.online, diff.online ? 'ONLINE' : 'OFFLINE');
+    document.getElementById('stack-diff-detail').textContent = `${diff.engine || 'haven-diffusion'} · ${diff.url || ''} · ${diff.model_count ?? 0} ckpt(s), ${diff.lora_count ?? 0} LoRA(s)`;
+    setBadge('stack-hmb-badge', !!hmb.online, hmb.online ? 'ONLINE' : 'OFFLINE');
+    const hs = hmb.stats || {};
+    document.getElementById('stack-hmb-detail').textContent = hmb.online
+      ? `${hs.total_memories ?? 0} anchor(s) · ${hs.binary_hmb_bytes ?? 0} bytes (.hmb)`
+      : 'Standby — waiting for haven-cpp vault';
+  } catch (err) {
+    console.error('loadHavenStackStatus:', err);
+  }
 }
 
 async function checkBackendDetection() {
@@ -2137,6 +2224,7 @@ async function deleteBackup(filename) {
 /* Backends */
 const BACKEND_DEFAULTS = {
   // Local / self-hosted
+  haven_cpp:      { name: 'Haven C++ Local',           url: 'http://127.0.0.1:11436',                     apiType: 'haven_cpp'     },
   ollama:         { name: 'Local Ollama',            url: 'http://localhost:11434',                     apiType: 'ollama'        },
   lmstudio:       { name: 'LM Studio',               url: 'http://localhost:1234',                      apiType: 'openai_compat' },
   llamacpp:       { name: 'llama.cpp',               url: 'http://localhost:8080',                      apiType: 'openai_compat' },
@@ -2157,7 +2245,8 @@ const BACKEND_DEFAULTS = {
   azure:          { name: 'Azure OpenAI',            url: 'https://YOUR-RESOURCE.openai.azure.com',     apiType: 'openai_compat', needsKey: true },
   // Cloud — Native API
   anthropic:      { name: 'Anthropic Claude',        url: 'https://api.anthropic.com',                  apiType: 'anthropic',     needsKey: true },
-  gemini:         { name: 'Google Gemini',           url: 'https://generativelanguage.googleapis.com',  apiType: 'gemini',        needsKey: true },
+  gemini:         { name: 'Google Gemini',           url: 'https://generativelanguage.googleapis.com',  apiType: 'gemini',        needsKey: true,  keyPlaceholder: 'AIza... (or leave blank for OAuth/ADC)' },
+  gemini_oauth:   { name: 'Google Gemini (OAuth)',   url: 'https://generativelanguage.googleapis.com',  apiType: 'gemini_oauth',  needsKey: false, keyPlaceholder: 'Leave blank to use saved OAuth / ADC, or enter Project ID' },
   // Custom
   openai_compat:  { name: 'Custom OpenAI-compatible',url: 'http://localhost:8080',                      apiType: 'openai_compat' },
 };
@@ -2183,7 +2272,7 @@ function applyBackendDefaults(force = false) {
   if (force || !urlEl.value || knownUrls.includes(urlEl.value)) urlEl.value = defaults.url;
   urlEl.placeholder = defaults.url;
   // Update API key placeholder to hint when a key is needed
-  keyEl.placeholder = defaults.needsKey ? 'sk-...' : 'Leave blank for local servers';
+  keyEl.placeholder = defaults.keyPlaceholder || (defaults.needsKey ? 'sk-...' : 'Leave blank for local servers');
 }
 
 function updateBackendPlaceholder() { applyBackendDefaults(); }
@@ -2202,12 +2291,12 @@ async function loadBackends() {
     list.innerHTML = backends.map(b => `
       <div class="backend-card">
         <div class="backend-info">
-          <div class="backend-name">${b.name}
+          <div class="backend-name">${escHtml(b.name)}
             <span class="badge ${b.enabled ? 'badge-success' : 'badge-muted'}" style="margin-left:8px;">${b.enabled ? 'Enabled' : 'Disabled'}</span>
-            <span class="badge badge-muted" style="margin-left:4px;">${b.type}</span>
+            <span class="badge badge-muted" style="margin-left:4px;">${escHtml(b.type)}</span>
             ${b.api_key_set ? '<span class="badge badge-warn" style="margin-left:4px;">key set</span>' : ''}
           </div>
-          <div class="backend-meta">${b.base_url}</div>
+          <div class="backend-meta">${escHtml(b.base_url)}</div>
         </div>
         <div class="backend-actions">
           <button class="btn btn-sm btn-primary" onclick="testBackend(${b.id}, this)">Test</button>
@@ -2215,7 +2304,144 @@ async function loadBackends() {
           <button class="btn btn-sm btn-danger" onclick="deleteBackend(${b.id})">Delete</button>
         </div>
       </div>`).join('');
-  } catch (err) { list.innerHTML = `<div class="empty txt-error">Failed to load: ${err.message}</div>`; }
+  } catch (err) { list.innerHTML = `<div class="empty txt-error">Failed to load: ${escHtml(err.message)}</div>`; }
+}
+
+let goauthPendingState = null;
+
+async function loadGoogleOAuthStatus() {
+  const el = document.getElementById('goauth-summary');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/admin/google-oauth/status', { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) throw new Error(await res.text());
+    const s = await res.json();
+    const projEl = document.getElementById('goauth-project-id');
+    const scopesEl = document.getElementById('goauth-scopes');
+    if (projEl && !projEl.value && s.project_id) projEl.value = s.project_id;
+    if (scopesEl && !scopesEl.value && s.scopes) scopesEl.value = s.scopes;
+
+    const badges = [];
+    if (s.token_connected) badges.push('<span class="badge badge-success">OAuth Connected</span>');
+    else if (s.adc_detected) badges.push('<span class="badge badge-success">ADC Ready</span>');
+    else if (s.has_client_secret) badges.push('<span class="badge badge-warn">Client Configured (Needs Auth)</span>');
+    else badges.push('<span class="badge badge-muted">Not Configured</span>');
+    if (s.project_id) badges.push(`<span class="badge badge-muted">Project: ${escHtml(s.project_id)}</span>`);
+    if (s.client_id_preview) badges.push(`<span class="badge badge-muted">${escHtml(s.client_id_preview)} (${escHtml(s.client_type || 'installed')})</span>`);
+    if (s.token_email) badges.push(`<span class="badge badge-muted">${escHtml(s.token_email)}</span>`);
+    el.innerHTML = badges.join(' ');
+  } catch (err) {
+    el.innerHTML = `<span class="txt-error">OAuth status check failed: ${escHtml(err.message)}</span>`;
+  }
+}
+
+async function saveGoogleOAuthConfig() {
+  const project_id = document.getElementById('goauth-project-id').value.trim();
+  const scopes = document.getElementById('goauth-scopes').value.trim();
+  const client_secret_json = document.getElementById('goauth-client-json').value.trim();
+  try {
+    const res = await fetch('/api/admin/google-oauth/config', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project_id: project_id || null,
+        scopes: scopes || null,
+        client_secret_json: client_secret_json || null
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to save OAuth config');
+    document.getElementById('goauth-client-json').value = '';
+    toast('Google OAuth config saved');
+    loadGoogleOAuthStatus();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function startGoogleOAuth() {
+  try {
+    const scopes = document.getElementById('goauth-scopes').value.trim();
+    const res = await fetch('/api/admin/google-oauth/start', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scopes: scopes || null, use_loopback: true })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to start OAuth');
+    goauthPendingState = data.state;
+    window.open(data.auth_url, '_blank', 'noopener');
+    toast('Opened Google OAuth consent screen');
+    const pollId = setInterval(async () => {
+      await loadGoogleOAuthStatus();
+      const s = await fetch('/api/admin/google-oauth/status', { headers: { Authorization: `Bearer ${token}` } }).then(r => r.json()).catch(() => null);
+      if (s && s.token_connected) {
+        clearInterval(pollId);
+        toast('Google OAuth authorized');
+      }
+    }, 2500);
+    setTimeout(() => clearInterval(pollId), 120000);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function exchangeGoogleOAuthCode() {
+  const code_or_url = document.getElementById('goauth-manual-code').value.trim();
+  if (!code_or_url) { toast('Paste redirected URL or code first', 'error'); return; }
+  try {
+    const res = await fetch('/api/admin/google-oauth/exchange', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code_or_url, state: goauthPendingState })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'OAuth exchange failed');
+    document.getElementById('goauth-manual-code').value = '';
+    toast('Google OAuth connected');
+    loadGoogleOAuthStatus();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function addGeminiOAuthBackend() {
+  const proj = document.getElementById('goauth-project-id').value.trim();
+  try {
+    const res = await fetch('/api/admin/backends', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Google Gemini (OAuth)',
+        type: 'gemini_oauth',
+        base_url: 'https://generativelanguage.googleapis.com',
+        api_key: proj || null,
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        apiKey: proj || null
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to add Gemini OAuth backend');
+    toast('Gemini OAuth backend added');
+    loadBackends();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function revokeGoogleOAuth() {
+  if (!confirm('Clear saved local Google OAuth tokens?')) return;
+  try {
+    const res = await fetch('/api/admin/google-oauth/revoke', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) throw new Error('Revoke failed');
+    toast('Google OAuth disconnected');
+    loadGoogleOAuthStatus();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 }
 
 async function addBackend() {

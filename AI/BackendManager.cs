@@ -132,11 +132,54 @@ public class OpenAiCompatBackend : IAiBackend
         if (_apiKey != "none") req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
         var resp = await Http.SendAsync(req);
         resp.EnsureSuccessStatusCode();
-        var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
-        return doc.RootElement.GetProperty("data")
-            .EnumerateArray()
+        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            return new List<string>();
+        return data.EnumerateArray()
+            .Where(m => m.TryGetProperty("id", out _))
             .Select(m => m.GetProperty("id").GetString()!)
+            .Where(id => !string.IsNullOrWhiteSpace(id))
             .ToList();
+    }
+
+    private static string NormalizeImageDataUrl(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return trimmed;
+
+        var mime = trimmed.StartsWith("/9j/") ? "image/jpeg"
+            : trimmed.StartsWith("R0lGOD") ? "image/gif"
+            : trimmed.StartsWith("UklGR") ? "image/webp"
+            : "image/png";
+        return $"data:{mime};base64,{trimmed}";
+    }
+
+    private static List<object> BuildOpenAiMessages(List<ChatMessage> messages)
+    {
+        var result = new List<object>(messages.Count);
+        foreach (var m in messages)
+        {
+            if (m.Images is { Count: > 0 })
+            {
+                var parts = new List<object>();
+                if (!string.IsNullOrEmpty(m.Content))
+                    parts.Add(new { type = "text", text = m.Content });
+                foreach (var img in m.Images)
+                {
+                    if (string.IsNullOrWhiteSpace(img)) continue;
+                    parts.Add(new { type = "image_url", image_url = new { url = NormalizeImageDataUrl(img) } });
+                }
+                result.Add(new { role = m.Role, content = parts });
+            }
+            else
+            {
+                result.Add(new { role = m.Role, content = m.Content });
+            }
+        }
+        return result;
     }
 
     public async IAsyncEnumerable<string> StreamChat(
@@ -146,7 +189,7 @@ public class OpenAiCompatBackend : IAiBackend
         var payload = JsonSerializer.Serialize(new
         {
             model,
-            messages = messages.Select(m => new { role = m.Role, content = m.Content }),
+            messages = BuildOpenAiMessages(messages),
             stream = true
         });
 
@@ -175,10 +218,18 @@ public class OpenAiCompatBackend : IAiBackend
                 catch { continue; }
                 using (doc)
                 {
-                    var text = doc.RootElement
-                        .GetProperty("choices")[0]
-                        .GetProperty("delta")
-                        .TryGetProperty("content", out var c) ? c.GetString() : null;
+                    if (!doc.RootElement.TryGetProperty("choices", out var choices) ||
+                        choices.ValueKind != JsonValueKind.Array ||
+                        choices.GetArrayLength() == 0)
+                        continue;
+
+                    if (!choices[0].TryGetProperty("delta", out var delta) ||
+                        delta.ValueKind != JsonValueKind.Object)
+                        continue;
+
+                    var text = delta.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
+                        ? c.GetString()
+                        : null;
                     if (!string.IsNullOrEmpty(text)) yield return text;
                 }
             }
@@ -190,7 +241,7 @@ public class OpenAiCompatBackend : IAiBackend
         var payload = JsonSerializer.Serialize(new
         {
             model,
-            messages = messages.Select(m => new { role = m.Role, content = m.Content }),
+            messages = BuildOpenAiMessages(messages),
             tools,
             stream = false
         });
@@ -304,19 +355,81 @@ public class AnthropicBackend : IAiBackend
 public class GeminiBackend : IAiBackend
 {
     private readonly string _baseUrl;
-    private readonly string _apiKey;
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
+    private readonly string? _apiKey;
+    private readonly string _backendType;
+    private readonly GoogleOAuthService? _oauth;
+    private readonly HttpClient _http;
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMinutes(5) };
 
-    public GeminiBackend(string baseUrl, string? apiKey)
+    public GeminiBackend(
+        string baseUrl,
+        string? apiKey,
+        string backendType = "gemini",
+        GoogleOAuthService? oauth = null,
+        HttpClient? httpClient = null)
     {
         _baseUrl = baseUrl.TrimEnd('/');
-        _apiKey = apiKey ?? throw new ArgumentException("Gemini backend requires an API key");
+        _apiKey = apiKey;
+        _backendType = backendType;
+        _oauth = oauth;
+        _http = httpClient ?? SharedHttp;
+
+        if (_oauth == null && string.IsNullOrWhiteSpace(_apiKey))
+            throw new ArgumentException("Gemini backend requires an API key or Google OAuth service");
+    }
+
+    private async Task<HttpRequestMessage> CreateRequestAsync(
+        HttpMethod method,
+        string pathAndQuery,
+        HttpContent? content,
+        CancellationToken ct)
+    {
+        GeminiAuthHeader auth = _oauth != null
+            ? await _oauth.ResolveAuthAsync(_backendType, _apiKey, ct)
+            : new GeminiAuthHeader(false, _apiKey!, null);
+
+        var url = $"{_baseUrl}{pathAndQuery}";
+        if (!auth.IsBearer)
+        {
+            var sep = pathAndQuery.Contains('?') ? "&" : "?";
+            url = $"{url}{sep}key={Uri.EscapeDataString(auth.Credential)}";
+        }
+
+        var req = new HttpRequestMessage(method, url) { Content = content };
+        if (auth.IsBearer)
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.Credential);
+            if (!string.IsNullOrWhiteSpace(auth.QuotaProjectId))
+                req.Headers.TryAddWithoutValidation("x-goog-user-project", auth.QuotaProjectId);
+        }
+
+        return req;
+    }
+
+    private static async Task EnsureSuccessAsync(HttpResponseMessage resp, CancellationToken ct)
+    {
+        if (resp.IsSuccessStatusCode) return;
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        var detail = body;
+        try
+        {
+            using var errDoc = JsonDocument.Parse(body);
+            if (errDoc.RootElement.TryGetProperty("error", out var err) &&
+                err.TryGetProperty("message", out var msg))
+            {
+                detail = msg.GetString() ?? body;
+            }
+        }
+        catch { }
+        if (detail.Length > 400) detail = detail[..400];
+        throw new HttpRequestException($"Gemini API error {(int)resp.StatusCode}: {detail}", null, resp.StatusCode);
     }
 
     public async Task<List<string>> ListModels()
     {
-        var resp = await Http.GetAsync($"{_baseUrl}/v1beta/models?key={_apiKey}");
-        resp.EnsureSuccessStatusCode();
+        using var req = await CreateRequestAsync(HttpMethod.Get, "/v1beta/models", null, CancellationToken.None);
+        using var resp = await _http.SendAsync(req);
+        await EnsureSuccessAsync(resp, CancellationToken.None);
         var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
         return doc.RootElement.GetProperty("models")
             .EnumerateArray()
@@ -343,14 +456,15 @@ public class GeminiBackend : IAiBackend
         if (systemMsg != null)
             payload["systemInstruction"] = new { parts = new[] { new { text = systemMsg.Content } } };
 
-        var url = $"{_baseUrl}/v1beta/models/{model}:streamGenerateContent?key={_apiKey}&alt=sse";
-        using var req = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-        };
+        var bodyContent = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var req = await CreateRequestAsync(
+            HttpMethod.Post,
+            $"/v1beta/models/{model}:streamGenerateContent?alt=sse",
+            bodyContent,
+            ct);
 
-        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        await EnsureSuccessAsync(resp, ct);
 
         using var stream = await resp.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
@@ -453,14 +567,15 @@ public class GeminiBackend : IAiBackend
             };
         }
 
-        var url = $"{_baseUrl}/v1beta/models/{model}:generateContent?key={_apiKey}";
-        using var req = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-        };
+        var bodyContent = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var req = await CreateRequestAsync(
+            HttpMethod.Post,
+            $"/v1beta/models/{model}:generateContent",
+            bodyContent,
+            ct);
 
-        using var resp = await Http.SendAsync(req, ct);
-        resp.EnsureSuccessStatusCode();
+        using var resp = await _http.SendAsync(req, ct);
+        await EnsureSuccessAsync(resp, ct);
 
         var jsonStr = await resp.Content.ReadAsStringAsync(ct);
         using var doc = JsonDocument.Parse(jsonStr);
@@ -521,13 +636,16 @@ public class BackendManager
 {
     private readonly Database _db;
     private readonly GridManager _grid;
+    private readonly GoogleOAuthService? _oauth;
     private List<(AiBackend Row, IAiBackend Instance)>? _cache;
     private readonly SemaphoreSlim _lock = new(1, 1);
 
-    public BackendManager(Database db, GridManager grid)
+    [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
+    public BackendManager(Database db, GridManager grid, GoogleOAuthService? oauth = null)
     {
         _db = db;
         _grid = grid;
+        _oauth = oauth;
     }
 
     public void Invalidate()
@@ -543,17 +661,17 @@ public class BackendManager
         {
             if (_cache != null) return;
             var rows = await _db.GetEnabledBackends();
-            _cache = rows.Select(r => (r, MakeBackend(r))).ToList();
+            _cache = rows.Select(r => (r, MakeBackend(r, _oauth))).ToList();
         }
         finally { _lock.Release(); }
     }
 
-    private static IAiBackend MakeBackend(AiBackend row) => row.Type switch
+    internal static IAiBackend MakeBackend(AiBackend row, GoogleOAuthService? oauth = null) => row.Type switch
     {
-        "openai" or "openai_compat" => new OpenAiCompatBackend(row.BaseUrl, row.ApiKey),
-        "anthropic"                 => new AnthropicBackend(row.BaseUrl, row.ApiKey),
-        "gemini"                    => new GeminiBackend(row.BaseUrl, row.ApiKey),
-        _                           => new OllamaBackend(row.BaseUrl)
+        "openai" or "openai_compat" or "haven_cpp" or "haven" => new OpenAiCompatBackend(row.BaseUrl, row.ApiKey),
+        "anthropic"                                           => new AnthropicBackend(row.BaseUrl, row.ApiKey),
+        "gemini" or "gemini_oauth"                            => new GeminiBackend(row.BaseUrl, row.ApiKey, row.Type, oauth),
+        _                                                     => new OllamaBackend(row.BaseUrl)
     };
 
     public static string MakeModelId(int backendId, string modelName) => $"{backendId}:{modelName}";
@@ -566,27 +684,36 @@ public class BackendManager
         return (null, modelId);
     }
 
-    public async Task<List<ModelDescriptor>> ListAllModels()
+    public async Task<List<ModelDescriptor>> ListAllModels(int perBackendTimeoutMs = 4000)
     {
         await EnsureLoaded();
-        var results = new List<ModelDescriptor>();
-        foreach (var (row, instance) in _cache!)
+        if (_cache!.Count == 0) return new List<ModelDescriptor>();
+
+        var tasks = _cache!.Select(async entry =>
         {
+            var (row, instance) = entry;
             try
             {
-                var names = await instance.ListModels();
-                results.AddRange(names.Select(n => new ModelDescriptor(
-                    MakeModelId(row.Id, n), n, row.Id, row.Name, row.Type)));
+                var listTask = instance.ListModels();
+                var completed = await Task.WhenAny(listTask, Task.Delay(perBackendTimeoutMs));
+                if (completed != listTask)
+                {
+                    Console.Error.WriteLine($"[backends] timed out ({perBackendTimeoutMs}ms) listing from '{row.Name}' ({row.BaseUrl})");
+                    return new List<ModelDescriptor>();
+                }
+                var names = await listTask;
+                return names.Select(n => new ModelDescriptor(
+                    MakeModelId(row.Id, n), n, row.Id, row.Name, row.Type)).ToList();
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[backends] failed to list from '{row.Name}': {ex.Message}");
+                return new List<ModelDescriptor>();
             }
-        }
+        }).ToList();
 
-        // No backends configured — return empty list instead of silently using localhost.
-        // Callers should prompt the user to configure a backend via the admin panel.
-        return results;
+        var perBackend = await Task.WhenAll(tasks);
+        return perBackend.SelectMany(x => x).ToList();
     }
 
     public async Task<(IAiBackend backend, string modelName)> Resolve(string modelId)

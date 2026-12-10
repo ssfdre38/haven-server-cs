@@ -502,11 +502,12 @@ public class AdminController : ControllerBase
     private readonly IWebHostEnvironment _env;
     private readonly UpdateManager _updateManager;
     private readonly AshServer.AI.GridManager _grid;
+    private readonly AshServer.AI.GoogleOAuthService _oauth;
 
     public AdminController(Database db, AshServer.AI.BackendManager backends, IConfiguration config,
         AshServer.Personality.PersonalityLoader personality, AshServer.Plugins.PluginManager plugins,
         ILogger<AdminController> log, IWebHostEnvironment env, UpdateManager updateManager,
-        AshServer.AI.GridManager grid)
+        AshServer.AI.GridManager grid, AshServer.AI.GoogleOAuthService oauth)
     {
         _db = db;
         _backends = backends;
@@ -517,6 +518,7 @@ public class AdminController : ControllerBase
         _env = env;
         _updateManager = updateManager;
         _grid = grid;
+        _oauth = oauth;
     }
 
     private string ConfigPath => Path.Combine(_env.ContentRootPath, "config.json");
@@ -760,11 +762,23 @@ public class AdminController : ControllerBase
         return Ok(new { ok = true });
     }
 
+    private static object MapBackendSummary(AiBackend b) => new
+    {
+        b.Id,
+        b.Name,
+        b.Type,
+        b.BaseUrl,
+        ApiKeySet = !string.IsNullOrEmpty(b.ApiKey),
+        b.Enabled,
+        b.CreatedAt
+    };
+
     [HttpGet("backends")]
     public async Task<IActionResult> GetBackends()
     {
         if (!IsAdmin) return Forbid();
-        return Ok(await _db.GetAllBackends());
+        var list = await _db.GetAllBackends();
+        return Ok(list.Select(MapBackendSummary));
     }
 
     [HttpPost("backends")]
@@ -773,7 +787,7 @@ public class AdminController : ControllerBase
         if (!IsAdmin) return Forbid();
         var backend = await _db.CreateBackend(req.Name, req.Type, req.BaseUrl, req.ApiKey);
         _backends.Invalidate();
-        return Ok(backend);
+        return Ok(MapBackendSummary(backend));
     }
 
     [HttpPatch("backends/{id}")]
@@ -812,17 +826,103 @@ public class AdminController : ControllerBase
         if (row == null) return NotFound();
         try
         {
-            AshServer.AI.IAiBackend backend = row.Type == "openai"
-                ? new AshServer.AI.OpenAiCompatBackend(row.BaseUrl, row.ApiKey)
-                : new AshServer.AI.OllamaBackend(row.BaseUrl);
+            var backend = AshServer.AI.BackendManager.MakeBackend(row, _oauth);
             var models = await backend.ListModels();
-            return Ok(new { ok = true, models });
+            return Ok(new { ok = true, model_count = models.Count, models });
         }
         catch (Exception ex)
         {
             _log.LogWarning("[backend-test] Connection test failed for backend {Id}: {Message}", id, ex.Message);
             return Ok(new { ok = false, error = $"Backend connection failed: {ex.Message}" });
         }
+    }
+
+    [HttpGet("google-oauth/status")]
+    public IActionResult GetGoogleOAuthStatus()
+    {
+        if (!IsAdmin) return Forbid();
+        return Ok(_oauth.GetStatus());
+    }
+
+    [HttpPost("google-oauth/config")]
+    public IActionResult SaveGoogleOAuthConfig([FromBody] GoogleOAuthConfigRequest req)
+    {
+        if (!IsAdmin) return Forbid();
+        try
+        {
+            _oauth.SaveConfig(req.ProjectId, req.Scopes, req.ClientSecretJson, req.ClientId, req.ClientSecret, req.ClientType);
+            _backends.Invalidate();
+            return Ok(new { ok = true, status = _oauth.GetStatus() });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("google-oauth/start")]
+    public IActionResult StartGoogleOAuth([FromBody] GoogleOAuthStartRequest? req)
+    {
+        if (!IsAdmin) return Forbid();
+        try
+        {
+            var callbackUrl = $"{Request.Scheme}://{Request.Host}/api/admin/google-oauth/callback";
+            var started = _oauth.StartAuthorization(req?.Scopes, callbackUrl, req?.UseLoopback ?? true);
+            return Ok(started);
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("google-oauth/exchange")]
+    public async Task<IActionResult> ExchangeGoogleOAuth([FromBody] GoogleOAuthExchangeRequest req, CancellationToken ct)
+    {
+        if (!IsAdmin) return Forbid();
+        try
+        {
+            await _oauth.CompleteAuthorizationAsync(req.CodeOrUrl, req.State, ct);
+            _backends.Invalidate();
+            return Ok(new { ok = true, status = _oauth.GetStatus() });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [AllowAnonymous]
+    [HttpGet("google-oauth/callback")]
+    public async Task<IActionResult> GoogleOAuthCallback(
+        [FromQuery] string? code,
+        [FromQuery] string? state,
+        [FromQuery] string? error,
+        CancellationToken ct)
+    {
+        if (!string.IsNullOrWhiteSpace(error))
+            return Content(AshServer.AI.GoogleOAuthService.BuildResultHtml(false, $"Google OAuth error: {error}"), "text/html");
+
+        try
+        {
+            await _oauth.CompleteAuthorizationAsync(code, state, ct);
+            _backends.Invalidate();
+            return Content(AshServer.AI.GoogleOAuthService.BuildResultHtml(
+                true, "Google OAuth connected cleanly to Ash Server. You can close this window."), "text/html");
+        }
+        catch (Exception ex)
+        {
+            return Content(AshServer.AI.GoogleOAuthService.BuildResultHtml(false, ex.Message), "text/html");
+        }
+    }
+
+    [HttpPost("google-oauth/revoke")]
+    public async Task<IActionResult> RevokeGoogleOAuth(CancellationToken ct)
+    {
+        if (!IsAdmin) return Forbid();
+        await _oauth.RevokeLocalTokensAsync(ct);
+        _backends.Invalidate();
+        return Ok(new { ok = true, status = _oauth.GetStatus() });
     }
 
     [HttpGet("analytics")]

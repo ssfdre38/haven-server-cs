@@ -1,33 +1,34 @@
 # nfpm.yaml
-name: "ash-server"
+name: "haven-server-cs"
 arch: "amd64"
 platform: "linux"
-version: "1.2.0"
+version: "2.0.0"
 section: "utils"
 priority: "extra"
 maintainer: "Daniel Elliott <ssfdre38@msn.com>"
-description: "Hardened, security-first locally-running AI orchestrator and C# API backend."
-homepage: "https://github.com/ssfdre38/ash-server"
+description: "Haven Sovereign AI Control Plane — C# .NET 10 orchestrator for haven-cpp, haven-diffusion, HMB, RBAC, OAuth, Discord, and MCP."
+homepage: "https://github.com/ssfdre38/haven-server-cs"
 license: "MIT"
 provides:
+  - haven-server-cs
   - ash-server
 depends:
   - sqlite3
 recommends:
   - tailscale
 contents:
-  - src: "build/dist/linux-x64/ash-server"
-    dst: "/opt/ash-server/ash-server"
+  - src: "build/dist/linux-x64/haven-server-cs"
+    dst: "/opt/haven-server-cs/haven-server-cs"
     file_info:
       mode: 0755
   - src: "build/dist/linux-x64/wwwroot"
-    dst: "/opt/ash-server/wwwroot"
+    dst: "/opt/haven-server-cs/wwwroot"
   - src: "build/dist/linux-x64/personality"
-    dst: "/opt/ash-server/personality"
+    dst: "/opt/haven-server-cs/personality"
   - src: "build/dist/linux-x64/appsettings.json.example"
-    dst: "/opt/ash-server/appsettings.json.example"
-  - src: "/opt/ash-server/ash-server"
-    dst: "/usr/bin/ash-server"
+    dst: "/opt/haven-server-cs/appsettings.json.example"
+  - src: "/opt/haven-server-cs/haven-server-cs"
+    dst: "/usr/bin/haven-server-cs"
     type: "symlink"
 scripts:
   postinstall: "build/linux/postinstall.sh"

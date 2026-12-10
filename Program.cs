@@ -82,7 +82,7 @@ public class Program
         }
 
         // ── Native service hosting (auto-detects OS) ─────────────────────────
-        builder.Host.UseWindowsService(opts => opts.ServiceName = "ash-server");
+        builder.Host.UseWindowsService(opts => opts.ServiceName = "haven-server-cs");
         builder.Host.UseSystemd();
 
         // ── Config ──────────────────────────────────────────────────────────
@@ -196,7 +196,10 @@ public class Program
         }
 
         // ── Services ────────────────────────────────────────────────────────
-        var dbPath = builder.Configuration["DatabasePath"] ?? "ash_server.db";
+        var configuredDb = builder.Configuration["DatabasePath"];
+        var dbPath = !string.IsNullOrWhiteSpace(configuredDb)
+            ? configuredDb
+            : (File.Exists("ash_server.db") && !File.Exists("haven_server.db") ? "ash_server.db" : "haven_server.db");
         var db = new Database(dbPath);
         db.Initialize();
         builder.Services.AddSingleton(db);
@@ -213,8 +216,11 @@ public class Program
         var personality = new PersonalityLoader(personalityDir);
         personality.Load();
         builder.Services.AddSingleton(personality);
+        builder.Services.AddSingleton<GoogleOAuthService>();
         builder.Services.AddSingleton<BackendManager>();
         builder.Services.AddSingleton<HardwareProfiler>();
+        builder.Services.AddSingleton<HavenDiffusionService>();
+        builder.Services.AddSingleton<HavenHmbService>();
 
         builder.Services.AddSingleton<AshServer.Plugins.PluginManager>();
         builder.Services.AddSingleton<McpManager>();
@@ -294,9 +300,10 @@ public class Program
         var mcpManager = app.Services.GetRequiredService<McpManager>();
         await mcpManager.InitializeAsync();
 
-        // Initialize local backend (runs hardware profiling and starts llama-server if models exist)
+        // Initialize local Haven Full-Stack engines (attaches to live haven-cpp & haven-diffusion, or launches them cleanly)
         var profiler = app.Services.GetRequiredService<HardwareProfiler>();
         await profiler.InitializeLocalBackendAsync();
+        app.Lifetime.ApplicationStopping.Register(() => profiler.StopLocalBackend());
 
         // ── WebSocket endpoint ──────────────────────────────────────────────
         app.Map("/ws/{sessionId}", async (HttpContext ctx, string sessionId, ChatHandler chat, Database dbSvc) =>
@@ -403,7 +410,7 @@ public class Program
             Console.WriteLine("""
 
                 ⚠️  SECURITY WARNING: Public Network Exposure Detected!
-                   Your Ash Server is accessible over the public internet on a non-private IP.
+                   Your Haven Server CS is accessible over the public internet on a non-private IP.
                    We highly recommend setting up a secure mesh VPN (Tailscale) and binding
                    the Host to '127.0.0.1' or your private VPN IP in config.json.
 
@@ -412,9 +419,11 @@ public class Program
         }
 
         Console.WriteLine($"""
-            🌸 Ash Server (C#) starting on http://{host}:{port}
-               Database: {dbPath}
-               Personality: {personalityDir}
+            ⬡ Haven Server CS v2.0.0 starting on http://{host}:{port}
+               Database  : {dbPath}
+               LLM Engine: {profiler.ActiveLlmEngine} ({profiler.ActiveLlmUrl})
+               Diffusion : {profiler.ActiveDiffusionEngine} ({profiler.ActiveDiffusionUrl})
+               64-bit HMB: {(string.IsNullOrEmpty(profiler.SharedHmbVaultPath) ? "auto" : profiler.SharedHmbVaultPath)}
             """);
 
         app.Run();

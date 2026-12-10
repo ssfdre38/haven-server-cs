@@ -33,10 +33,13 @@ public class ChatHandler
     private readonly IMemoryCache  _convCache;
     private readonly ILogger<ChatHandler> _log;
     private readonly RagService _rag;
+    private readonly HavenDiffusionService? _diffusion;
+    private readonly HavenHmbService? _hmb;
 
     public ChatHandler(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp, IMemoryCache convCache,
-        ILogger<ChatHandler> log, RagService rag)
+        ILogger<ChatHandler> log, RagService rag,
+        HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null)
     {
         _db = db;
         _backends = backends;
@@ -47,6 +50,8 @@ public class ChatHandler
         _convCache = convCache;
         _log = log;
         _rag = rag;
+        _diffusion = diffusion;
+        _hmb = hmb;
     }
 
     public async Task Handle(HttpContext context, WebSocket ws, int userId, string username, bool isAdmin = false, HashSet<string>? permissions = null)
@@ -178,7 +183,7 @@ public class ChatHandler
                         if (agentMode)
                         {
                             var (backend, modelName) = await _backends.Resolve(modelId);
-                            var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag);
+                            var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, diffusion: _diffusion, hmb: _hmb);
                             await foreach (var evt in runner.Run(messages).WithCancellation(cts.Token))
                             {
                                 switch (evt.Type)

@@ -49,7 +49,7 @@ public record Message(
 public record AiBackend(
     int Id,
     string Name,
-    string Type,        // "ollama" | "openai"
+    string Type,        // "ollama" | "openai" | "openai_compat" | "anthropic" | "gemini" | "gemini_oauth"
     string BaseUrl,
     string? ApiKey,
     bool Enabled,
@@ -239,3 +239,18 @@ public record SaveThirdPartyChatRequest(
     SaveSlackProviderRequest? Slack,
     SaveTelegramProviderRequest? Telegram
 );
+
+// ── Google OAuth DTOs ──────────────────────────────────────────────────────
+
+public record GoogleOAuthConfigRequest(
+    string? ProjectId,
+    string? Scopes,
+    string? ClientSecretJson,
+    string? ClientId,
+    string? ClientSecret,
+    string? ClientType
+);
+
+public record GoogleOAuthStartRequest(string? Scopes, bool? UseLoopback);
+
+public record GoogleOAuthExchangeRequest(string CodeOrUrl, string? State);

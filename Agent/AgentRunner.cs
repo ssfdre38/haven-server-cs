@@ -25,15 +25,27 @@ public class AgentRunner
     private readonly PluginManager? _plugins;
     private readonly McpManager?    _mcp;
     private readonly RagService?    _rag;
+    private readonly HavenDiffusionService? _diffusion;
+    private readonly HavenHmbService?       _hmb;
     private readonly int _maxIterations;
 
-    public AgentRunner(IAiBackend backend, string model, PluginManager? plugins = null, McpManager? mcp = null, RagService? rag = null, int maxIterations = MaxIterations)
+    public AgentRunner(
+        IAiBackend backend,
+        string model,
+        PluginManager? plugins = null,
+        McpManager? mcp = null,
+        RagService? rag = null,
+        int maxIterations = MaxIterations,
+        HavenDiffusionService? diffusion = null,
+        HavenHmbService? hmb = null)
     {
         _backend = backend;
         _model   = model;
         _plugins = plugins;
         _mcp     = mcp;
         _rag     = rag;
+        _diffusion = diffusion;
+        _hmb     = hmb;
         _maxIterations = Math.Max(1, maxIterations);
     }
 
@@ -63,6 +75,70 @@ public class AgentRunner
                 }
                 """);
             builtins.Add(searchDocTool);
+        }
+
+        if (_diffusion != null)
+        {
+            builtins.Add(JsonSerializer.Deserialize<JsonElement>("""
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "generate_image",
+                    "description": "Generate a local image using Haven Diffusion (clean-room ISO C++20 engine supporting SD1.5, SDXL, FLUX, Diffusion Forge HavenBundle checkpoints, and live Multi-LoRA).",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {
+                        "prompt": { "type": "string", "description": "Detailed visual prompt describing the image to generate" },
+                        "negative_prompt": { "type": "string", "description": "Optional negative prompt of elements to avoid" },
+                        "width": { "type": "integer", "description": "Image width in pixels (default 512)" },
+                        "height": { "type": "integer", "description": "Image height in pixels (default 512)" },
+                        "steps": { "type": "integer", "description": "Denoising steps (default 8 for LCM/Turbo, 20 for standard)" },
+                        "model": { "type": "string", "description": "Optional checkpoint filename from /api/diffusion/models" },
+                        "lora": { "type": "string", "description": "Optional LoRA filename from /api/diffusion/loras" }
+                      },
+                      "required": ["prompt"]
+                    }
+                  }
+                }
+                """));
+        }
+
+        if (_hmb != null)
+        {
+            builtins.Add(JsonSerializer.Deserialize<JsonElement>("""
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "recall_memory",
+                    "description": "Search the shared 64-bit Hierarchical Memory Buffer (HMB) vault for persistent facts, user preferences, and past project milestones.",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {
+                        "query": { "type": "string", "description": "Search keywords or topic to recall from HMB" }
+                      },
+                      "required": ["query"]
+                    }
+                  }
+                }
+                """));
+            builtins.Add(JsonSerializer.Deserialize<JsonElement>("""
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "save_memory",
+                    "description": "Commit a permanent memory anchor into the shared 64-bit Hierarchical Memory Buffer (HMB) vault.",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {
+                        "concept": { "type": "string", "description": "Short concept title for the memory anchor" },
+                        "content": { "type": "string", "description": "Content to preserve permanently in the vault" },
+                        "category": { "type": "string", "description": "Partition: CORE_IDENTITY, EPISODIC, SEMANTIC, or EMOTIONAL" }
+                      },
+                      "required": ["concept", "content"]
+                    }
+                  }
+                }
+                """));
         }
 
         if (_plugins != null)
@@ -124,6 +200,32 @@ public class AgentRunner
                 sb.AppendLine();
             }
             return sb.ToString();
+        }
+
+        if (name == "generate_image" && _diffusion != null)
+        {
+            var prompt = args.TryGetProperty("prompt", out var p) ? p.GetString() ?? "" : "";
+            var neg = args.TryGetProperty("negative_prompt", out var np) ? np.GetString() : null;
+            var w = args.TryGetProperty("width", out var we) && we.ValueKind == JsonValueKind.Number ? we.GetInt32() : 512;
+            var h = args.TryGetProperty("height", out var he) && he.ValueKind == JsonValueKind.Number ? he.GetInt32() : 512;
+            var steps = args.TryGetProperty("steps", out var se) && se.ValueKind == JsonValueKind.Number ? se.GetInt32() : 8;
+            var model = args.TryGetProperty("model", out var me) ? me.GetString() : null;
+            var lora = args.TryGetProperty("lora", out var le) ? le.GetString() : null;
+            return await _diffusion.GenerateForAgentAsync(prompt, neg, w, h, steps, model, lora);
+        }
+
+        if (name == "recall_memory" && _hmb != null)
+        {
+            var query = args.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "";
+            return await _hmb.SearchForAgentAsync(query);
+        }
+
+        if (name == "save_memory" && _hmb != null)
+        {
+            var concept = args.TryGetProperty("concept", out var c) ? c.GetString() ?? "Memory Anchor" : "Memory Anchor";
+            var content = args.TryGetProperty("content", out var ct) ? ct.GetString() ?? "" : "";
+            var category = args.TryGetProperty("category", out var cat) ? cat.GetString() ?? "EPISODIC" : "EPISODIC";
+            return await _hmb.SaveForAgentAsync(concept, content, category);
         }
 
         // MCP tools first (external protocol servers)

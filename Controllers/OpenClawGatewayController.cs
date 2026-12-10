@@ -42,26 +42,59 @@ public class OpenClawGatewayController : ControllerBase
     private readonly Database _db;
     private readonly PromptGuard _promptGuard;
     private readonly McpManager _mcp;
+    private readonly HardwareProfiler _profiler;
+    private readonly HavenDiffusionService _diffusion;
+    private readonly HavenHmbService _hmb;
 
-    public OpenClawGatewayController(BackendManager backends, Database db, PromptGuard promptGuard, McpManager mcp)
+    public OpenClawGatewayController(
+        BackendManager backends,
+        Database db,
+        PromptGuard promptGuard,
+        McpManager mcp,
+        HardwareProfiler profiler,
+        HavenDiffusionService diffusion,
+        HavenHmbService hmb)
     {
         _backends = backends;
         _db = db;
         _promptGuard = promptGuard;
         _mcp = mcp;
+        _profiler = profiler;
+        _diffusion = diffusion;
+        _hmb = hmb;
     }
 
     [AllowAnonymous]
     [HttpGet("health")]
     [HttpGet("status")]
-    public IActionResult GetStatus()
+    public async Task<IActionResult> GetStatus(CancellationToken ct)
     {
+        var llmEngine = await _profiler.ProbeHealthEngineAsync(_profiler.ActiveLlmUrl, ct);
+        var diffHealth = await _diffusion.GetHealthAsync(ct);
+        var hmbStats = await _hmb.GetStatsAsync(ct);
+
         return Ok(new
         {
             status = "online",
-            server = "Ash Server v1.3.0 (OpenClaw Sovereign Replacement)",
-            architecture = "C# .NET 10 Enterprise Core",
-            model_engine = "gemma4-turbo (ssfdre38/gemma4-turbo)",
+            server = "Haven Server CS v2.0.0 (Sovereign Full-Stack Control Plane)",
+            architecture = "C# .NET 10 Control Plane + ISO C++20 haven-cpp + ISO C++20 haven-diffusion",
+            llm_engine = new
+            {
+                online = llmEngine != null,
+                engine = llmEngine ?? _profiler.ActiveLlmEngine,
+                url = _profiler.ActiveLlmUrl
+            },
+            diffusion_engine = new
+            {
+                online = diffHealth != null,
+                engine = diffHealth != null ? "haven-diffusion" : _profiler.ActiveDiffusionEngine,
+                url = _profiler.ActiveDiffusionUrl
+            },
+            hmb_vault = new
+            {
+                online = hmbStats != null,
+                stats = hmbStats
+            },
             privacy = "100% Sovereign Local Offline Zero-Trust",
             grid_cluster = "Master/Worker Compute Grid Active"
         });
@@ -69,21 +102,91 @@ public class OpenClawGatewayController : ControllerBase
 
     [AllowAnonymous]
     [HttpGet("models")]
-    public IActionResult GetModels()
+    public async Task<IActionResult> GetModels(CancellationToken ct)
     {
-        var models = new[]
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var items = new List<object>();
+
+        try
         {
-            new { id = "ssfdre38/gemma4-turbo", object_type = "model", created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), owned_by = "ash-server" },
-            new { id = "gemma4-turbo-e4b", object_type = "model", created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), owned_by = "ash-server" },
-            new { id = "haven-chat-v3.0.3", object_type = "model", created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), owned_by = "ash-server" },
-            new { id = "ash-sovereign-agent", object_type = "model", created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), owned_by = "ash-server" }
-        };
+            var liveLlms = await _backends.ListAllModels();
+            foreach (var m in liveLlms)
+            {
+                items.Add(new
+                {
+                    id = m.Name,
+                    qualified_id = m.Id,
+                    @object = "model",
+                    modality = "llm",
+                    created = now,
+                    owned_by = m.BackendName,
+                    backend_type = m.BackendType
+                });
+            }
+        }
+        catch { }
+
+        try
+        {
+            var diffModels = await _diffusion.ListModelsAsync(ct);
+            foreach (var dm in diffModels)
+            {
+                items.Add(new
+                {
+                    id = dm,
+                    @object = "model",
+                    modality = "image",
+                    created = now,
+                    owned_by = "haven-diffusion",
+                    backend_type = "haven_diffusion"
+                });
+            }
+        }
+        catch { }
+
+        if (items.Count == 0)
+        {
+            items.Add(new { id = "gemma4.5-e4b-iq4xs", @object = "model", modality = "llm", created = now, owned_by = "haven-server-cs" });
+            items.Add(new { id = "ava-26b-a4b-iq4xs", @object = "model", modality = "llm", created = now, owned_by = "haven-server-cs" });
+        }
 
         return Ok(new
         {
-            object_type = "list",
-            data = models
+            @object = "list",
+            data = items
         });
+    }
+
+    [HttpPost("images/generations")]
+    public async Task<IActionResult> CreateImageGeneration([FromBody] JsonElement req, CancellationToken ct)
+    {
+        if (req.ValueKind != JsonValueKind.Object ||
+            !req.TryGetProperty("prompt", out var promptEl) ||
+            string.IsNullOrWhiteSpace(promptEl.GetString()))
+        {
+            return BadRequest(new { error = "Field 'prompt' is required." });
+        }
+
+        var guardResult = _promptGuard.Check(promptEl.GetString()!, "HavenImagesGateway");
+        if (!guardResult.Safe)
+        {
+            return StatusCode(403, new
+            {
+                error = "Prompt Blocked by PromptGuard",
+                rule = guardResult.Rule,
+                reason = guardResult.Reason
+            });
+        }
+
+        try
+        {
+            var (status, raw) = await _diffusion.GenerateRawAsync(req, useNanoBanana: false, ct);
+            return new ContentResult { StatusCode = status, Content = raw, ContentType = "application/json" };
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(503, new { error = $"Haven Diffusion unreachable at {_diffusion.BaseUrl}: {ex.Message}" });
+        }
     }
 
     [HttpPost("chat/completions")]
