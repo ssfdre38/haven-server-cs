@@ -396,6 +396,9 @@
         <div class="header-subtitle" id="chat-model-label">Select a model</div>
       </div>
       <div class="header-actions">
+        <button class="icon-btn" onclick="openModelHub()" title="Download Barrer Software / Haven Models in 1 Click" style="border-color:rgba(6,182,212,0.45);color:#67e8f9;">
+          📦 Model Hub
+        </button>
         <button class="icon-btn" onclick="openDiffusionStudio()" title="Open Haven Diffusion Image Studio" style="border-color:rgba(167,139,250,0.4);color:var(--accent);">
           🎨 Image Studio
         </button>
@@ -424,10 +427,10 @@
           <div class="welcome-title">Hey, I'm Ash</div>
           <div class="welcome-sub">Your local AI assistant. Ask me anything — I'm running entirely on your machine.</div>
           <div class="welcome-chips">
-            <div class="chip" onclick="quickPrompt('Explain how transformers work')">Explain transformers</div>
+            <div class="chip" onclick="openModelHub()" style="border-color:rgba(6,182,212,0.5);color:#67e8f9;">📦 Download Sovereign Models</div>
             <div class="chip" onclick="quickPrompt('/imagine minimal glowing cyan hexagon emblem on dark obsidian background')">🎨 /imagine artwork</div>
+            <div class="chip" onclick="quickPrompt('Explain how transformers work')">Explain transformers</div>
             <div class="chip" onclick="quickPrompt('Write a Python function to sort a list of dicts')">Python code</div>
-            <div class="chip" onclick="quickPrompt('Help me debug this error:')">Debug an error</div>
           </div>
         </div>
       </div>
@@ -461,6 +464,58 @@
   </main>
 </div>
 <button id="scroll-btn" onclick="scrollBottom()" title="Scroll to bottom"><svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2 4l5 5 5-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+
+<!-- Haven Sovereign Model Hub Modal -->
+<div class="modal-overlay" id="model-hub-modal" style="display:none" onclick="if(event.target===this)closeModelHub()">
+  <div class="modal" style="max-width:860px;width:95vw;max-height:90vh;display:flex;flex-direction:column;">
+    <div class="modal-header" style="padding-bottom:12px;border-bottom:1px solid var(--border);">
+      <div>
+        <span class="modal-title">📦 Haven Sovereign Model Hub</span>
+        <div id="hub-hw-summary" style="font-size:12px;color:var(--text-muted);margin-top:2px;">Detecting hardware &amp; installed Barrer Software models…</div>
+      </div>
+      <button class="modal-close" onclick="closeModelHub()">×</button>
+    </div>
+    <div class="modal-body" style="gap:14px;">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:linear-gradient(135deg,rgba(139,92,246,0.16),rgba(6,182,212,0.12));border:1px solid rgba(139,92,246,0.35);border-radius:12px;padding:12px 14px;">
+        <div>
+          <div style="font-weight:600;font-size:14px;">🚀 New to Haven? Install the Recommended Starter Pack</div>
+          <div id="hub-starter-desc" style="font-size:12px;color:var(--text-muted);">Pulls your best hardware-matched Gemma 4.5 / Ava Vision LLM + DreamShaper 8 LCM image checkpoint in one click.</div>
+        </div>
+        <button id="hub-starter-btn" class="new-chat-btn" style="width:auto;margin-top:0;padding:8px 14px;font-weight:600;" onclick="hubStartStarterPack()">⬇ Install Starter Pack</button>
+      </div>
+
+      <div id="hub-downloads-wrap" style="display:none;background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:10px 12px;">
+        <div style="font-size:12px;font-weight:600;margin-bottom:8px;color:#67e8f9;">Active &amp; Recent Downloads</div>
+        <div id="hub-downloads-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="icon-btn hub-filter active" data-cat="all" onclick="setHubFilter('all')">All</button>
+          <button class="icon-btn hub-filter" data-cat="llm" onclick="setHubFilter('llm')">🧠 LLMs &amp; Vision</button>
+          <button class="icon-btn hub-filter" data-cat="diffusion" onclick="setHubFilter('diffusion')">🎨 Image Checkpoints</button>
+          <button class="icon-btn hub-filter" data-cat="lora" onclick="setHubFilter('lora')">✨ LoRAs</button>
+        </div>
+        <button class="icon-btn" onclick="refreshModelHub()">↺ Refresh</button>
+      </div>
+
+      <div id="hub-models-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:10px;"></div>
+
+      <div style="border-top:1px solid var(--border);padding-top:12px;">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;">Pull Any Custom Hugging Face Model (.gguf / .safetensors / .haven)</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <input id="hub-custom-url" type="url" placeholder="https://huggingface.co/ssfdre38/.../resolve/main/model.gguf" style="flex:1;min-width:240px;background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px;font-size:12px;">
+          <select id="hub-custom-cat" class="model-select" style="width:140px;">
+            <option value="llm">LLM (haven-cpp)</option>
+            <option value="diffusion">Diffusion Ckpt</option>
+            <option value="lora">LoRA</option>
+          </select>
+          <button class="icon-btn" style="border-color:rgba(6,182,212,0.5);color:#67e8f9;" onclick="hubStartCustom()">⬇ Pull URL</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- Haven Diffusion Image Studio Modal -->
 <div class="modal-overlay" id="diffusion-modal" style="display:none" onclick="if(event.target===this)closeDiffusionStudio()">
@@ -1714,6 +1769,223 @@ async function runInlineImagine(prompt) {
     removeTyping();
     appendMessage('assistant', `⚠️ Haven Diffusion error: ${e.message}`, false);
   }
+}
+
+// ── Haven Sovereign Model Hub (1-Click Barrer Software / HF Downloader) ───
+let hubData = null;
+let hubFilter = 'all';
+let hubPollTimer = null;
+
+function formatHubBytes(b) {
+  if (!b || b <= 0) return '0 B';
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  return Math.round(b / 1024) + ' KB';
+}
+
+function formatEta(sec) {
+  if (!sec || sec <= 0) return '';
+  if (sec < 60) return `${Math.round(sec)}s left`;
+  const m = Math.floor(sec / 60), s = Math.round(sec % 60);
+  return `${m}m ${s}s left`;
+}
+
+async function openModelHub() {
+  document.getElementById('model-hub-modal').style.display = 'flex';
+  await refreshModelHub();
+}
+
+function closeModelHub() {
+  document.getElementById('model-hub-modal').style.display = 'none';
+  if (hubPollTimer) { clearInterval(hubPollTimer); hubPollTimer = null; }
+}
+
+function setHubFilter(cat) {
+  hubFilter = cat;
+  document.querySelectorAll('#model-hub-modal .hub-filter').forEach(b => {
+    const active = b.dataset.cat === cat;
+    b.classList.toggle('active', active);
+    b.style.borderColor = active ? 'var(--accent)' : '';
+    b.style.color = active ? 'var(--accent)' : '';
+  });
+  renderModelHub();
+}
+
+async function refreshModelHub() {
+  try {
+    const res = await fetch('/api/models/hub', {
+      headers: token ? { Authorization: 'Bearer ' + token } : {}
+    });
+    hubData = await res.json();
+    renderModelHub();
+    syncHubPolling();
+  } catch (e) {
+    document.getElementById('hub-hw-summary').textContent = 'Failed to load Model Hub: ' + e.message;
+  }
+}
+
+function syncHubPolling() {
+  const hasActive = (hubData?.downloads || []).some(d => ['queued', 'downloading', 'loading'].includes(d.status));
+  if (hasActive && !hubPollTimer) {
+    hubPollTimer = setInterval(async () => {
+      const prevActive = (hubData?.downloads || []).some(d => ['queued', 'downloading', 'loading'].includes(d.status));
+      await refreshModelHub();
+      const stillActive = (hubData?.downloads || []).some(d => ['queued', 'downloading', 'loading'].includes(d.status));
+      if (prevActive && !stillActive) {
+        if (typeof loadModels === 'function') loadModels();
+        toast('Model download finished! Ready to use.', 'success');
+      }
+    }, 1200);
+  } else if (!hasActive && hubPollTimer) {
+    clearInterval(hubPollTimer);
+    hubPollTimer = null;
+  }
+}
+
+function renderModelHub() {
+  if (!hubData) return;
+  const hw = hubData.hardware || {};
+  document.getElementById('hub-hw-summary').textContent =
+    `Detected: ${hw.ram_gb ?? '?'} GB RAM · ${hw.cpu_cores ?? '?'} cores · ${hw.has_cuda ? 'NVIDIA CUDA' : 'CPU AVX2'} · ${hubData.installed_count ?? 0} catalog model(s) installed`;
+
+  const recLlm = (hubData.models || []).find(m => m.id === hw.recommended_llm_id);
+  if (recLlm) {
+    document.getElementById('hub-starter-desc').textContent =
+      `Tailored for your rig: ${recLlm.name} (${recLlm.size_label}) + DreamShaper 8 LCM (1.99 GB).`;
+  }
+
+  // Render downloads bar
+  const dlWrap = document.getElementById('hub-downloads-wrap');
+  const dlList = document.getElementById('hub-downloads-list');
+  const dls = hubData.downloads || [];
+  if (dls.length > 0) {
+    dlWrap.style.display = '';
+    dlList.innerHTML = dls.slice(0, 5).map(d => {
+      const active = ['queued', 'downloading', 'loading'].includes(d.status);
+      const color = d.status === 'completed' ? '#4ade80' : d.status === 'failed' ? '#f87171' : '#67e8f9';
+      const detail = d.status === 'downloading'
+        ? `${formatHubBytes(d.bytes_downloaded)} / ${formatHubBytes(d.total_bytes)} (${d.percent}%) · ${d.speed_mbps} MB/s ${formatEta(d.eta_seconds)}`
+        : d.status === 'loading' ? 'Hot-loading into haven-cpp…'
+        : d.status === 'completed' ? (d.load_result || 'Completed!')
+        : d.status === 'failed' ? (d.error || 'Failed')
+        : d.status;
+      return `<div style="font-size:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+          <span><strong>${escHtml(d.name)}</strong> <span style="color:${color};">[${escHtml(d.status)}]</span></span>
+          <span style="color:var(--text-muted);">${escHtml(detail)} ${active ? `<button class="icon-btn" style="padding:2px 8px;margin-left:6px;font-size:11px;" onclick="hubCancel('${escHtml(d.id)}')">Cancel</button>` : ''}</span>
+        </div>
+        <div style="height:6px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;">
+          <div style="height:100%;width:${Math.min(100, d.percent || 0)}%;background:${color};transition:width 0.3s;"></div>
+        </div>
+      </div>`;
+    }).join('');
+  } else {
+    dlWrap.style.display = 'none';
+  }
+
+  // Render catalog cards
+  const grid = document.getElementById('hub-models-grid');
+  const models = (hubData.models || []).filter(m => hubFilter === 'all' || m.category === hubFilter);
+  grid.innerHTML = models.map(m => {
+    const active = ['queued', 'downloading', 'loading'].includes(m.active_status);
+    const fitColor = m.fits_hardware ? '#4ade80' : '#fbbf24';
+    const actionBtn = active
+      ? `<button class="icon-btn" style="border-color:#67e8f9;color:#67e8f9;" onclick="hubCancel('${escHtml(m.active_job_id)}')">⏳ ${m.active_percent}% · Cancel</button>`
+      : m.installed
+        ? (m.category === 'llm'
+            ? `<button class="icon-btn" style="border-color:#4ade80;color:#4ade80;" onclick="hubActivate('${escHtml(m.id)}')">⚡ Load Now</button>`
+            : `<span style="font-size:12px;color:#4ade80;font-weight:600;">✓ Ready in Studio</span>`)
+        : `<button class="icon-btn" style="border-color:rgba(139,92,246,0.6);color:var(--accent);" onclick="hubDownload('${escHtml(m.id)}')">⬇ Download (${escHtml(m.size_label)})</button>`;
+
+    return `<div style="background:var(--surface2);border:1px solid ${m.recommended ? 'rgba(139,92,246,0.45)' : 'var(--border)'};border-radius:12px;padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;">
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;flex-wrap:wrap;">
+          <span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(139,92,246,0.16);color:#c4b5fd;">${escHtml(m.badge)}</span>
+          <span style="font-size:11px;color:${fitColor};">${escHtml(m.hardware_note)}</span>
+        </div>
+        <div style="font-weight:600;font-size:13.5px;margin-bottom:3px;">${escHtml(m.name)}</div>
+        <div style="font-size:12px;color:var(--text-muted);line-height:1.45;">${escHtml(m.description)}</div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.06);">
+        <a href="${escHtml(m.repo_url)}" target="_blank" style="font-size:11px;color:var(--text-muted);text-decoration:none;">${escHtml(m.repo)} ↗</a>
+        <div>${actionBtn}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function hubDownload(modelId) {
+  try {
+    const res = await fetch('/api/models/hub/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ model_id: modelId, auto_load: true })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    toast('Download started! Progress updates live below.', 'success');
+    await refreshModelHub();
+  } catch (e) { toast('Download failed: ' + e.message, 'error'); }
+}
+
+async function hubStartStarterPack() {
+  const btn = document.getElementById('hub-starter-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/models/hub/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ starter_pack: true })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    toast(data.message || 'Starter Pack download started!', 'success');
+    await refreshModelHub();
+  } catch (e) { toast('Starter Pack failed: ' + e.message, 'error'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function hubStartCustom() {
+  const url = document.getElementById('hub-custom-url').value.trim();
+  const cat = document.getElementById('hub-custom-cat').value;
+  if (!url) { toast('Paste a Hugging Face model URL first', 'error'); return; }
+  try {
+    const res = await fetch('/api/models/hub/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ url, category: cat, auto_load: true })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    document.getElementById('hub-custom-url').value = '';
+    toast('Custom Hugging Face download started!', 'success');
+    await refreshModelHub();
+  } catch (e) { toast('Custom pull failed: ' + e.message, 'error'); }
+}
+
+async function hubCancel(jobId) {
+  try {
+    await fetch('/api/models/hub/cancel/' + encodeURIComponent(jobId), {
+      method: 'POST',
+      headers: token ? { Authorization: 'Bearer ' + token } : {}
+    });
+    await refreshModelHub();
+  } catch (e) { toast('Cancel failed: ' + e.message, 'error'); }
+}
+
+async function hubActivate(modelId) {
+  toast('Loading model into haven-cpp…', 'success');
+  try {
+    const res = await fetch('/api/models/hub/activate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ model: modelId })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    toast(data.message || 'Model loaded!', 'success');
+    if (typeof loadModels === 'function') await loadModels();
+  } catch (e) { toast('Load failed: ' + e.message, 'error'); }
 }
 </script>
 </body>

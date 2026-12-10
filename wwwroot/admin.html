@@ -219,6 +219,10 @@ select.form-input{cursor:pointer}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
         AI Backends
       </button>
+      <button class="nav-item" data-tab="model-hub" data-title="Sovereign Model Hub" data-sub="1-Click download &amp; hot-load Barrer Software LLMs, Vision, Diffusion &amp; LoRAs">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        Model Hub
+      </button>
       <button class="nav-item" data-tab="grid" data-title="Compute Grid" data-sub="Cluster self-hosted worker nodes">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
         Compute Grid
@@ -301,25 +305,18 @@ select.form-input{cursor:pointer}
 
       <!-- Overview -->
       <div class="tab-content active" id="overview">
-        <!-- Setup banner: shown when no AI backend is detected -->
-        <div id="setup-banner" style="display:none;" class="card" style="border-color:var(--warning);background:var(--surface2);">
+        <!-- Setup banner: shown when no AI model is detected -->
+        <div id="setup-banner" style="display:none;border-color:var(--accent);background:var(--surface2);" class="card">
           <div style="display:flex;align-items:flex-start;gap:16px;">
-            <div style="font-size:32px;line-height:1;">⚠️</div>
+            <div style="font-size:32px;line-height:1;">📦</div>
             <div style="flex:1;">
-              <div class="card-title" style="color:var(--warning);margin-bottom:6px;">No AI Backend Detected</div>
-              <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">Ash can't find a running AI backend. You need Ollama (or another compatible server) to use chat.</p>
-              <div style="font-size:13px;margin-bottom:12px;">
-                <strong>Quick setup with Ollama:</strong>
-                <ol style="margin:8px 0 0 18px;line-height:2;">
-                  <li>Download &amp; install from <a href="https://ollama.com/download" target="_blank" style="color:var(--accent);">ollama.com/download</a></li>
-                  <li>Open a terminal and run: <code style="background:var(--bg);padding:2px 6px;border-radius:4px;font-size:12px;">ollama pull gemma4-turbo:e4b</code></li>
-                  <li>Ollama starts automatically — then <button class="btn btn-sm" onclick="checkBackendDetection()" style="vertical-align:middle;">Check Again</button></li>
-                </ol>
-              </div>
+              <div class="card-title" style="color:var(--accent);margin-bottom:6px;">Get Started in 1 Click — Download Your First Sovereign Model</div>
+              <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">No local LLM weights are loaded yet. Pull official Barrer Software models (<strong>Gemma 4.5 Turbo</strong>, <strong>Ava 4.5 26B MoE</strong>, <strong>Haven Chat v5.0</strong>, and <strong>DreamShaper 8 LCM</strong>) directly inside the built-in Model Hub — zero Ollama required.</p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button class="btn btn-primary btn-sm" onclick="switchTab('backends')">→ Add a Backend</button>
+                <button class="btn btn-primary btn-sm" onclick="switchTab('model-hub')">📦 Open Model Hub</button>
+                <button class="btn btn-sm" onclick="adminHubStarterPack()">🚀 Install Recommended Starter Pack</button>
+                <button class="btn btn-sm" onclick="switchTab('backends')">→ Configure Backends</button>
                 <button class="btn btn-sm" onclick="checkBackendDetection()">↺ Check Again</button>
-                <a href="https://ollama.com/download" target="_blank" class="btn btn-sm">Download Ollama</a>
               </div>
             </div>
           </div>
@@ -331,9 +328,12 @@ select.form-input{cursor:pointer}
           <div class="stat-card"><div class="stat-label">Plugins</div><div class="stat-value" id="stat-plugins">—</div><div class="stat-sub" id="stat-plugins-enabled"></div></div>
         </div>
         <div class="card" style="margin-bottom:20px;">
-          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center;">
+          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <span>⬡ Haven Sovereign Full-Stack Engines</span>
-            <button class="btn btn-sm" onclick="loadHavenStackStatus()">↺ Refresh Stack</button>
+            <div style="display:flex; gap:8px;">
+              <button class="btn btn-primary btn-sm" onclick="switchTab('model-hub')">📦 Download Models</button>
+              <button class="btn btn-sm" onclick="loadHavenStackStatus()">↺ Refresh Stack</button>
+            </div>
           </div>
           <table class="kv-table">
             <tr>
@@ -442,6 +442,55 @@ select.form-input{cursor:pointer}
             <thead><tr><th>ID</th><th>Username</th><th>Email</th><th>Role</th><th>Joined</th><th>Last Login</th><th>Actions</th></tr></thead>
             <tbody></tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Sovereign Model Hub -->
+      <div class="tab-content" id="model-hub">
+        <div class="card" style="margin-bottom:16px;border-color:var(--accent-glow);background:linear-gradient(135deg,rgba(139,92,246,0.12),rgba(6,182,212,0.08));">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;">
+            <div>
+              <div class="card-title" style="margin-bottom:4px;">🚀 1-Click Sovereign Starter Pack</div>
+              <div id="admin-hub-hw" style="font-size:13px;color:var(--text-muted);">Detecting hardware profile &amp; local model directories…</div>
+              <div id="admin-hub-dirs" class="mono" style="font-size:11px;color:var(--text-muted);margin-top:6px;"></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="admin-hub-starter-btn" class="btn btn-primary" onclick="adminHubStarterPack()">⬇ Install Recommended Starter Pack</button>
+              <button class="btn" onclick="loadAdminModelHub()">↺ Refresh Catalog</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="admin-hub-dl-card" class="card" style="display:none;margin-bottom:16px;">
+          <div class="card-title">Active &amp; Recent Downloads</div>
+          <div id="admin-hub-dl-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+            <div class="card-title" style="margin-bottom:0;">Official Barrer Software / Haven Model Catalog</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-sm admin-hub-cat btn-primary" data-cat="all" onclick="setAdminHubCat('all')">All (19)</button>
+              <button class="btn btn-sm admin-hub-cat" data-cat="llm" onclick="setAdminHubCat('llm')">🧠 LLMs &amp; Vision (12)</button>
+              <button class="btn btn-sm admin-hub-cat" data-cat="diffusion" onclick="setAdminHubCat('diffusion')">🎨 Diffusion (3)</button>
+              <button class="btn btn-sm admin-hub-cat" data-cat="lora" onclick="setAdminHubCat('lora')">✨ LoRAs (4)</button>
+            </div>
+          </div>
+          <div id="admin-hub-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Pull Custom Model from Hugging Face</div>
+          <p style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Paste any direct <code>https://huggingface.co/...</code> link ending in <code>.gguf</code>, <code>.safetensors</code>, or <code>.haven</code>. Resumable downloads save straight into your configured Haven Suite folder.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input type="url" id="admin-hub-custom-url" class="form-input" style="flex:1;min-width:260px;" placeholder="https://huggingface.co/ssfdre38/gemma4.5-turbo-gguf/resolve/main/gemma4.5-e4b-iq4xs-mmproj.gguf">
+            <select id="admin-hub-custom-cat" class="form-input" style="width:170px;">
+              <option value="llm">LLM (haven-cpp)</option>
+              <option value="diffusion">Diffusion Checkpoint</option>
+              <option value="lora">LoRA</option>
+            </select>
+            <button class="btn btn-primary" onclick="adminHubCustomDownload()">⬇ Pull Custom Model</button>
+          </div>
         </div>
       </div>
 
@@ -559,6 +608,55 @@ select.form-input{cursor:pointer}
             <thead><tr><th>User</th><th>Provider</th><th>External ID</th><th>External Username</th><th>Linked</th><th></th></tr></thead>
             <tbody><tr><td colspan="6" style="text-align:center;color:var(--text-muted)">Loading...</td></tr></tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Sovereign Model Hub -->
+      <div class="tab-content" id="model-hub">
+        <div class="card" style="margin-bottom:16px;border-color:var(--accent-glow);background:linear-gradient(135deg,rgba(139,92,246,0.12),rgba(6,182,212,0.08));">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;">
+            <div>
+              <div class="card-title" style="margin-bottom:4px;">🚀 1-Click Sovereign Starter Pack</div>
+              <div id="admin-hub-hw" style="font-size:13px;color:var(--text-muted);">Detecting hardware profile &amp; local model directories…</div>
+              <div id="admin-hub-dirs" class="mono" style="font-size:11px;color:var(--text-muted);margin-top:6px;"></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="admin-hub-starter-btn" class="btn btn-primary" onclick="adminHubStarterPack()">⬇ Install Recommended Starter Pack</button>
+              <button class="btn" onclick="loadAdminModelHub()">↺ Refresh Catalog</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="admin-hub-dl-card" class="card" style="display:none;margin-bottom:16px;">
+          <div class="card-title">Active &amp; Recent Downloads</div>
+          <div id="admin-hub-dl-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+            <div class="card-title" style="margin-bottom:0;">Official Barrer Software / Haven Model Catalog</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-sm admin-hub-cat btn-primary" data-cat="all" onclick="setAdminHubCat('all')">All (19)</button>
+              <button class="btn btn-sm admin-hub-cat" data-cat="llm" onclick="setAdminHubCat('llm')">🧠 LLMs &amp; Vision (12)</button>
+              <button class="btn btn-sm admin-hub-cat" data-cat="diffusion" onclick="setAdminHubCat('diffusion')">🎨 Diffusion (3)</button>
+              <button class="btn btn-sm admin-hub-cat" data-cat="lora" onclick="setAdminHubCat('lora')">✨ LoRAs (4)</button>
+            </div>
+          </div>
+          <div id="admin-hub-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Pull Custom Model from Hugging Face</div>
+          <p style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Paste any direct <code>https://huggingface.co/...</code> link ending in <code>.gguf</code>, <code>.safetensors</code>, or <code>.haven</code>. Resumable downloads save straight into your configured Haven Suite folder.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input type="url" id="admin-hub-custom-url" class="form-input" style="flex:1;min-width:260px;" placeholder="https://huggingface.co/ssfdre38/gemma4.5-turbo-gguf/resolve/main/gemma4.5-e4b-iq4xs-mmproj.gguf">
+            <select id="admin-hub-custom-cat" class="form-input" style="width:170px;">
+              <option value="llm">LLM (haven-cpp)</option>
+              <option value="diffusion">Diffusion Checkpoint</option>
+              <option value="lora">LoRA</option>
+            </select>
+            <button class="btn btn-primary" onclick="adminHubCustomDownload()">⬇ Pull Custom Model</button>
+          </div>
         </div>
       </div>
 
@@ -1373,6 +1471,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     if (tab === 'updates') checkUpdates();
     if (tab === 'grid') loadGridNodes();
     if (tab === 'database') loadDatabaseStatus();
+    if (tab === 'model-hub') loadAdminModelHub();
   });
 });
 
@@ -3420,6 +3519,190 @@ function setGridUIRole(role) {
 document.addEventListener('DOMContentLoaded', () => {
   setTimeout(() => { setGridUIRole('master'); }, 100);
 });
+
+/* ── Sovereign Model Hub (Admin Control Plane) ─────────────────────────── */
+let adminHubState = null;
+let adminHubCat = 'all';
+let adminHubTimer = null;
+
+function hubEsc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function fmtHubBytes(b) {
+  if (!b || b <= 0) return '0 B';
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  return Math.round(b / 1024) + ' KB';
+}
+
+function setAdminHubCat(cat) {
+  adminHubCat = cat;
+  document.querySelectorAll('.admin-hub-cat').forEach(b => b.classList.toggle('btn-primary', b.dataset.cat === cat));
+  renderAdminModelHub();
+}
+
+async function loadAdminModelHub() {
+  try {
+    const resp = await fetch('/api/models/hub', { headers: { Authorization: `Bearer ${token}` } });
+    adminHubState = await resp.json();
+    renderAdminModelHub();
+    const active = (adminHubState.downloads || []).some(d => ['queued', 'downloading', 'loading'].includes(d.status));
+    if (active && !adminHubTimer) {
+      adminHubTimer = setInterval(async () => {
+        const wasActive = (adminHubState?.downloads || []).some(d => ['queued', 'downloading', 'loading'].includes(d.status));
+        await loadAdminModelHub();
+        const stillActive = (adminHubState?.downloads || []).some(d => ['queued', 'downloading', 'loading'].includes(d.status));
+        if (wasActive && !stillActive) {
+          toast('Model download complete!', 'success');
+          loadStats();
+        }
+      }, 1200);
+    } else if (!active && adminHubTimer) {
+      clearInterval(adminHubTimer);
+      adminHubTimer = null;
+    }
+  } catch (err) { console.error('loadAdminModelHub:', err); }
+}
+
+function renderAdminModelHub() {
+  if (!adminHubState) return;
+  const hw = adminHubState.hardware || {};
+  const dirs = adminHubState.directories || {};
+  const rec = (adminHubState.models || []).find(m => m.id === hw.recommended_llm_id);
+  document.getElementById('admin-hub-hw').textContent =
+    `Hardware: ${hw.ram_gb ?? '?'} GB RAM · ${hw.cpu_cores ?? '?'} cores · ${hw.has_cuda ? 'NVIDIA CUDA' : 'CPU AVX2'} · Recommended Starter: ${rec ? rec.name : 'Gemma 4.5 E4B Vision'} + DreamShaper 8 LCM`;
+  document.getElementById('admin-hub-dirs').textContent =
+    `LLM: ${dirs.llm || ''}  |  Diffusion: ${dirs.diffusion || ''}  |  LoRAs: ${dirs.lora || ''}`;
+
+  const dlCard = document.getElementById('admin-hub-dl-card');
+  const dlList = document.getElementById('admin-hub-dl-list');
+  const dls = adminHubState.downloads || [];
+  if (dls.length > 0) {
+    dlCard.style.display = '';
+    dlList.innerHTML = dls.slice(0, 6).map(d => {
+      const active = ['queued', 'downloading', 'loading'].includes(d.status);
+      const col = d.status === 'completed' ? 'var(--success,#4ade80)' : d.status === 'failed' ? 'var(--danger,#f87171)' : '#67e8f9';
+      const detail = d.status === 'downloading'
+        ? `${fmtHubBytes(d.bytes_downloaded)} / ${fmtHubBytes(d.total_bytes)} (${d.percent}%) · ${d.speed_mbps} MB/s`
+        : d.status === 'loading' ? 'Registering folder & hot-loading into haven-cpp…'
+        : d.status === 'completed' ? (d.load_result || 'Saved cleanly')
+        : (d.error || d.status);
+      return `<div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;margin-bottom:4px;">
+          <span><strong>${hubEsc(d.name)}</strong> <span class="badge" style="margin-left:6px;color:${col};">${hubEsc(d.status)}</span></span>
+          <span class="txt-muted">${hubEsc(detail)} ${active ? `<button class="btn btn-sm" style="margin-left:8px;padding:2px 8px;" onclick="adminHubCancel('${hubEsc(d.id)}')">Cancel</button>` : ''}</span>
+        </div>
+        <div style="height:6px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;">
+          <div style="height:100%;width:${Math.min(100, d.percent || 0)}%;background:${col};transition:width 0.3s;"></div>
+        </div>
+      </div>`;
+    }).join('');
+  } else {
+    dlCard.style.display = 'none';
+  }
+
+  const grid = document.getElementById('admin-hub-grid');
+  const items = (adminHubState.models || []).filter(m => adminHubCat === 'all' || m.category === adminHubCat);
+  grid.innerHTML = items.map(m => {
+    const active = ['queued', 'downloading', 'loading'].includes(m.active_status);
+    const fitBadge = m.fits_hardware
+      ? `<span class="badge badge-success">${hubEsc(m.hardware_note)}</span>`
+      : `<span class="badge badge-muted">${hubEsc(m.hardware_note)}</span>`;
+    const btn = active
+      ? `<button class="btn btn-sm" onclick="adminHubCancel('${hubEsc(m.active_job_id)}')">⏳ ${m.active_percent}% · Cancel</button>`
+      : m.installed
+        ? (m.category === 'llm'
+            ? `<button class="btn btn-primary btn-sm" onclick="adminHubActivate('${hubEsc(m.id)}')">⚡ Load in haven-cpp</button>`
+            : `<span class="badge badge-success">✓ Installed</span>`)
+        : `<button class="btn btn-primary btn-sm" onclick="adminHubDownload('${hubEsc(m.id)}')">⬇ Download (${hubEsc(m.size_label)})</button>`;
+
+    return `<div style="background:var(--surface2);border:1px solid ${m.recommended ? 'var(--accent-glow)' : 'var(--border)'};border-radius:10px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px;">
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+          <span class="badge">${hubEsc(m.badge)}</span>
+          ${fitBadge}
+        </div>
+        <div style="font-weight:600;font-size:14px;margin-bottom:4px;">${hubEsc(m.name)}</div>
+        <div style="font-size:12px;color:var(--text-muted);line-height:1.45;">${hubEsc(m.description)}</div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
+        <a href="${hubEsc(m.repo_url)}" target="_blank" class="mono txt-muted" style="font-size:11px;">${hubEsc(m.repo)} ↗</a>
+        <div>${btn}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function adminHubDownload(modelId) {
+  try {
+    const resp = await fetch('/api/models/hub/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model_id: modelId, auto_load: true })
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+    toast('Download started!', 'success');
+    await loadAdminModelHub();
+  } catch (err) { toast('Download failed: ' + err.message, 'error'); }
+}
+
+async function adminHubStarterPack() {
+  try {
+    const resp = await fetch('/api/models/hub/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ starter_pack: true })
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+    toast(d.message || 'Starter Pack download started!', 'success');
+    switchTab('model-hub');
+    await loadAdminModelHub();
+  } catch (err) { toast('Starter Pack failed: ' + err.message, 'error'); }
+}
+
+async function adminHubCustomDownload() {
+  const url = document.getElementById('admin-hub-custom-url').value.trim();
+  const category = document.getElementById('admin-hub-custom-cat').value;
+  if (!url) { toast('Paste a Hugging Face model URL first', 'error'); return; }
+  try {
+    const resp = await fetch('/api/models/hub/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ url, category, auto_load: true })
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+    document.getElementById('admin-hub-custom-url').value = '';
+    toast('Custom Hugging Face download started!', 'success');
+    await loadAdminModelHub();
+  } catch (err) { toast('Custom pull failed: ' + err.message, 'error'); }
+}
+
+async function adminHubCancel(jobId) {
+  await fetch('/api/models/hub/cancel/' + encodeURIComponent(jobId), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  await loadAdminModelHub();
+}
+
+async function adminHubActivate(modelId) {
+  toast('Loading model into haven-cpp…');
+  try {
+    const resp = await fetch('/api/models/hub/activate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: modelId })
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+    toast(d.message || 'Model loaded!', 'success');
+    loadStats();
+  } catch (err) { toast('Load failed: ' + err.message, 'error'); }
+}
 </script>
 </body>
 </html>

@@ -221,6 +221,7 @@ public class Program
         builder.Services.AddSingleton<HardwareProfiler>();
         builder.Services.AddSingleton<HavenDiffusionService>();
         builder.Services.AddSingleton<HavenHmbService>();
+        builder.Services.AddSingleton<HavenModelHubService>();
 
         builder.Services.AddSingleton<AshServer.Plugins.PluginManager>();
         builder.Services.AddSingleton<McpManager>();

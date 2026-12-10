@@ -235,6 +235,7 @@ public class HavenHmbService
 {
     private readonly HardwareProfiler _profiler;
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private static readonly HttpClient LoadHttp = new() { Timeout = TimeSpan.FromMinutes(3) };
 
     public HavenHmbService(HardwareProfiler profiler)
     {
@@ -255,6 +256,14 @@ public class HavenHmbService
     {
         var payload = JsonSerializer.Serialize(new { model });
         using var req = CreateReq(HttpMethod.Post, "/v1/models/load", new StringContent(payload, Encoding.UTF8, "application/json"));
+        using var resp = await LoadHttp.SendAsync(req, ct);
+        return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync(ct));
+    }
+
+    public async Task<(int StatusCode, string RawJson)> RegisterModelDirectoryAsync(string directory, CancellationToken ct = default)
+    {
+        var payload = JsonSerializer.Serialize(new { directory });
+        using var req = CreateReq(HttpMethod.Post, "/api/models/directory", new StringContent(payload, Encoding.UTF8, "application/json"));
         using var resp = await Http.SendAsync(req, ct);
         return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync(ct));
     }

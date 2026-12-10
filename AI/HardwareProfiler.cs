@@ -348,9 +348,14 @@ public class HardwareProfiler
 
         var preferredModels = new[]
         {
+            "gemma4.5-e4b-iq4xs-mmproj.gguf",
+            "gemma4.5-e4b-haven-turbo-iq4xs.gguf",
+            "ava-4.5-26b-turbo-iq4xs-mmproj.gguf",
+            "ava-4.5-26b-haven-turbo-iq4xs.gguf",
+            "gemma4.5-e2b-iq4xs-mmproj.gguf",
             "gemma4.5-e4b-iq4xs.gguf",
             "ava-26b-a4b-iq4xs.gguf",
-            "gemma-4-12B-it-IQ4_XS.gguf",
+            "gemma4-12b-iq4xs-mmproj.gguf",
             "haven-chat-v5.0.gguf",
             "haven-chat-v4.0.gguf",
             "haven-chat-v3.0.3.gguf"
@@ -369,7 +374,7 @@ public class HardwareProfiler
             try
             {
                 var ggufFiles = Directory.GetFiles(dir, "*.gguf")
-                    .Where(f => !Path.GetFileName(f).Contains("mmproj", StringComparison.OrdinalIgnoreCase))
+                    .Where(f => !Path.GetFileName(f).StartsWith("mmproj", StringComparison.OrdinalIgnoreCase))
                     .ToArray();
                 if (ggufFiles.Length > 0) return ggufFiles[0];
             }

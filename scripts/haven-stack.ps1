@@ -128,18 +128,32 @@ if ($Status) {
 
 # Optional First-Run Starter Model Bootstrapper (Official Barrer Software / ssfdre38 Hugging Face Weights)
 if ($BootstrapModels) {
-    $ModelsDir = Join-Path $UserHome "models"
-    New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
-    $existingGguf = Get-ChildItem -Path $ModelsDir -Filter "*.gguf" -ErrorAction SilentlyContinue
+    $LlmDir  = if ($CfgModelsDir)     { $CfgModelsDir }     else { Join-Path $UserHome "HavenSuite\models\llm" }
+    $DiffDir = if ($CfgDiffModelsDir) { $CfgDiffModelsDir } else { Join-Path $UserHome "HavenSuite\models\diffusion" }
+    New-Item -ItemType Directory -Force -Path $LlmDir, $DiffDir | Out-Null
+
+    $existingGguf = Get-ChildItem -Path $LlmDir -Filter "*.gguf" -ErrorAction SilentlyContinue
     if ($existingGguf.Count -eq 0) {
-        $starterUrl = "https://huggingface.co/ssfdre38/gemma-4-E4B-it-IQ4_XS/resolve/main/gemma-4-E4B-it-IQ4_XS.gguf"
-        $starterOut = Join-Path $ModelsDir "gemma-4-E4B-it-IQ4_XS.gguf"
-        Info "Downloading starter sovereign LLM weights (Gemma 4 E4B IQ4_XS) -> $starterOut"
-        & curl.exe -fL --progress-bar -o $starterOut $starterUrl
-        if ($LASTEXITCODE -eq 0) { Ok "Starter LLM weights downloaded." }
-        else { Warn "Starter download skipped/failed — place any .gguf model in $ModelsDir or configure in /admin.html." }
+        $starterUrl = "https://huggingface.co/ssfdre38/gemma4.5-turbo-gguf/resolve/main/gemma4.5-e4b-iq4xs-mmproj.gguf"
+        $starterOut = Join-Path $LlmDir "gemma4.5-e4b-iq4xs-mmproj.gguf"
+        Info "Downloading starter sovereign LLM + Vision weights (Gemma 4.5 E4B Vision IQ4_XS, 5.63 GB) -> $starterOut"
+        & curl.exe -fL -C - --progress-bar -o $starterOut $starterUrl
+        if ($LASTEXITCODE -eq 0) { Ok "Starter LLM + Vision weights downloaded." }
+        else { Warn "Starter LLM download skipped/failed — use the built-in Model Hub inside http://127.0.0.1:$GatewayPort." }
     } else {
-        Ok "Local GGUF models already present in $ModelsDir ($($existingGguf.Count) file(s))."
+        Ok "Local GGUF models already present in $LlmDir ($($existingGguf.Count) file(s))."
+    }
+
+    $existingDiff = Get-ChildItem -Path $DiffDir -Include "*.safetensors","*.gguf","*.haven" -Recurse -ErrorAction SilentlyContinue
+    if ($existingDiff.Count -eq 0) {
+        $diffUrl = "https://huggingface.co/haven-ai-companion/haven-sd-dreamshaper-lcm/resolve/main/DreamShaper8_LCM.safetensors"
+        $diffOut = Join-Path $DiffDir "DreamShaper8_LCM.safetensors"
+        Info "Downloading starter Diffusion checkpoint (DreamShaper 8 LCM, 1.99 GB) -> $diffOut"
+        & curl.exe -fL -C - --progress-bar -o $diffOut $diffUrl
+        if ($LASTEXITCODE -eq 0) { Ok "Starter Diffusion checkpoint downloaded." }
+        else { Warn "Starter Diffusion download skipped/failed — pull any checkpoint from the built-in Model Hub." }
+    } else {
+        Ok "Local Diffusion checkpoints already present in $DiffDir ($($existingDiff.Count) file(s))."
     }
 }
 

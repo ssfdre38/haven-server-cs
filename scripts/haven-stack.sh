@@ -49,6 +49,18 @@ if [[ "$MODE" == "--status" || "$MODE" == "status" ]]; then
     exit 0
 fi
 
+if [[ "$MODE" == "--bootstrap-models" || "$MODE" == "bootstrap" ]]; then
+    mkdir -p "$HOME/HavenSuite/models/llm" "$HOME/HavenSuite/models/diffusion" "$HOME/HavenSuite/models/loras"
+    info "Downloading starter Gemma 4.5 E4B Vision (5.63 GB) -> $HOME/HavenSuite/models/llm/"
+    curl -fL -C - --progress-bar -o "$HOME/HavenSuite/models/llm/gemma4.5-e4b-iq4xs-mmproj.gguf" \
+        "https://huggingface.co/ssfdre38/gemma4.5-turbo-gguf/resolve/main/gemma4.5-e4b-iq4xs-mmproj.gguf"
+    info "Downloading starter DreamShaper 8 LCM (1.99 GB) -> $HOME/HavenSuite/models/diffusion/"
+    curl -fL -C - --progress-bar -o "$HOME/HavenSuite/models/diffusion/DreamShaper8_LCM.safetensors" \
+        "https://huggingface.co/haven-ai-companion/haven-sd-dreamshaper-lcm/resolve/main/DreamShaper8_LCM.safetensors"
+    ok "Starter Sovereign Models downloaded! Start the stack with: haven-suite"
+    exit 0
+fi
+
 LLM_BIN="$(find_bin "$REPO_ROOT/bin/haven-server" "$(command -v haven-server 2>/dev/null || true)" || true)"
 if is_up "http://127.0.0.1:$LLM_PORT/health"; then
     ok "haven-cpp already online at http://127.0.0.1:$LLM_PORT"

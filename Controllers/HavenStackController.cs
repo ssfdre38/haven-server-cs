@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Security.Claims;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,6 +16,7 @@ namespace AshServer.Controllers;
 ///   - haven-server-cs (C# .NET 10 Control Plane)
 ///   - haven-cpp (Bare-metal C++20 LLM + Vision + 64-bit HMB Vault)
 ///   - haven-diffusion (Bare-metal C++20 Diffusion + Multi-LoRA + ESRGAN)
+///   - Built-in Sovereign Model Hub (1-Click Barrer Software / Hugging Face downloader)
 /// </summary>
 [ApiController]
 [Route("api")]
@@ -24,19 +26,24 @@ public class HavenStackController : ControllerBase
     private readonly BackendManager _backends;
     private readonly HavenDiffusionService _diffusion;
     private readonly HavenHmbService _hmb;
+    private readonly HavenModelHubService _modelHub;
     private readonly PromptGuard _promptGuard;
+
+    private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
 
     public HavenStackController(
         HardwareProfiler profiler,
         BackendManager backends,
         HavenDiffusionService diffusion,
         HavenHmbService hmb,
+        HavenModelHubService modelHub,
         PromptGuard promptGuard)
     {
         _profiler = profiler;
         _backends = backends;
         _diffusion = diffusion;
         _hmb = hmb;
+        _modelHub = modelHub;
         _promptGuard = promptGuard;
     }
 
@@ -63,7 +70,7 @@ public class HavenStackController : ControllerBase
             control_plane = new
             {
                 name = "haven-server-cs",
-                version = "2.0.0",
+                version = "2.0.1",
                 runtime = ".NET 10"
             },
             llm = new
@@ -231,5 +238,114 @@ public class HavenStackController : ControllerBase
         {
             return StatusCode(503, new { ok = false, error = $"HMB save failed: {ex.Message}" });
         }
+    }
+
+    // ── Built-In Sovereign Model Hub (1-Click Downloader) ─────────────────────
+
+    [AllowAnonymous]
+    [HttpGet("models/hub")]
+    public IActionResult GetModelHub()
+    {
+        return Ok(_modelHub.GetHubOverview());
+    }
+
+    [Authorize]
+    [HttpGet("models/hub/downloads")]
+    public IActionResult GetModelHubDownloads()
+    {
+        return Ok(new { downloads = _modelHub.GetDownloadsSnapshot() });
+    }
+
+    [Authorize]
+    [HttpPost("models/hub/download")]
+    public IActionResult StartModelDownload([FromBody] JsonElement body)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges are required to download models to the server." });
+
+        static string? GetStr(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+                if (el.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String)
+                    return v.GetString();
+            return null;
+        }
+        static bool? GetBool(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+                if (el.TryGetProperty(k, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False))
+                    return v.GetBoolean();
+            return null;
+        }
+
+        var autoLoad = GetBool(body, "auto_load", "autoLoad") ?? true;
+        var starterPack = GetBool(body, "starter_pack", "starterPack") ?? false;
+        var modelId = GetStr(body, "model_id", "modelId");
+        var url = GetStr(body, "url");
+        var category = GetStr(body, "category") ?? "llm";
+
+        if (starterPack)
+        {
+            var profile = _profiler.LastProfile ?? _profiler.ProfileSystem();
+            var ramGb = profile.TotalRamGb;
+            var llmId = ramGb >= 24 ? "ava-4.5-26b-vision"
+                      : ramGb >= 10 ? "gemma4.5-e4b-vision"
+                      : ramGb >= 8  ? "gemma4.5-e2b-vision"
+                      : "gemma4.5-e2b-haven-turbo";
+
+            var r1 = _modelHub.StartCuratedDownload(llmId, autoLoad: true);
+            var r2 = _modelHub.StartCuratedDownload("dreamshaper8-lcm-safetensors", autoLoad: false);
+            return Ok(new
+            {
+                ok = r1.Ok && r2.Ok,
+                jobs = new[] { r1.Job, r2.Job },
+                message = $"Started Sovereign Starter Pack ({r1.Job?.Name} + {r2.Job?.Name})."
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(modelId))
+        {
+            var (ok, err, job) = _modelHub.StartCuratedDownload(modelId, autoLoad);
+            if (!ok) return BadRequest(new { ok = false, error = err });
+            return Ok(new { ok = true, job });
+        }
+
+        if (!string.IsNullOrWhiteSpace(url))
+        {
+            var (ok, err, job) = _modelHub.StartCustomDownload(url, category, autoLoad);
+            if (!ok) return BadRequest(new { ok = false, error = err });
+            return Ok(new { ok = true, job });
+        }
+
+        return BadRequest(new { ok = false, error = "Provide 'model_id', 'url', or 'starter_pack: true'." });
+    }
+
+    [Authorize]
+    [HttpPost("models/hub/cancel/{jobId}")]
+    public IActionResult CancelModelDownload(string jobId)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges required." });
+
+        var cancelled = _modelHub.CancelDownload(jobId);
+        return Ok(new { ok = cancelled, job_id = jobId });
+    }
+
+    public record ActivateModelRequest(string Model);
+
+    [Authorize]
+    [HttpPost("models/hub/activate")]
+    public async Task<IActionResult> ActivateInstalledModel([FromBody] ActivateModelRequest req, CancellationToken ct)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges required." });
+
+        if (string.IsNullOrWhiteSpace(req.Model))
+            return BadRequest(new { ok = false, error = "Field 'model' is required." });
+
+        var (ok, message) = await _modelHub.ActivateInstalledModelAsync(req.Model, ct);
+        return ok ? Ok(new { ok = true, message }) : StatusCode(400, new { ok = false, error = message });
     }
 }
