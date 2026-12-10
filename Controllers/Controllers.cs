@@ -28,10 +28,11 @@ public class AuthController : ControllerBase
     }
 
     [HttpGet("config")]
-    public IActionResult GetConfig() => Ok(new
+    public async Task<IActionResult> GetConfig() => Ok(new
     {
         require_auth = _config.GetValue("RequireAuth", true),
-        allow_registration = _config.GetValue("AllowRegistration", true)
+        allow_registration = _config.GetValue("AllowRegistration", true),
+        has_users = (await _db.CountUsers()) > 0
     });
 
     [HttpPost("register")]

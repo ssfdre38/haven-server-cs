@@ -315,10 +315,10 @@
 <div id="login-overlay">
   <div class="login-card">
     <div class="login-logo">
-      <div class="login-logo-icon"><img src="/static/icon.png" alt="Ash Server"></div>
+      <div class="login-logo-icon"><img src="/static/icon.png" alt="Haven AI Suite"></div>
       <div>
-        <div class="login-logo-text">Ash</div>
-        <div class="login-logo-sub">Sign in to continue</div>
+        <div class="login-logo-text">Haven AI Suite</div>
+        <div class="login-logo-sub" id="login-logo-sub">Sign in to continue</div>
       </div>
     </div>
     <div id="login-form">
@@ -426,6 +426,11 @@
           <div class="welcome-icon">🌸</div>
           <div class="welcome-title">Hey, I'm Ash</div>
           <div class="welcome-sub">Your local AI assistant. Ask me anything — I'm running entirely on your machine.</div>
+          <div id="no-models-banner" style="display:none;max-width:520px;margin:4px auto 8px;padding:12px 16px;border-radius:12px;background:linear-gradient(135deg,rgba(139,92,246,0.18),rgba(6,182,212,0.14));border:1px solid rgba(6,182,212,0.45);text-align:center;">
+            <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">🚀 No LLM model loaded yet — Ready to get started?</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Download Gemma 4.5 Turbo, Ava 4.5 26B MoE, Haven Chat v5.0 &amp; DreamShaper 8 LCM in 1 click.</div>
+            <button class="new-chat-btn" style="width:auto;margin:0 auto;padding:8px 16px;font-weight:600;" onclick="openModelHub()">📦 Open Sovereign Model Hub</button>
+          </div>
           <div class="welcome-chips">
             <div class="chip" onclick="openModelHub()" style="border-color:rgba(6,182,212,0.5);color:#67e8f9;">📦 Download Sovereign Models</div>
             <div class="chip" onclick="quickPrompt('/imagine minimal glowing cyan hexagon emblem on dark obsidian background')">🎨 /imagine artwork</div>
@@ -762,15 +767,29 @@ function doLogout() {
 // ── Boot ───────────────────────────────────────────────────────────────────
 async function initApp() {
   // Check server auth config
-  let requireAuth = true, allowRegistration = true;
+  let requireAuth = true, allowRegistration = true, hasUsers = true;
   try {
     const cfg = await fetch('/api/auth/config');
-    if (cfg.ok) { const d = await cfg.json(); requireAuth = d.require_auth; allowRegistration = d.allow_registration ?? true; }
+    if (cfg.ok) {
+      const d = await cfg.json();
+      requireAuth = d.require_auth;
+      allowRegistration = d.allow_registration ?? true;
+      hasUsers = d.has_users ?? true;
+    }
   } catch {}
 
   // Hide register tab if signup is disabled
   const regTabBtn = document.getElementById('reg-tab-btn');
   if (regTabBtn) regTabBtn.style.display = allowRegistration ? '' : 'none';
+
+  // On a fresh install (0 users), land straight on "Create Your Admin Account"
+  if (!hasUsers && allowRegistration) {
+    if (typeof toggleForm === 'function') toggleForm('reg');
+    const sub = document.getElementById('login-logo-sub');
+    if (sub) sub.textContent = 'First-run setup — create your Administrator account';
+    const regBtn = document.getElementById('reg-btn');
+    if (regBtn) regBtn.textContent = 'Create Admin Account';
+  }
 
   if (!requireAuth) {
     // No-auth mode: skip login, use server-side local user
@@ -833,10 +852,13 @@ async function loadModels() {
     const data = await res.json();
     const models = Array.isArray(data) ? data : (data.models || []);
     sel.innerHTML = '';
+    const noModelsBanner = document.getElementById('no-models-banner');
     if (!models.length) {
-      sel.innerHTML = '<option value="">No models available</option>';
+      sel.innerHTML = '<option value="">No models — Open 📦 Model Hub</option>';
+      if (noModelsBanner) noModelsBanner.style.display = '';
       return;
     }
+    if (noModelsBanner) noModelsBanner.style.display = 'none';
     // Group by backend name
     const groups = {};
     models.forEach(m => {
@@ -1690,7 +1712,14 @@ async function openDiffusionStudio() {
       (mData.models || []).map(m => `<option value="${escHtml(m)}">${escHtml(m)}</option>`).join('');
     lSel.innerHTML = '<option value="">None</option>' +
       (lData.loras || []).map(l => `<option value="${escHtml(l)}">${escHtml(l)}</option>`).join('');
-    statusEl.textContent = `Connected · ${(mData.models || []).length} checkpoint(s), ${(lData.loras || []).length} LoRA(s) ready.`;
+    const mCount = (mData.models || []).length;
+    const lCount = (lData.loras || []).length;
+    if (mCount === 0) {
+      statusEl.innerHTML = 'Connected to haven-diffusion, but no image checkpoints are installed yet. ' +
+        '<button class="icon-btn" style="margin-left:6px;padding:3px 10px;border-color:rgba(6,182,212,0.5);color:#67e8f9;" onclick="closeDiffusionStudio();openModelHub();setHubFilter(\'diffusion\');">📦 Download DreamShaper 8 LCM</button>';
+    } else {
+      statusEl.textContent = `Connected · ${mCount} checkpoint(s), ${lCount} LoRA(s) ready.`;
+    }
   } catch (e) {
     statusEl.textContent = 'Haven Diffusion offline — start haven-diff-server or run haven-stack.ps1.';
   }
@@ -1845,8 +1874,9 @@ function syncHubPolling() {
 function renderModelHub() {
   if (!hubData) return;
   const hw = hubData.hardware || {};
+  const freeStr = hw.free_space_gb != null ? ` · ${hw.free_space_gb} GB disk free` : '';
   document.getElementById('hub-hw-summary').textContent =
-    `Detected: ${hw.ram_gb ?? '?'} GB RAM · ${hw.cpu_cores ?? '?'} cores · ${hw.has_cuda ? 'NVIDIA CUDA' : 'CPU AVX2'} · ${hubData.installed_count ?? 0} catalog model(s) installed`;
+    `Detected: ${hw.ram_gb ?? '?'} GB RAM · ${hw.cpu_cores ?? '?'} cores · ${hw.has_cuda ? 'NVIDIA CUDA' : 'CPU AVX2'}${freeStr} · ${hubData.installed_count ?? 0} installed`;
 
   const recLlm = (hubData.models || []).find(m => m.id === hw.recommended_llm_id);
   if (recLlm) {
@@ -1889,12 +1919,15 @@ function renderModelHub() {
   grid.innerHTML = models.map(m => {
     const active = ['queued', 'downloading', 'loading'].includes(m.active_status);
     const fitColor = m.fits_hardware ? '#4ade80' : '#fbbf24';
+    const delBtn = m.can_delete
+      ? `<button class="icon-btn" style="padding:4px 8px;border-color:rgba(248,113,113,0.45);color:#f87171;" title="Delete local file to free disk space" onclick="hubDelete('${escHtml(m.id)}','${escHtml(m.name)}')">🗑</button>`
+      : '';
     const actionBtn = active
       ? `<button class="icon-btn" style="border-color:#67e8f9;color:#67e8f9;" onclick="hubCancel('${escHtml(m.active_job_id)}')">⏳ ${m.active_percent}% · Cancel</button>`
       : m.installed
         ? (m.category === 'llm'
-            ? `<button class="icon-btn" style="border-color:#4ade80;color:#4ade80;" onclick="hubActivate('${escHtml(m.id)}')">⚡ Load Now</button>`
-            : `<span style="font-size:12px;color:#4ade80;font-weight:600;">✓ Ready in Studio</span>`)
+            ? `<div style="display:flex;gap:6px;align-items:center;"><button class="icon-btn" style="border-color:#4ade80;color:#4ade80;" onclick="hubActivate('${escHtml(m.id)}')">⚡ Load Now</button>${delBtn}</div>`
+            : `<div style="display:flex;gap:6px;align-items:center;"><span style="font-size:12px;color:#4ade80;font-weight:600;">✓ Ready in Studio</span>${delBtn}</div>`)
         : `<button class="icon-btn" style="border-color:rgba(139,92,246,0.6);color:var(--accent);" onclick="hubDownload('${escHtml(m.id)}')">⬇ Download (${escHtml(m.size_label)})</button>`;
 
     return `<div style="background:var(--surface2);border:1px solid ${m.recommended ? 'rgba(139,92,246,0.45)' : 'var(--border)'};border-radius:12px;padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;">
@@ -1986,6 +2019,21 @@ async function hubActivate(modelId) {
     toast(data.message || 'Model loaded!', 'success');
     if (typeof loadModels === 'function') await loadModels();
   } catch (e) { toast('Load failed: ' + e.message, 'error'); }
+}
+
+async function hubDelete(modelId, modelName) {
+  if (!confirm(`Delete "${modelName}" from your HavenSuite models folder to reclaim disk space?`)) return;
+  try {
+    const res = await fetch('/api/models/hub/local?model=' + encodeURIComponent(modelId), {
+      method: 'DELETE',
+      headers: token ? { Authorization: 'Bearer ' + token } : {}
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    toast(data.message || 'Model deleted.', 'success');
+    await refreshModelHub();
+    if (typeof loadModels === 'function') await loadModels();
+  } catch (e) { toast('Delete failed: ' + e.message, 'error'); }
 }
 </script>
 </body>

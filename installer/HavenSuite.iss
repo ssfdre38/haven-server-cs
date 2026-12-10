@@ -60,7 +60,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Messages]
 BeveledLabel=Barrer Software · haven.barrersoftware.com
 WelcomeLabel1=Welcome to Haven AI Suite Setup
-WelcomeLabel2=This installs the complete end-to-end Haven Sovereign Local AI Suite {#AppVersion} by Barrer Software in one single installer:%n%n• haven-server-cs — Unified Web Chat, Image Studio, Admin Control Plane, OpenAI Gateway, Discord/MCP & P2P Grid%n• haven-cpp — Bare-metal ISO C++20 LLM, SigLIP Vision & shared 64-bit HMB Memory Vault%n• haven-diffusion — Clean-room ISO C++20 SD1.5 / SDXL / FLUX / HavenBundle & Multi-LoRA engine%n%nZero Python, zero .NET install required, and 100% of your data, models, and outputs stay yours.
+WelcomeLabel2=This installs the complete end-to-end Haven Sovereign Local AI Suite {#AppVersion} by Barrer Software in one single installer:%n%n• haven-server-cs — Unified Web UI, Built-In 1-Click Model Hub, Image Studio, Admin Control Plane, Discord/MCP & P2P Grid%n• haven-cpp — Bare-metal ISO C++20 LLM, SigLIP Vision & shared 64-bit HMB Memory Vault%n• haven-diffusion — Clean-room ISO C++20 SD1.5 / SDXL / FLUX / HavenBundle & Multi-LoRA engine%n%nZero Python, zero .NET install required, and 100% of your data, models, and outputs stay yours.
 
 [Types]
 Name: "full"; Description: "Full Sovereign AI Suite (Recommended — All 3 Engines)"
@@ -150,6 +150,31 @@ begin
   StringChangeEx(Result, '"', '\"', True);
 end;
 
+procedure StopRunningHavenSuite;
+var
+  ResultCode: Integer;
+begin
+  // Gracefully stop running Haven Suite daemons before upgrade/uninstall so files aren't locked
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM haven-server-cs.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM haven-diff-server.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM haven-server.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningHavenSuite;
+  Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    StopRunningHavenSuite;
+  end;
+end;
+
 procedure InitializeWizard;
 begin
   SuitePage := CreateInputQueryPage(
@@ -169,20 +194,24 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  CfgPath, CfgJson, BindHost, LlmDir, DiffDir, LoraDir, VaultPath: string;
+  CfgPath, CfgJson, ModelsCfgPath, ModelsCfgJson, BindHost, LlmDir, DiffDir, LoraDir, VaultPath: string;
 begin
   if CurStep = ssPostInstall then
   begin
+    BindHost  := Trim(SuitePage.Values[0]);
+    if BindHost = '' then BindHost := '127.0.0.1';
+    LlmDir    := Trim(SuitePage.Values[1]);
+    DiffDir   := Trim(SuitePage.Values[2]);
+    LoraDir   := Trim(SuitePage.Values[3]);
+    VaultPath := ExpandConstant('{app}\data\haven_vault.hmb');
+
+    ForceDirectories(LlmDir);
+    ForceDirectories(DiffDir);
+    ForceDirectories(LoraDir);
+
     CfgPath := ExpandConstant('{app}\config.json');
     if not FileExists(CfgPath) then
     begin
-      BindHost  := Trim(SuitePage.Values[0]);
-      if BindHost = '' then BindHost := '127.0.0.1';
-      LlmDir    := Trim(SuitePage.Values[1]);
-      DiffDir   := Trim(SuitePage.Values[2]);
-      LoraDir   := Trim(SuitePage.Values[3]);
-      VaultPath := ExpandConstant('{app}\data\haven_vault.hmb');
-
       CfgJson :=
         '{' + #13#10 +
         '  "Host": "' + JsonEsc(BindHost) + '",' + #13#10 +
@@ -202,6 +231,19 @@ begin
         '  }' + #13#10 +
         '}' + #13#10;
       SaveStringToFile(CfgPath, CfgJson, False);
+    end;
+
+    // Seed haven-cpp's models_config.json so haven-server.exe immediately discovers the user's LLM folder on first boot
+    ModelsCfgPath := ExpandConstant('{app}\bin\models_config.json');
+    if DirExists(ExpandConstant('{app}\bin')) and not FileExists(ModelsCfgPath) then
+    begin
+      ModelsCfgJson :=
+        '{' + #13#10 +
+        '  "directories": [' + #13#10 +
+        '    "' + JsonEsc(LlmDir) + '"' + #13#10 +
+        '  ]' + #13#10 +
+        '}' + #13#10;
+      SaveStringToFile(ModelsCfgPath, ModelsCfgJson, False);
     end;
   end;
 end;

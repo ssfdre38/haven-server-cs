@@ -61,12 +61,18 @@ if [[ "$MODE" == "--bootstrap-models" || "$MODE" == "bootstrap" ]]; then
     exit 0
 fi
 
+mkdir -p "$HOME/HavenSuite/models/llm" "$HOME/HavenSuite/models/diffusion" "$HOME/HavenSuite/models/loras"
+
 LLM_BIN="$(find_bin "$REPO_ROOT/bin/haven-server" "$(command -v haven-server 2>/dev/null || true)" || true)"
 if is_up "http://127.0.0.1:$LLM_PORT/health"; then
     ok "haven-cpp already online at http://127.0.0.1:$LLM_PORT"
 elif [[ -n "$LLM_BIN" ]]; then
-    info "Starting haven-server ($LLM_BIN) on port $LLM_PORT (shared HMB: $HMB_VAULT)..."
-    nohup "$LLM_BIN" --host 127.0.0.1 --port "$LLM_PORT" --hmb "$HMB_VAULT" >/tmp/haven-cpp.log 2>&1 &
+    LLM_FLAGS=(--host 127.0.0.1 --port "$LLM_PORT")
+    if "$LLM_BIN" --help 2>&1 | grep -q -- '--hmb'; then
+        LLM_FLAGS+=(--hmb "$HMB_VAULT")
+    fi
+    info "Starting haven-server ($LLM_BIN) on port $LLM_PORT..."
+    (cd "$(dirname "$LLM_BIN")" && nohup "$LLM_BIN" "${LLM_FLAGS[@]}" >/tmp/haven-cpp.log 2>&1 &)
 else
     warn "haven-server binary not found in $REPO_ROOT/bin or PATH."
 fi
@@ -76,7 +82,11 @@ if is_up "http://127.0.0.1:$DIFF_PORT/health"; then
     ok "haven-diffusion already online at http://127.0.0.1:$DIFF_PORT"
 elif [[ -n "$DIFF_BIN" ]]; then
     info "Starting haven-diff-server ($DIFF_BIN) on port $DIFF_PORT..."
-    nohup "$DIFF_BIN" --host 127.0.0.1 --port "$DIFF_PORT" --hmb "$HMB_VAULT" >/tmp/haven-diffusion.log 2>&1 &
+    (cd "$(dirname "$DIFF_BIN")" && nohup "$DIFF_BIN" \
+        --host 127.0.0.1 --port "$DIFF_PORT" \
+        --models-dir "$HOME/HavenSuite/models/diffusion" \
+        --loras-dir "$HOME/HavenSuite/models/loras" \
+        --hmb "$HMB_VAULT" >/tmp/haven-diffusion.log 2>&1 &)
 else
     warn "haven-diff-server binary not found in $REPO_ROOT/bin or PATH."
 fi
@@ -93,8 +103,11 @@ else
     fi
 fi
 
-sleep 2
-ok "Control Plane UI   : http://127.0.0.1:$GW_PORT"
+for _ in $(seq 1 30); do
+    if is_up "http://127.0.0.1:$GW_PORT/api/stack/status"; then break; fi
+    sleep 0.5
+done
+ok "Control Plane UI   : http://127.0.0.1:$GW_PORT  (Open 📦 Model Hub to pull weights)"
 ok "Haven C++ LLM      : http://127.0.0.1:$LLM_PORT"
 ok "Haven Diffusion    : http://127.0.0.1:$DIFF_PORT"
 ok "Shared 64-bit HMB  : $HMB_VAULT"

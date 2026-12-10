@@ -3570,8 +3570,9 @@ function renderAdminModelHub() {
   const hw = adminHubState.hardware || {};
   const dirs = adminHubState.directories || {};
   const rec = (adminHubState.models || []).find(m => m.id === hw.recommended_llm_id);
+  const freeStr = hw.free_space_gb != null ? ` · ${hw.free_space_gb} GB disk free` : '';
   document.getElementById('admin-hub-hw').textContent =
-    `Hardware: ${hw.ram_gb ?? '?'} GB RAM · ${hw.cpu_cores ?? '?'} cores · ${hw.has_cuda ? 'NVIDIA CUDA' : 'CPU AVX2'} · Recommended Starter: ${rec ? rec.name : 'Gemma 4.5 E4B Vision'} + DreamShaper 8 LCM`;
+    `Hardware: ${hw.ram_gb ?? '?'} GB RAM · ${hw.cpu_cores ?? '?'} cores · ${hw.has_cuda ? 'NVIDIA CUDA' : 'CPU AVX2'}${freeStr} · Recommended Starter: ${rec ? rec.name : 'Gemma 4.5 E4B Vision'} + DreamShaper 8 LCM`;
   document.getElementById('admin-hub-dirs').textContent =
     `LLM: ${dirs.llm || ''}  |  Diffusion: ${dirs.diffusion || ''}  |  LoRAs: ${dirs.lora || ''}`;
 
@@ -3609,12 +3610,15 @@ function renderAdminModelHub() {
     const fitBadge = m.fits_hardware
       ? `<span class="badge badge-success">${hubEsc(m.hardware_note)}</span>`
       : `<span class="badge badge-muted">${hubEsc(m.hardware_note)}</span>`;
+    const delBtn = m.can_delete
+      ? `<button class="btn btn-sm" style="margin-left:6px;border-color:rgba(248,113,113,0.45);color:#f87171;" title="Delete local file" onclick="adminHubDelete('${hubEsc(m.id)}','${hubEsc(m.name)}')">🗑</button>`
+      : '';
     const btn = active
       ? `<button class="btn btn-sm" onclick="adminHubCancel('${hubEsc(m.active_job_id)}')">⏳ ${m.active_percent}% · Cancel</button>`
       : m.installed
         ? (m.category === 'llm'
-            ? `<button class="btn btn-primary btn-sm" onclick="adminHubActivate('${hubEsc(m.id)}')">⚡ Load in haven-cpp</button>`
-            : `<span class="badge badge-success">✓ Installed</span>`)
+            ? `<div style="display:flex;align-items:center;"><button class="btn btn-primary btn-sm" onclick="adminHubActivate('${hubEsc(m.id)}')">⚡ Load in haven-cpp</button>${delBtn}</div>`
+            : `<div style="display:flex;align-items:center;"><span class="badge badge-success">✓ Installed</span>${delBtn}</div>`)
         : `<button class="btn btn-primary btn-sm" onclick="adminHubDownload('${hubEsc(m.id)}')">⬇ Download (${hubEsc(m.size_label)})</button>`;
 
     return `<div style="background:var(--surface2);border:1px solid ${m.recommended ? 'var(--accent-glow)' : 'var(--border)'};border-radius:10px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px;">
@@ -3702,6 +3706,21 @@ async function adminHubActivate(modelId) {
     toast(d.message || 'Model loaded!', 'success');
     loadStats();
   } catch (err) { toast('Load failed: ' + err.message, 'error'); }
+}
+
+async function adminHubDelete(modelId, modelName) {
+  if (!confirm(`Delete "${modelName}" from your HavenSuite models folder to reclaim disk space?`)) return;
+  try {
+    const resp = await fetch('/api/models/hub/local?model=' + encodeURIComponent(modelId), {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+    toast(d.message || 'Model deleted.', 'success');
+    await loadAdminModelHub();
+    loadStats();
+  } catch (err) { toast('Delete failed: ' + err.message, 'error'); }
 }
 </script>
 </body>

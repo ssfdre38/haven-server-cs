@@ -89,20 +89,20 @@ Download from the [latest release](https://github.com/ssfdre38/haven-server-cs/r
 
 | Platform | Package / Installer | Includes |
 |----------|---------------------|----------|
-| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.1-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
-| **Windows (x64) Portable** | `HavenSuite-v2.0.1-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
+| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.2-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
+| **Windows (x64) Portable** | `HavenSuite-v2.0.2-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
 | **Linux / macOS (All-In-One)** | `installer/install-haven-suite.sh` | Builds and installs all 3 engines into `/opt/haven-suite` with `haven-suite` CLI |
 
 **Built-In 1-Click Sovereign Model Hub (zero manual downloads):**
-Open **http://127.0.0.1:18799** and click **`📦 Model Hub`** (or **`Model Hub`** in `/admin.html`) to browse and pull official Barrer Software models directly from Hugging Face with resumable progress, hardware-aware RAM badges, and automatic `haven-cpp` hot-loading:
+Open **http://127.0.0.1:18799** and click **`📦 Model Hub`** (or **`Model Hub`** in `/admin.html`) to browse and pull official Barrer Software models directly from Hugging Face with resumable progress, hardware-aware RAM & free-disk checks, safe local deletion, and automatic `haven-cpp` hot-loading:
 - **LLMs & Native Vision**: Gemma 4.5 E2B / E4B / 26B / 31B Haven Turbo & Vision (`ssfdre38/gemma4.5-turbo-gguf`), Ava 4.5 26B-A4B MoE (`ssfdre38/ava`), Haven Chat v5.0, Gemma 4 12B.
 - **Diffusion & LoRAs**: DreamShaper 8 LCM (`Safetensors`, `Q8_0`, `Q4_0`) + Detail Slider, Add Detail XL, Ghibli Style & Fantasy Painter LoRAs.
 - **1-Click Starter Pack**: Downloads your best hardware-matched Vision LLM + DreamShaper 8 LCM together, or run `.\scripts\haven-stack.ps1 -BootstrapModels` / `haven-suite --bootstrap-models`.
 
 **Windows (build the All-In-One installer locally with Inno Setup 6):**
 ```powershell
-.\installer\build-suite-installer.ps1 -Version 2.0.1
-# Outputs to build\dist\HavenSuite-Setup-v2.0.1-win-x64.exe + portable .zip + SHA256SUMS.txt
+.\installer\build-suite-installer.ps1 -Version 2.0.2
+# Outputs to build\dist\HavenSuite-Setup-v2.0.2-win-x64.exe + portable .zip + SHA256SUMS.txt
 ```
 
 **Linux / macOS (All-In-One installer):**

@@ -61,6 +61,42 @@ sudo cp "$BUILD_TMP/haven-diffusion/build/haven-diff-server" "$INSTALL_DIR/bin/h
 [[ -f "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" ]] && sudo cp "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" "$INSTALL_DIR/bin/haven-diff-cli"
 sudo chmod +x "$INSTALL_DIR/bin/haven-diff-server"
 
+# Ensure non-root user owns install dir so SQLite, config.json & HMB vault write cleanly without sudo
+sudo chown -R "$(id -un):$(id -gn)" "$INSTALL_DIR" "$HOME/HavenSuite"
+
+# Seed default config.json & haven-cpp models_config.json if absent
+if [[ ! -f "$INSTALL_DIR/config.json" ]]; then
+    cat > "$INSTALL_DIR/config.json" <<EOF
+{
+  "Host": "127.0.0.1",
+  "Port": 18799,
+  "DatabasePath": "data/haven_server.db",
+  "RequireAuth": true,
+  "AllowRegistration": true,
+  "HavenStack": {
+    "AutoStart": true,
+    "LlmUrl": "http://127.0.0.1:11436",
+    "DiffusionUrl": "http://127.0.0.1:1235",
+    "DiffusionPort": 1235,
+    "HmbVaultPath": "$INSTALL_DIR/data/haven_vault.hmb",
+    "ModelsDir": "$HOME/HavenSuite/models/llm",
+    "DiffusionModelsDir": "$HOME/HavenSuite/models/diffusion",
+    "DiffusionLorasDir": "$HOME/HavenSuite/models/loras"
+  }
+}
+EOF
+fi
+
+if [[ ! -f "$INSTALL_DIR/bin/models_config.json" ]]; then
+    cat > "$INSTALL_DIR/bin/models_config.json" <<EOF
+{
+  "directories": [
+    "$HOME/HavenSuite/models/llm"
+  ]
+}
+EOF
+fi
+
 # Symlink unified CLI commands
 sudo ln -sf "$INSTALL_DIR/scripts/haven-stack.sh" /usr/local/bin/haven-suite
 sudo ln -sf "$INSTALL_DIR/haven-server-cs" /usr/local/bin/haven-server-cs
@@ -69,6 +105,7 @@ sudo ln -sf "$INSTALL_DIR/bin/haven-diff-server" /usr/local/bin/haven-diff-serve
 
 ok "Haven AI Suite installed cleanly!"
 ok "  Start full stack : haven-suite"
+ok "  Starter models   : haven-suite --bootstrap-models  (or use 📦 Model Hub in Web UI)"
 ok "  Status           : haven-suite --status"
 ok "  Stop             : haven-suite --stop"
 ok "  Web UI           : http://127.0.0.1:18799"

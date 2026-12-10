@@ -70,7 +70,7 @@ public class HavenStackController : ControllerBase
             control_plane = new
             {
                 name = "haven-server-cs",
-                version = "2.0.1",
+                version = "2.0.2",
                 runtime = ".NET 10"
             },
             llm = new
@@ -346,6 +346,17 @@ public class HavenStackController : ControllerBase
             return BadRequest(new { ok = false, error = "Field 'model' is required." });
 
         var (ok, message) = await _modelHub.ActivateInstalledModelAsync(req.Model, ct);
+        return ok ? Ok(new { ok = true, message }) : StatusCode(400, new { ok = false, error = message });
+    }
+
+    [Authorize]
+    [HttpDelete("models/hub/local")]
+    public IActionResult DeleteInstalledModel([FromQuery] string model)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges required." });
+
+        var (ok, message) = _modelHub.DeleteInstalledModel(model);
         return ok ? Ok(new { ok = true, message }) : StatusCode(400, new { ok = false, error = message });
     }
 }

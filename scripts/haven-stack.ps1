@@ -52,6 +52,7 @@ $UserHome = $env:USERPROFILE
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 # Honor installer-written config.json settings if present
+$ProbeHost = "127.0.0.1"
 $CfgModelsDir = $null
 $CfgDiffModelsDir = $null
 $CfgDiffLorasDir = $null
@@ -59,6 +60,10 @@ $CfgPath = Join-Path $RepoRoot "config.json"
 if (Test-Path $CfgPath) {
     try {
         $cfg = Get-Content -Path $CfgPath -Raw | ConvertFrom-Json
+        if ($cfg.Host) {
+            $h = ([string]$cfg.Host).Trim()
+            if ($h -and $h -ne "0.0.0.0" -and $h -ne "*" -and $h -ne "any") { $ProbeHost = $h }
+        }
         if ($cfg.Port -and -not $PSBoundParameters.ContainsKey('GatewayPort')) { $GatewayPort = [int]$cfg.Port }
         if ($cfg.HavenStack) {
             if ($cfg.HavenStack.DiffusionPort -and -not $PSBoundParameters.ContainsKey('DiffusionPort')) { $DiffusionPort = [int]$cfg.HavenStack.DiffusionPort }
@@ -190,8 +195,8 @@ if (Test-HttpHealth "http://127.0.0.1:$DiffusionPort/health") {
 }
 
 # 3. Start or attach to haven-server-cs (Control Plane)
-if (Test-HttpHealth "http://127.0.0.1:$GatewayPort/api/stack/status") {
-    Ok "haven-server-cs already online at http://127.0.0.1:$GatewayPort"
+if (Test-HttpHealth "http://${ProbeHost}:$GatewayPort/api/stack/status") {
+    Ok "haven-server-cs already online at http://${ProbeHost}:$GatewayPort"
 } else {
     if (-not $HavenCsExe) {
         Info "Building haven-server-cs (Release)..."
@@ -209,17 +214,24 @@ if (Test-HttpHealth "http://127.0.0.1:$GatewayPort/api/stack/status") {
     }
 }
 
-Start-Sleep -Seconds 2
-$gwHealth = Test-HttpHealth "http://127.0.0.1:$GatewayPort/api/stack/status"
+# Wait actively (up to 25s) for Control Plane to bind before opening the browser (prevents cold-start ERR_CONNECTION_REFUSED)
+$gwHealth = $null
+for ($wait = 0; $wait -lt 50; $wait++) {
+    $gwHealth = Test-HttpHealth "http://${ProbeHost}:$GatewayPort/api/stack/status"
+    if ($gwHealth) { break }
+    Start-Sleep -Milliseconds 500
+}
+
 Write-Host ""
-Ok "Control Plane UI   : http://127.0.0.1:$GatewayPort  (Admin: /admin.html)"
-Ok "OpenAI Gateway API : http://127.0.0.1:$GatewayPort/v1/chat/completions | /v1/images/generations | /v1/models"
+Ok "Control Plane UI   : http://${ProbeHost}:$GatewayPort  (Admin: /admin.html)"
+Ok "OpenAI Gateway API : http://${ProbeHost}:$GatewayPort/v1/chat/completions | /v1/images/generations | /v1/models"
 Ok "Haven C++ LLM      : http://127.0.0.1:$LlmPort"
 Ok "Haven Diffusion    : http://127.0.0.1:$DiffusionPort"
 Ok "Shared 64-bit HMB  : $HmbVault"
 if ($gwHealth) { Ok "Unified Stack Status: VERIFIED ONLINE" }
+else { Warn "Control Plane is still warming up — refresh http://${ProbeHost}:$GatewayPort in a few seconds." }
 Write-Host "==================================================================`n" -ForegroundColor Magenta
 
 if ($OpenBrowser) {
-    Start-Process "http://127.0.0.1:$GatewayPort"
+    Start-Process "http://${ProbeHost}:$GatewayPort"
 }

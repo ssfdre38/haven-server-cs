@@ -151,6 +151,8 @@ public class HardwareProfiler
         {
             ActiveLlmEngine = liveEngine;
             Console.WriteLine($"[haven-stack] Attached to live LLM engine '{liveEngine}' at {configuredUrl}");
+            if (liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase))
+                await SyncHavenCppModelsDirectoryAsync(configuredUrl);
             await EnsureBackendRegisteredAsync(
                 liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase) ? "Haven C++ Local" : "Local LLM Engine",
                 liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase) ? "haven_cpp" : "openai_compat",
@@ -189,6 +191,18 @@ public class HardwareProfiler
             if (TrySpawnProcess(havenExe, args, Path.GetDirectoryName(havenExe), out _llmProcess))
             {
                 ActiveLlmEngine = "haven-cpp";
+                _ = Task.Run(async () =>
+                {
+                    for (int attempt = 0; attempt < 10; attempt++)
+                    {
+                        await Task.Delay(500);
+                        if (await ProbeHealthEngineAsync(configuredUrl) != null)
+                        {
+                            await SyncHavenCppModelsDirectoryAsync(configuredUrl);
+                            break;
+                        }
+                    }
+                });
                 await EnsureBackendRegisteredAsync("Haven C++ Local", "haven_cpp", configuredUrl);
                 return;
             }
@@ -309,6 +323,30 @@ public class HardwareProfiler
         {
             return null;
         }
+    }
+
+    private async Task SyncHavenCppModelsDirectoryAsync(string baseUrl)
+    {
+        try
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var targetDir = _config["HavenStack:ModelsDir"]?.Trim();
+            if (string.IsNullOrWhiteSpace(targetDir))
+                targetDir = Path.Combine(userProfile, "HavenSuite", "models", "llm");
+
+            Directory.CreateDirectory(targetDir);
+            var payload = JsonSerializer.Serialize(new { directory = targetDir });
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/api/models/directory")
+            {
+                Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(InternalApiKey))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", InternalApiKey);
+            using var resp = await ProbeHttp.SendAsync(req);
+            if (resp.IsSuccessStatusCode)
+                Console.WriteLine($"[haven-stack] Registered LLM models directory with haven-cpp: {targetDir}");
+        }
+        catch { }
     }
 
     private static string NormalizeLocalUrl(string url)

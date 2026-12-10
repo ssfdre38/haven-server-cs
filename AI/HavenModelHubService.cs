@@ -484,14 +484,36 @@ public class HavenModelHubService
         return null;
     }
 
+    private static long? GetAvailableFreeSpaceBytes(string dir)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(dir));
+            if (string.IsNullOrEmpty(root)) return null;
+            var di = new DriveInfo(root);
+            return di.IsReady ? di.AvailableFreeSpace : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public object GetHubOverview()
     {
         var profile = _profiler.LastProfile ?? _profiler.ProfileSystem();
         var ramGb = Math.Round(profile.TotalRamGb, 1);
+        var llmDir = ResolveTargetDirectory("llm");
+        var diffDir = ResolveTargetDirectory("diffusion");
+        var loraDir = ResolveTargetDirectory("lora");
+        var freeBytes = GetAvailableFreeSpaceBytes(llmDir);
+        var freeGb = freeBytes.HasValue ? Math.Round(freeBytes.Value / (1024.0 * 1024.0 * 1024.0), 1) : (double?)null;
 
         var items = Catalog.Select(m =>
         {
             var installedPath = FindInstalledPath(m.Category, m.Filename);
+            var managedDir = Path.GetFullPath(ResolveTargetDirectory(m.Category));
+            var canDelete = installedPath != null && IsInsideDirectory(installedPath, managedDir);
             var activeJob = _jobs.Values.FirstOrDefault(j =>
                 j.Filename.Equals(m.Filename, StringComparison.OrdinalIgnoreCase) &&
                 j.Status is "queued" or "downloading" or "loading");
@@ -522,6 +544,7 @@ public class HavenModelHubService
                 hardware_note = hwNote,
                 installed = installedPath != null,
                 installed_path = installedPath,
+                can_delete = canDelete,
                 active_job_id = activeJob?.Id,
                 active_status = activeJob?.Status,
                 active_percent = activeJob?.Percent ?? 0
@@ -541,14 +564,15 @@ public class HavenModelHubService
                 ram_gb = ramGb,
                 cpu_cores = profile.CpuCores,
                 has_cuda = profile.HasCuda,
+                free_space_gb = freeGb,
                 recommended_llm_id = starterLlmId,
                 recommended_diffusion_id = "dreamshaper8-lcm-safetensors"
             },
             directories = new
             {
-                llm = ResolveTargetDirectory("llm"),
-                diffusion = ResolveTargetDirectory("diffusion"),
-                lora = ResolveTargetDirectory("lora")
+                llm = llmDir,
+                diffusion = diffDir,
+                lora = loraDir
             },
             installed_count = items.Count(i => i.installed),
             models = items,
@@ -665,6 +689,54 @@ public class HavenModelHubService
         return (false, $"haven-cpp returned HTTP {status}: {raw}");
     }
 
+    public (bool Ok, string Message) DeleteInstalledModel(string modelIdOrFilename)
+    {
+        if (string.IsNullOrWhiteSpace(modelIdOrFilename))
+            return (false, "Model identifier is required.");
+
+        var entry = Catalog.FirstOrDefault(m =>
+            m.Id.Equals(modelIdOrFilename.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            m.Filename.Equals(modelIdOrFilename.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        var filename = entry?.Filename ?? Path.GetFileName(modelIdOrFilename.Trim());
+        if (string.IsNullOrWhiteSpace(filename) || filename.Contains("..") || filename.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return (false, "Invalid model filename.");
+
+        var active = _jobs.Values.FirstOrDefault(j =>
+            j.Filename.Equals(filename, StringComparison.OrdinalIgnoreCase) &&
+            j.Status is "queued" or "downloading" or "loading");
+        if (active != null)
+            return (false, $"Cancel active download for '{filename}' before deleting.");
+
+        var categories = entry != null ? new[] { entry.Category } : new[] { "llm", "diffusion", "lora" };
+        foreach (var cat in categories)
+        {
+            var managedDir = Path.GetFullPath(ResolveTargetDirectory(cat));
+            var candidate = Path.GetFullPath(Path.Combine(managedDir, filename));
+            if (!IsInsideDirectory(candidate, managedDir)) continue;
+
+            if (File.Exists(candidate))
+            {
+                File.Delete(candidate);
+                var part = candidate + ".part";
+                if (File.Exists(part)) File.Delete(part);
+                _backends.Invalidate();
+                Console.WriteLine($"[model-hub] Deleted local model: {candidate}");
+                return (true, $"Deleted '{filename}' from {managedDir}.");
+            }
+        }
+
+        return (false, $"'{filename}' was not found inside your managed HavenSuite model folders (external/dev files are protected).");
+    }
+
+    private static bool IsInsideDirectory(string filePath, string rootDir)
+    {
+        var fullFile = Path.GetFullPath(filePath);
+        var fullRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                       + Path.DirectorySeparatorChar;
+        return fullFile.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase);
+    }
+
     private (bool Ok, string? Error, ModelDownloadJob? Job) StartDownloadInternal(
         string modelId,
         string name,
@@ -683,6 +755,26 @@ public class HavenModelHubService
 
         var targetDir = ResolveTargetDirectory(category);
         var destPath = Path.Combine(targetDir, filename);
+
+        // Pre-flight disk space check (require expectedBytes - alreadyDownloadedPart + 512 MB safety buffer)
+        if (expectedBytes > 0 && !File.Exists(destPath))
+        {
+            var freeBytes = GetAvailableFreeSpaceBytes(targetDir);
+            if (freeBytes.HasValue)
+            {
+                var partPath = destPath + ".part";
+                long partLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                long required = Math.Max(0, expectedBytes - partLen) + (512L * 1024 * 1024);
+                if (freeBytes.Value < required)
+                {
+                    var needGb = Math.Round(required / (1024.0 * 1024.0 * 1024.0), 2);
+                    var haveGb = Math.Round(freeBytes.Value / (1024.0 * 1024.0 * 1024.0), 2);
+                    var root = Path.GetPathRoot(Path.GetFullPath(targetDir)) ?? targetDir;
+                    return (false, $"Not enough free disk space on {root} — need ~{needGb} GB (incl. 0.5 GB safety headroom), only {haveGb} GB free.", null);
+                }
+            }
+        }
+
         var cts = new CancellationTokenSource();
 
         var job = new ModelDownloadJob
@@ -764,7 +856,17 @@ public class HavenModelHubService
 
             var contentLen = resp.Content.Headers.ContentLength;
             if (contentLen.HasValue && contentLen.Value > 0)
+            {
                 job.TotalBytes = resumeOffset + contentLen.Value;
+                var freeBytes = GetAvailableFreeSpaceBytes(destDir);
+                long required = contentLen.Value + (512L * 1024 * 1024);
+                if (freeBytes.HasValue && freeBytes.Value < required)
+                {
+                    var needGb = Math.Round(required / (1024.0 * 1024.0 * 1024.0), 2);
+                    var haveGb = Math.Round(freeBytes.Value / (1024.0 * 1024.0 * 1024.0), 2);
+                    throw new IOException($"Not enough free disk space — need ~{needGb} GB, only {haveGb} GB free.");
+                }
+            }
 
             Console.WriteLine($"[model-hub] Downloading {job.Filename} -> {job.DestinationPath} (resume={resumeOffset}, total={job.TotalBytes})");
 
