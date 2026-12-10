@@ -13,6 +13,12 @@ public class Database
 
     public Database(string dbPath)
     {
+        if (!string.IsNullOrWhiteSpace(dbPath) && !dbPath.Equals(":memory:", StringComparison.OrdinalIgnoreCase))
+        {
+            var fullDir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
+            if (!string.IsNullOrEmpty(fullDir))
+                Directory.CreateDirectory(fullDir);
+        }
         _connectionString = $"Data Source={dbPath}";
     }
 

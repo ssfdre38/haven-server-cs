@@ -51,17 +51,40 @@ function Find-FirstPath([string[]]$Candidates) {
 $UserHome = $env:USERPROFILE
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
+# Honor installer-written config.json settings if present
+$CfgModelsDir = $null
+$CfgDiffModelsDir = $null
+$CfgDiffLorasDir = $null
+$CfgPath = Join-Path $RepoRoot "config.json"
+if (Test-Path $CfgPath) {
+    try {
+        $cfg = Get-Content -Path $CfgPath -Raw | ConvertFrom-Json
+        if ($cfg.Port -and -not $PSBoundParameters.ContainsKey('GatewayPort')) { $GatewayPort = [int]$cfg.Port }
+        if ($cfg.HavenStack) {
+            if ($cfg.HavenStack.DiffusionPort -and -not $PSBoundParameters.ContainsKey('DiffusionPort')) { $DiffusionPort = [int]$cfg.HavenStack.DiffusionPort }
+            if ($cfg.HavenStack.LlmUrl -and -not $PSBoundParameters.ContainsKey('LlmPort')) {
+                try { $u = [Uri]$cfg.HavenStack.LlmUrl; if ($u.Port -gt 0) { $LlmPort = $u.Port } } catch {}
+            }
+            if ([string]::IsNullOrWhiteSpace($HmbVault) -and $cfg.HavenStack.HmbVaultPath) { $HmbVault = [string]$cfg.HavenStack.HmbVaultPath }
+            if ($cfg.HavenStack.ModelsDir)          { $CfgModelsDir     = [string]$cfg.HavenStack.ModelsDir }
+            if ($cfg.HavenStack.DiffusionModelsDir) { $CfgDiffModelsDir = [string]$cfg.HavenStack.DiffusionModelsDir }
+            if ($cfg.HavenStack.DiffusionLorasDir)  { $CfgDiffLorasDir  = [string]$cfg.HavenStack.DiffusionLorasDir }
+        }
+    } catch {}
+}
+
 $HavenCppExe = Find-FirstPath @(
+    (Join-Path $RepoRoot "bin\haven-server.exe"),
     (Join-Path $UserHome "source\haven-cpp\haven-server.exe"),
-    (Join-Path $UserHome "source\haven-cpp\build\haven-server.exe"),
-    (Join-Path $RepoRoot "bin\haven-server.exe")
+    (Join-Path $UserHome "source\haven-cpp\build\haven-server.exe")
 )
 $HavenDiffExe = Find-FirstPath @(
+    (Join-Path $RepoRoot "bin\haven-diff-server.exe"),
     (Join-Path $UserHome "source\haven-diffusion-cpp\build\haven-diff-server.exe"),
-    (Join-Path $UserHome "source\haven-diffusion-cpp\haven-diff-server.exe"),
-    (Join-Path $RepoRoot "bin\haven-diff-server.exe")
+    (Join-Path $UserHome "source\haven-diffusion-cpp\haven-diff-server.exe")
 )
 $HavenCsExe = Find-FirstPath @(
+    (Join-Path $RepoRoot "haven-server-cs.exe"),
     (Join-Path $RepoRoot "build\dist\win-x64\haven-server-cs.exe"),
     (Join-Path $RepoRoot "bin\Release\net10.0\haven-server-cs.exe"),
     (Join-Path $RepoRoot "bin\Release\net10.0\win-x64\haven-server-cs.exe")
@@ -69,10 +92,14 @@ $HavenCsExe = Find-FirstPath @(
 
 if ([string]::IsNullOrWhiteSpace($HmbVault)) {
     $HmbVault = Find-FirstPath @(
+        (Join-Path $RepoRoot "data\haven_vault.hmb"),
         (Join-Path $UserHome "source\ag2-discord-gateway\data\memory_vault.hmb"),
         (Join-Path $UserHome "source\haven-cpp\wwwroot\aura_vault.hmb")
     )
-    if (-not $HmbVault) { $HmbVault = Join-Path $RepoRoot "haven_vault.hmb" }
+    if (-not $HmbVault) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "data") | Out-Null
+        $HmbVault = Join-Path $RepoRoot "data\haven_vault.hmb"
+    }
 }
 
 if ($Stop -or $Restart) {
@@ -137,8 +164,8 @@ if (Test-HttpHealth "http://127.0.0.1:$DiffusionPort/health") {
     Ok "haven-diffusion already online at http://127.0.0.1:$DiffusionPort"
 } elseif ($HavenDiffExe) {
     $diffArgs = "--host 127.0.0.1 --port $DiffusionPort --tile 64"
-    $diffModels = Find-FirstPath @((Join-Path $UserHome "stable-diffusion-cpp\models"), (Join-Path $UserHome "HavenDiffusion\models"))
-    $diffLoras  = Find-FirstPath @((Join-Path $UserHome "stable-diffusion-cpp\models\lora-models"), (Join-Path $UserHome "HavenDiffusion\loras"))
+    $diffModels = Find-FirstPath @($CfgDiffModelsDir, (Join-Path $UserHome "HavenSuite\models\diffusion"), (Join-Path $UserHome "stable-diffusion-cpp\models"), (Join-Path $UserHome "HavenDiffusion\models"))
+    $diffLoras  = Find-FirstPath @($CfgDiffLorasDir, (Join-Path $UserHome "HavenSuite\models\loras"), (Join-Path $UserHome "stable-diffusion-cpp\models\lora-models"), (Join-Path $UserHome "HavenDiffusion\loras"))
     if ($diffModels) { $diffArgs += " --models-dir `"$diffModels`"" }
     if ($diffLoras)  { $diffArgs += " --loras-dir `"$diffLoras`"" }
     if ($HmbVault)   { $diffArgs += " --hmb `"$HmbVault`"" }

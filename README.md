@@ -81,50 +81,55 @@ ollama run ssfdre38/gemma4-turbo   # pull and run e4b (recommended)
 
 ## Quick Start
 
-### Option A — Pre-built binary (recommended)
+### Option A — All-In-One Haven AI Suite Installer (Recommended)
 
-Download from the [latest release](https://github.com/ssfdre38/ash-server/releases/latest):
+One single installer bundles all three engines (`haven-server-cs`, `haven-cpp`, and `haven-diffusion`) plus runtime DLLs — zero `.NET`, Python, or MinGW install required. You can install the full suite or pick individual components in the wizard.
 
-| Platform | Download |
-|----------|----------|
-| **Windows (x64)** | `ash-server-*-windows-x64-setup.exe` |
-| **Linux (x64)**   | `ash-server-*-linux-x64.zip` |
-| **Linux (arm64)** | `ash-server-*-linux-arm64.zip` |
-| **macOS (Apple Silicon)** | `ash-server-*-osx-arm64.zip` |
-| **macOS (Intel)** | `ash-server-*-osx-x64.zip` |
+Download from the [latest release](https://github.com/ssfdre38/haven-server-cs/releases/latest) or build locally:
 
-**Windows** — run the `.exe` installer as Administrator. Done.
+| Platform | Package / Installer | Includes |
+|----------|---------------------|----------|
+| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.0-win-x64.exe` | Full GUI wizard (`haven-server-cs`, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
+| **Windows (x64) Portable** | `HavenSuite-v2.0.0-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
+| **Linux / macOS (All-In-One)** | `installer/install-haven-suite.sh` | Builds and installs all 3 engines into `/opt/haven-suite` with `haven-suite` CLI |
 
-**Linux / macOS** — unzip and run the bundled install script:
+**Windows (build the All-In-One installer locally with Inno Setup 6):**
+```powershell
+.\installer\build-suite-installer.ps1 -Version 2.0.0
+# Outputs to build\dist\HavenSuite-Setup-v2.0.0-win-x64.exe + portable .zip + SHA256SUMS.txt
+```
+
+**Linux / macOS (All-In-One installer):**
 ```bash
-unzip ash-server-*-linux-x64.zip -d ash-server
-sudo bash ash-server/build/linux/install.sh ash-server/ash-server
+curl -fsSL https://raw.githubusercontent.com/ssfdre38/haven-server-cs/master/installer/install-haven-suite.sh | bash
+haven-suite          # start haven-cpp + haven-diffusion + haven-server-cs
+haven-suite --status # inspect live 3-daemon health
 ```
 
 ---
 
-### Option B — Install from source (git clone)
+### Option B — Install Control Plane from Source (`git clone`)
 
-Requires [.NET 10 SDK](https://dotnet.microsoft.com/download) and [Ollama](https://ollama.ai).
+Requires [.NET 10 SDK](https://dotnet.microsoft.com/download) (plus optional `haven-cpp`, `haven-diffusion`, or [Ollama](https://ollama.ai)).
 
 **Linux / macOS:**
 ```bash
-git clone https://github.com/ssfdre38/ash-server
-sudo bash ash-server/install.sh          # build + install as system service
+git clone https://github.com/ssfdre38/haven-server-cs
+sudo bash haven-server-cs/install.sh     # build + install as system service
 # — or —
-bash ash-server/install.sh --run         # build + run in foreground (no root needed)
+bash haven-server-cs/install.sh --run    # build + run in foreground (no root needed)
 ```
 
-**Windows** (PowerShell as Administrator):
+**Windows** (PowerShell):
 ```powershell
-git clone https://github.com/ssfdre38/ash-server
-cd ash-server
-.\install.ps1           # build + install as Windows Service
+git clone https://github.com/ssfdre38/haven-server-cs
+cd haven-server-cs
+.\install.ps1           # build + install as Windows Service (Admin)
 # — or —
 .\install.ps1 -Run      # build + run in foreground (no admin needed)
 ```
 
-**Pull the recommended model first:**
+**Optional — pull a starter model:**
 ```bash
 ollama pull ssfdre38/gemma4-turbo
 ```
@@ -135,20 +140,20 @@ Open **http://localhost:18799** — the first registered user becomes admin auto
 
 ```bash
 # Linux / macOS:
-sudo bash ash-server/install.sh --uninstall
+sudo bash haven-server-cs/install.sh --uninstall
 
-# Windows (Administrator PowerShell):
-.\install.ps1 -Uninstall
+# Windows (All-In-One Installer):
+# Use Windows "Installed Apps" -> Haven AI Suite -> Uninstall (or .\install.ps1 -Uninstall for source install)
 ```
 
 ### Install as a System Service (from an already-built binary)
 
 ```bash
 # Windows (run as Administrator):
-ash-server.exe install-service
+haven-server-cs.exe install-service
 
 # Linux / macOS (run as root):
-sudo ash-server install-service
+sudo haven-server-cs install-service
 ```
 
 Registers with the native service manager: **Windows SCM**, **systemd**, or **launchd**.

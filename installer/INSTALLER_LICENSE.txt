@@ -1,0 +1,28 @@
+HAVEN SOVEREIGN FULL-STACK AI SUITE — COMBINED LICENSE SUMMARY
+Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+
+This all-in-one installer bundles three sovereign local AI components:
+
+1. haven-server-cs (Control Plane, Web Chat, Image Studio, Admin, Discord/MCP/Grid)
+   License: MIT License
+   Repository: https://github.com/ssfdre38/haven-server-cs
+
+2. haven-cpp (Bare-Metal ISO C++20 LLM, Vision, CUDA/TPU & 64-Bit HMB Engine)
+   License: Dual-Licensed — GNU AGPLv3 OR Commercial / OEM License
+   Repository: https://github.com/ssfdre38/haven-cpp
+
+3. haven-diffusion (Clean-Room ISO C++20 Diffusion, Multi-LoRA & ESRGAN Engine)
+   License: Dual-Licensed — GNU AGPLv3 OR Commercial / Resell OEM License
+   Repository: https://github.com/ssfdre38/haven-diffusion
+
+=============================================================================
+CREATOR & USER OWNERSHIP GUARANTEE (ABSOLUTE BOUNDARY)
+=============================================================================
+- Free for personal, academic, indie, and open-source self-hosting.
+- Commercial / OEM licensing is required only for proprietary closed-source
+  embedding or commercial hosted cloud/API fleets without AGPLv3 disclosure.
+- NO COPYLEFT EVER TOUCHES YOUR CREATIONS: your prompts, chats, 64-bit HMB
+  memories, datasets, trained models, LoRAs, and generated images belong
+  100% to you under every license tier.
+
+Commercial / OEM inquiries: ssfdre38@gmail.com | https://barrersoftware.com/products.html#licensing

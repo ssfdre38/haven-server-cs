@@ -18,6 +18,7 @@ run_err.txt
 run_out.txt
 wwwroot/uploads/
 build/dist/
+build/suite-stage/
 ash_server_test.db*
 /plugins/haven-tools/
 .agy

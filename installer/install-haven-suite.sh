@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Haven Sovereign Full-Stack AI Suite — All-In-One Linux / macOS Installer
+# Installs:
+#   1. haven-server-cs   (.NET 10 End-User Web UI, Image Studio & Control Plane)
+#   2. haven-cpp         (ISO C++20 LLM, SigLIP Vision, CUDA/TPU & 64-Bit HMB)
+#   3. haven-diffusion   (ISO C++20 Clean-Room SD1.5/SDXL/FLUX + Multi-LoRA)
+# into /opt/haven-suite with unified `haven-suite` CLI launcher.
+# =============================================================================
+set -euo pipefail
+
+INSTALL_DIR="${HAVEN_INSTALL_DIR:-/opt/haven-suite}"
+BUILD_TMP="$(mktemp -d)"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+
+info() { echo -e "\033[0;36m[haven-suite]\033[0m $*"; }
+ok()   { echo -e "\033[0;32m[haven-suite]\033[0m $*"; }
+die()  { echo -e "\033[0;31m[error]\033[0m $*" >&2; exit 1; }
+
+OS="$(uname -s)"; ARCH="$(uname -m)"
+case "$OS-$ARCH" in
+    Linux-x86_64)  RID="linux-x64"   ;;
+    Linux-aarch64) RID="linux-arm64" ;;
+    Darwin-x86_64) RID="osx-x64"     ;;
+    Darwin-arm64)  RID="osx-arm64"   ;;
+    *) die "Unsupported platform: $OS-$ARCH" ;;
+esac
+
+for cmd in git cmake dotnet; do
+    command -v "$cmd" >/dev/null 2>&1 || die "Required build tool missing: $cmd"
+done
+
+info "Installing Haven Sovereign Full-Stack AI Suite ($RID) -> $INSTALL_DIR"
+sudo mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/data" "$INSTALL_DIR/scripts" "$HOME/HavenSuite/models/llm" "$HOME/HavenSuite/models/diffusion" "$HOME/HavenSuite/models/loras"
+
+# 1. Build haven-server-cs
+info "[1/3] Cloning & publishing haven-server-cs..."
+git clone --depth 1 https://github.com/ssfdre38/haven-server-cs.git "$BUILD_TMP/haven-server-cs"
+dotnet publish "$BUILD_TMP/haven-server-cs/haven-server-cs.csproj" \
+    -c Release -r "$RID" --self-contained true \
+    -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
+    -o "$BUILD_TMP/out-cs"
+sudo cp -r "$BUILD_TMP/out-cs/"* "$INSTALL_DIR/"
+sudo cp "$BUILD_TMP/haven-server-cs/scripts/haven-stack.sh" "$INSTALL_DIR/scripts/"
+sudo chmod +x "$INSTALL_DIR/haven-server-cs" "$INSTALL_DIR/scripts/haven-stack.sh"
+
+# 2. Build haven-cpp (haven-server + haven-cli)
+info "[2/3] Cloning & compiling haven-cpp (ISO C++20)..."
+git clone --depth 1 https://github.com/ssfdre38/haven-cpp.git "$BUILD_TMP/haven-cpp"
+cmake -S "$BUILD_TMP/haven-cpp" -B "$BUILD_TMP/haven-cpp/build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$BUILD_TMP/haven-cpp/build" --target haven-server -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+sudo cp "$BUILD_TMP/haven-cpp/build/haven-server" "$INSTALL_DIR/bin/haven-server"
+sudo chmod +x "$INSTALL_DIR/bin/haven-server"
+
+# 3. Build haven-diffusion (haven-diff-server + haven-diff-cli)
+info "[3/3] Cloning & compiling haven-diffusion (ISO C++20)..."
+git clone --depth 1 https://github.com/ssfdre38/haven-diffusion.git "$BUILD_TMP/haven-diffusion"
+cmake -S "$BUILD_TMP/haven-diffusion" -B "$BUILD_TMP/haven-diffusion/build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$BUILD_TMP/haven-diffusion/build" -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+sudo cp "$BUILD_TMP/haven-diffusion/build/haven-diff-server" "$INSTALL_DIR/bin/haven-diff-server"
+[[ -f "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" ]] && sudo cp "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" "$INSTALL_DIR/bin/haven-diff-cli"
+sudo chmod +x "$INSTALL_DIR/bin/haven-diff-server"
+
+# Symlink unified CLI commands
+sudo ln -sf "$INSTALL_DIR/scripts/haven-stack.sh" /usr/local/bin/haven-suite
+sudo ln -sf "$INSTALL_DIR/haven-server-cs" /usr/local/bin/haven-server-cs
+sudo ln -sf "$INSTALL_DIR/bin/haven-server" /usr/local/bin/haven-server
+sudo ln -sf "$INSTALL_DIR/bin/haven-diff-server" /usr/local/bin/haven-diff-server
+
+ok "Haven AI Suite installed cleanly!"
+ok "  Start full stack : haven-suite"
+ok "  Status           : haven-suite --status"
+ok "  Stop             : haven-suite --stop"
+ok "  Web UI           : http://127.0.0.1:18799"

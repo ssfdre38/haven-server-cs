@@ -12,8 +12,20 @@ LLM_PORT="${HAVEN_LLM_PORT:-11436}"
 DIFF_PORT="${HAVEN_DIFF_PORT:-1235}"
 GW_PORT="${HAVEN_GW_PORT:-18799}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HMB_VAULT="${HAVEN_HMB_VAULT:-$REPO_ROOT/haven_vault.hmb}"
+if [[ -d "$REPO_ROOT/data" ]]; then
+    DEFAULT_HMB="$REPO_ROOT/data/haven_vault.hmb"
+else
+    DEFAULT_HMB="$REPO_ROOT/haven_vault.hmb"
+fi
+HMB_VAULT="${HAVEN_HMB_VAULT:-$DEFAULT_HMB}"
 MODE="${1:-start}"
+
+find_bin() {
+    for c in "$@"; do
+        if [[ -n "$c" && -x "$c" ]]; then echo "$c"; return 0; fi
+    done
+    return 1
+}
 
 info() { echo -e "\033[0;36m[haven-stack]\033[0m $*"; }
 ok()   { echo -e "\033[0;32m[haven-stack]\033[0m $*"; }
@@ -37,36 +49,35 @@ if [[ "$MODE" == "--status" || "$MODE" == "status" ]]; then
     exit 0
 fi
 
+LLM_BIN="$(find_bin "$REPO_ROOT/bin/haven-server" "$(command -v haven-server 2>/dev/null || true)" || true)"
 if is_up "http://127.0.0.1:$LLM_PORT/health"; then
     ok "haven-cpp already online at http://127.0.0.1:$LLM_PORT"
-elif command -v haven-server >/dev/null 2>&1; then
-    info "Starting haven-server on port $LLM_PORT (shared HMB: $HMB_VAULT)..."
-    nohup haven-server --host 127.0.0.1 --port "$LLM_PORT" --hmb "$HMB_VAULT" >/tmp/haven-cpp.log 2>&1 &
+elif [[ -n "$LLM_BIN" ]]; then
+    info "Starting haven-server ($LLM_BIN) on port $LLM_PORT (shared HMB: $HMB_VAULT)..."
+    nohup "$LLM_BIN" --host 127.0.0.1 --port "$LLM_PORT" --hmb "$HMB_VAULT" >/tmp/haven-cpp.log 2>&1 &
 else
-    warn "haven-server binary not found in PATH."
+    warn "haven-server binary not found in $REPO_ROOT/bin or PATH."
 fi
 
+DIFF_BIN="$(find_bin "$REPO_ROOT/bin/haven-diff-server" "$(command -v haven-diff-server 2>/dev/null || true)" || true)"
 if is_up "http://127.0.0.1:$DIFF_PORT/health"; then
     ok "haven-diffusion already online at http://127.0.0.1:$DIFF_PORT"
-elif command -v haven-diff-server >/dev/null 2>&1; then
-    info "Starting haven-diff-server on port $DIFF_PORT..."
-    nohup haven-diff-server --host 127.0.0.1 --port "$DIFF_PORT" --hmb "$HMB_VAULT" >/tmp/haven-diffusion.log 2>&1 &
+elif [[ -n "$DIFF_BIN" ]]; then
+    info "Starting haven-diff-server ($DIFF_BIN) on port $DIFF_PORT..."
+    nohup "$DIFF_BIN" --host 127.0.0.1 --port "$DIFF_PORT" --hmb "$HMB_VAULT" >/tmp/haven-diffusion.log 2>&1 &
 else
-    warn "haven-diff-server binary not found in PATH."
+    warn "haven-diff-server binary not found in $REPO_ROOT/bin or PATH."
 fi
 
 if is_up "http://127.0.0.1:$GW_PORT/api/stack/status"; then
     ok "haven-server-cs already online at http://127.0.0.1:$GW_PORT"
 else
-    CS_BIN=""
-    for c in "$REPO_ROOT/build/dist/linux-x64/haven-server-cs" "$REPO_ROOT/bin/Release/net10.0/haven-server-cs" "$(command -v haven-server-cs 2>/dev/null || true)"; do
-        if [[ -n "$c" && -x "$c" ]]; then CS_BIN="$c"; break; fi
-    done
+    CS_BIN="$(find_bin "$REPO_ROOT/haven-server-cs" "$REPO_ROOT/build/dist/linux-x64/haven-server-cs" "$REPO_ROOT/bin/Release/net10.0/haven-server-cs" "$(command -v haven-server-cs 2>/dev/null || true)" || true)"
     if [[ -n "$CS_BIN" ]]; then
-        info "Starting haven-server-cs on port $GW_PORT..."
+        info "Starting haven-server-cs ($CS_BIN) on port $GW_PORT..."
         (cd "$REPO_ROOT" && nohup "$CS_BIN" >/tmp/haven-server-cs.log 2>&1 &)
     else
-        warn "haven-server-cs binary not found. Run ./install.sh first."
+        warn "haven-server-cs binary not found. Run ./installer/install-haven-suite.sh first."
     fi
 fi
 

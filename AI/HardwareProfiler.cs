@@ -271,10 +271,12 @@ public class HardwareProfiler
         var args = $"--host 127.0.0.1 --port {port}";
         var modelsDir = ResolveFirstExistingDir(
             _config["HavenStack:DiffusionModelsDir"],
+            Path.Combine(userProfile, "HavenSuite", "models", "diffusion"),
             Path.Combine(userProfile, "stable-diffusion-cpp", "models"),
             Path.Combine(userProfile, "HavenDiffusion", "models"));
         var lorasDir = ResolveFirstExistingDir(
             _config["HavenStack:DiffusionLorasDir"],
+            Path.Combine(userProfile, "HavenSuite", "models", "loras"),
             Path.Combine(userProfile, "stable-diffusion-cpp", "models", "lora-models"),
             Path.Combine(userProfile, "HavenDiffusion", "loras"));
 
@@ -335,6 +337,7 @@ public class HardwareProfiler
         var searchDirs = new[]
         {
             customDir,
+            Path.Combine(userProfile, "HavenSuite", "models", "llm"),
             Path.Combine(AppContext.BaseDirectory, "models"),
             Path.Combine(userProfile, "gemma4-turbo-family"),
             Path.Combine(userProfile, "models"),
@@ -382,8 +385,10 @@ public class HardwareProfiler
         if (!string.IsNullOrWhiteSpace(configured)) return configured;
 
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var suiteDataDir = Path.Combine(AppContext.BaseDirectory, "data");
         var candidates = new[]
         {
+            Path.Combine(suiteDataDir, "haven_vault.hmb"),
             Path.Combine(userProfile, "source", "ag2-discord-gateway", "data", "memory_vault.hmb"),
             Path.Combine(userProfile, "source", "haven-cpp", "wwwroot", "aura_vault.hmb"),
             Path.Combine(AppContext.BaseDirectory, "haven_vault.hmb")
@@ -392,7 +397,9 @@ public class HardwareProfiler
         foreach (var c in candidates)
             if (File.Exists(c)) return c;
 
-        return Path.Combine(AppContext.BaseDirectory, "haven_vault.hmb");
+        return Directory.Exists(suiteDataDir)
+            ? Path.Combine(suiteDataDir, "haven_vault.hmb")
+            : Path.Combine(AppContext.BaseDirectory, "haven_vault.hmb");
     }
 
     private static string? ResolveFirstExistingDir(params string?[] dirs)
@@ -421,8 +428,8 @@ public class HardwareProfiler
                 WorkingDirectory = string.IsNullOrWhiteSpace(workDir) ? AppContext.BaseDirectory : workDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
+                RedirectStandardOutput = false,
+                RedirectStandardError = false
             };
 
             if (!string.IsNullOrEmpty(workDir))
@@ -442,18 +449,20 @@ public class HardwareProfiler
     private string? FindExecutable(string name, string[]? extraDirs = null)
     {
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var candidates = new List<string>();
+        var candidates = new List<string>
+        {
+            Path.Combine(AppContext.BaseDirectory, "bin", name),
+            Path.Combine(AppContext.BaseDirectory, name),
+            Path.Combine("./bin", name),
+            Path.Combine("./", name)
+        };
         if (extraDirs != null)
             candidates.AddRange(extraDirs.Select(d => Path.Combine(d, name)));
 
         candidates.AddRange(new[]
         {
-            Path.Combine(AppContext.BaseDirectory, name),
-            Path.Combine(AppContext.BaseDirectory, "bin", name),
             Path.Combine(userProfile, "gemma4-turbo-family", "llama-cpp", name),
-            Path.Combine(userProfile, "haven-server-cpp-plugin", "build", name),
-            Path.Combine("./bin", name),
-            Path.Combine("./", name)
+            Path.Combine(userProfile, "haven-server-cpp-plugin", "build", name)
         });
 
         foreach (var candidate in candidates)
