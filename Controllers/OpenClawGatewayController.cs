@@ -4,9 +4,11 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using AshServer.AI;
 using AshServer.Chat;
 using AshServer.Data;
@@ -17,7 +19,7 @@ namespace AshServer.Controllers;
 
 public record OpenClawMessage(
     [property: JsonPropertyName("role")] string Role,
-    [property: JsonPropertyName("content")] string Content
+    [property: JsonPropertyName("content")] JsonElement Content
 );
 
 public record OpenClawChatRequest(
@@ -35,6 +37,7 @@ public record OpenClawAgentRunRequest(
 );
 
 [ApiController]
+[Authorize]
 [Route("v1")]
 public class OpenClawGatewayController : ControllerBase
 {
@@ -62,6 +65,43 @@ public class OpenClawGatewayController : ControllerBase
         _profiler = profiler;
         _diffusion = diffusion;
         _hmb = hmb;
+    }
+
+    private static (string Text, List<string>? Images) ParseOpenAiContent(JsonElement content)
+    {
+        if (content.ValueKind == JsonValueKind.String)
+            return (content.GetString() ?? "", null);
+
+        if (content.ValueKind == JsonValueKind.Array)
+        {
+            var textParts = new List<string>();
+            List<string>? images = null;
+            foreach (var part in content.EnumerateArray())
+            {
+                if (part.ValueKind != JsonValueKind.Object) continue;
+                var type = part.TryGetProperty("type", out var tEl) ? tEl.GetString() : null;
+                if (type == "text" && part.TryGetProperty("text", out var txtEl) && txtEl.ValueKind == JsonValueKind.String)
+                {
+                    textParts.Add(txtEl.GetString() ?? "");
+                }
+                else if (type == "image_url" && part.TryGetProperty("image_url", out var iu))
+                {
+                    string? url = iu.ValueKind == JsonValueKind.String
+                        ? iu.GetString()
+                        : (iu.ValueKind == JsonValueKind.Object && iu.TryGetProperty("url", out var uEl) ? uEl.GetString() : null);
+                    if (!string.IsNullOrWhiteSpace(url))
+                    {
+                        images ??= new List<string>();
+                        images.Add(url);
+                    }
+                }
+            }
+            return (string.Join("\n", textParts), images);
+        }
+
+        return (content.ValueKind == JsonValueKind.Undefined || content.ValueKind == JsonValueKind.Null
+            ? ""
+            : content.GetRawText(), null);
     }
 
     [AllowAnonymous]
@@ -106,12 +146,14 @@ public class OpenClawGatewayController : ControllerBase
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var items = new List<object>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
-            var liveLlms = await _backends.ListAllModels();
+            var liveLlms = await _backends.ListAllModels(perBackendTimeoutMs: 3000);
             foreach (var m in liveLlms)
             {
+                if (!seen.Add($"llm:{m.Name}")) continue;
                 items.Add(new
                 {
                     id = m.Name,
@@ -131,6 +173,7 @@ public class OpenClawGatewayController : ControllerBase
             var diffModels = await _diffusion.ListModelsAsync(ct);
             foreach (var dm in diffModels)
             {
+                if (!seen.Add($"image:{dm}")) continue;
                 items.Add(new
                 {
                     id = dm,
@@ -157,6 +200,7 @@ public class OpenClawGatewayController : ControllerBase
         });
     }
 
+    [EnableRateLimiting("api")]
     [HttpPost("images/generations")]
     public async Task<IActionResult> CreateImageGeneration([FromBody] JsonElement req, CancellationToken ct)
     {
@@ -189,15 +233,23 @@ public class OpenClawGatewayController : ControllerBase
         }
     }
 
+    [EnableRateLimiting("api")]
     [HttpPost("chat/completions")]
-    public async Task<IActionResult> CreateChatCompletion([FromBody] OpenClawChatRequest req)
+    public async Task<IActionResult> CreateChatCompletion([FromBody] OpenClawChatRequest req, CancellationToken ct)
     {
         if (req.Messages == null || req.Messages.Count == 0)
         {
             return BadRequest(new { error = "Messages array cannot be empty." });
         }
 
-        var lastMessage = req.Messages[^1].Content ?? "";
+        var chatMessages = new List<ChatMessage>(req.Messages.Count);
+        foreach (var m in req.Messages)
+        {
+            var (text, images) = ParseOpenAiContent(m.Content);
+            chatMessages.Add(new ChatMessage(m.Role.ToLowerInvariant(), text, images));
+        }
+
+        var lastMessage = chatMessages[^1].Content ?? "";
 
         // Enforce PromptGuard 7-pattern injection defense
         var guardResult = _promptGuard.Check(lastMessage, "OpenClawGateway");
@@ -211,27 +263,24 @@ public class OpenClawGatewayController : ControllerBase
             });
         }
 
-        var chatMessages = new List<ChatMessage>();
-        foreach (var m in req.Messages)
-        {
-            chatMessages.Add(new ChatMessage(m.Role.ToLowerInvariant(), m.Content));
-        }
-
         string targetModel = req.Model ?? "default";
+        var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..10];
+        var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-        // Streaming response via SSE
+        // Streaming response via SSE (OpenAI spec)
         if (req.Stream == true)
         {
             Response.ContentType = "text/event-stream";
-            await using var writer = new StreamWriter(Response.Body, Encoding.UTF8);
+            Response.Headers["Cache-Control"] = "no-cache";
+            await using var writer = new StreamWriter(Response.Body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true);
 
-            await foreach (var token in _backends.StreamChat(targetModel, chatMessages))
+            await foreach (var token in _backends.StreamChat(targetModel, chatMessages, ct))
             {
                 var chunkData = new
                 {
-                    id = "chatcmpl-" + Guid.NewGuid().ToString("N")[..8],
-                    object_type = "chat.completion.chunk",
-                    created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                    id = completionId,
+                    @object = "chat.completion.chunk",
+                    created,
                     model = targetModel,
                     choices = new[]
                     {
@@ -246,14 +295,14 @@ public class OpenClawGatewayController : ControllerBase
 
                 await writer.WriteLineAsync($"data: {JsonSerializer.Serialize(chunkData)}");
                 await writer.WriteLineAsync();
-                await writer.FlushAsync();
+                await writer.FlushAsync(ct);
             }
 
             var finalChunk = new
             {
-                id = "chatcmpl-" + Guid.NewGuid().ToString("N")[..8],
-                object_type = "chat.completion.chunk",
-                created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                id = completionId,
+                @object = "chat.completion.chunk",
+                created,
                 model = targetModel,
                 choices = new[]
                 {
@@ -269,25 +318,25 @@ public class OpenClawGatewayController : ControllerBase
             await writer.WriteLineAsync($"data: {JsonSerializer.Serialize(finalChunk)}");
             await writer.WriteLineAsync("data: [DONE]");
             await writer.WriteLineAsync();
-            await writer.FlushAsync();
+            await writer.FlushAsync(ct);
 
             return new EmptyResult();
         }
 
         // Non-streaming response
         var sb = new StringBuilder();
-        await foreach (var token in _backends.StreamChat(targetModel, chatMessages))
+        await foreach (var token in _backends.StreamChat(targetModel, chatMessages, ct))
         {
             sb.Append(token);
         }
 
-        string answer = sb.Length > 0 ? sb.ToString() : "Ash Server standby mode: local inference completed.";
+        string answer = sb.Length > 0 ? sb.ToString() : "Haven Server CS standby mode: local inference completed.";
 
         return Ok(new
         {
-            id = "chatcmpl-" + Guid.NewGuid().ToString("N")[..8],
-            object_type = "chat.completion",
-            created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            id = completionId,
+            @object = "chat.completion",
+            created,
             model = targetModel,
             choices = new[]
             {
@@ -311,8 +360,9 @@ public class OpenClawGatewayController : ControllerBase
         });
     }
 
+    [EnableRateLimiting("api")]
     [HttpPost("agent/run")]
-    public async Task<IActionResult> RunAgent([FromBody] OpenClawAgentRunRequest req)
+    public async Task<IActionResult> RunAgent([FromBody] OpenClawAgentRunRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Goal))
         {
@@ -325,22 +375,21 @@ public class OpenClawGatewayController : ControllerBase
             return StatusCode(403, new { error = "Agent Goal Blocked by PromptGuard", rule = guardResult.Rule, reason = guardResult.Reason });
         }
 
-        int maxSteps = Math.Clamp(req.MaxSteps ?? 5, 1, 20);
         var steps = new List<object>();
 
         var chatMessages = new List<ChatMessage>
         {
-            new ChatMessage("system", "You are Ash Sovereign Agent. Plan and execute the user goal step by step."),
+            new ChatMessage("system", "You are Haven Sovereign Agent. Plan and execute the user goal step by step."),
             new ChatMessage("user", $"User Goal: {req.Goal}")
         };
 
         var sb = new StringBuilder();
-        await foreach (var token in _backends.StreamChat("default", chatMessages))
+        await foreach (var token in _backends.StreamChat("default", chatMessages, ct))
         {
             sb.Append(token);
         }
 
-        string response = sb.Length > 0 ? sb.ToString() : "Goal formulation completed successfully by Ash Sovereign Agent.";
+        string response = sb.Length > 0 ? sb.ToString() : "Goal formulation completed successfully by Haven Sovereign Agent.";
 
         steps.Add(new
         {

@@ -737,19 +737,28 @@ public class BackendManager
             if (entry != default) return (entry.Instance, modelName);
         }
 
-        // Dynamically find if any backend explicitly supports/advertises this modelName
-        if (!string.IsNullOrEmpty(modelId))
+        // Dynamically find if any backend explicitly supports/advertises this modelName (parallel with timeout)
+        if (!string.IsNullOrEmpty(modelId) && _cache!.Count > 0)
         {
-            foreach (var (row, instance) in _cache!)
+            var probeTasks = _cache!.Select(async entry =>
             {
                 try
                 {
-                    var models = await instance.ListModels();
+                    var listTask = entry.Instance.ListModels();
+                    if (await Task.WhenAny(listTask, Task.Delay(3000)) != listTask)
+                        return ((IAiBackend?)null, (string?)null);
+                    var models = await listTask;
                     if (models.Any(m => string.Equals(m, modelId, StringComparison.OrdinalIgnoreCase)))
-                        return (instance, modelId);
+                        return ((IAiBackend?)entry.Instance, (string?)modelId);
                 }
-                catch { /* Ignore unreachable/non-responsive backends and continue scanning */ }
-            }
+                catch { /* Ignore unreachable/non-responsive backends */ }
+                return ((IAiBackend?)null, (string?)null);
+            }).ToList();
+
+            var matches = await Task.WhenAll(probeTasks);
+            var hit = matches.FirstOrDefault(m => m.Item1 != null);
+            if (hit.Item1 != null)
+                return (hit.Item1, hit.Item2!);
         }
 
         // Fallback: first available configured backend

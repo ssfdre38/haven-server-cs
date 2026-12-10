@@ -117,7 +117,41 @@ public class HavenDiffusionService
         using var content = new StringContent(requestBody.GetRawText(), Encoding.UTF8, "application/json");
         using var resp = await Http.PostAsync($"{BaseUrl}{endpoint}", content, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
-        return ((int)resp.StatusCode, body);
+        var status = (int)resp.StatusCode;
+        if (status is >= 200 and < 300)
+            body = RewriteGalleryUrlsForControlPlane(body);
+        return (status, body);
+    }
+
+    /// <summary>
+    /// Rewrites upstream "/gallery/<file>" paths from haven-diff-server into
+    /// Control Plane proxied "/api/diffusion/gallery/<file>" URLs so clients
+    /// talking only to haven-server-cs receive directly fetchable image links.
+    /// </summary>
+    private static string RewriteGalleryUrlsForControlPlane(string rawJson)
+    {
+        try
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(rawJson);
+            if (node is System.Text.Json.Nodes.JsonObject root &&
+                root["data"] is System.Text.Json.Nodes.JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    if (item is System.Text.Json.Nodes.JsonObject obj &&
+                        obj["url"]?.GetValue<string>() is string u &&
+                        u.StartsWith("/gallery/", StringComparison.Ordinal))
+                    {
+                        var fname = Path.GetFileName(u);
+                        if (!string.IsNullOrWhiteSpace(fname))
+                            obj["url"] = $"/api/diffusion/gallery/{Uri.EscapeDataString(fname)}";
+                    }
+                }
+                return root.ToJsonString();
+            }
+        }
+        catch { }
+        return rawJson;
     }
 
     public async Task<(int StatusCode, string RawJson)> UpscaleRawAsync(JsonElement requestBody, CancellationToken ct = default)

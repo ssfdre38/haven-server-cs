@@ -306,16 +306,22 @@ public class HardwareProfiler
         }
     }
 
+    private static string NormalizeLocalUrl(string url)
+    {
+        var trimmed = url.TrimEnd('/');
+        return trimmed.Replace("://localhost:", "://127.0.0.1:", StringComparison.OrdinalIgnoreCase);
+    }
+
     private async Task EnsureBackendRegisteredAsync(string name, string type, string baseUrl)
     {
         var backends = await _db.GetAllBackends();
-        var normalized = baseUrl.TrimEnd('/');
-        var existing = backends.FirstOrDefault(b => b.BaseUrl.TrimEnd('/').Equals(normalized, StringComparison.OrdinalIgnoreCase));
+        var normalized = NormalizeLocalUrl(baseUrl);
+        var existing = backends.FirstOrDefault(b => NormalizeLocalUrl(b.BaseUrl).Equals(normalized, StringComparison.OrdinalIgnoreCase));
         if (existing == null)
         {
-            await _db.CreateBackend(name, type, normalized, null);
+            await _db.CreateBackend(name, type, baseUrl.TrimEnd('/'), null);
             _backends?.Invalidate();
-            Console.WriteLine($"[haven-stack] Registered '{name}' ({type}) at {normalized} in database.");
+            Console.WriteLine($"[haven-stack] Registered '{name}' ({type}) at {baseUrl.TrimEnd('/')} in database.");
         }
     }
 
