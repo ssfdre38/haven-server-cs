@@ -99,6 +99,8 @@ Source: "{#StageDir}\Start_Haven_Suite.bat"; DestDir: "{app}"; Components: core;
 Source: "{#StageDir}\Stop_Haven_Suite.bat"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\haven-suite.ico"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\COMMERCIAL_LICENSE.md"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\RESELL_COMMERCIAL_LICENSE.md"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\INSTALLER_LICENSE.txt"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 
 ; Shared LLVM-MinGW UCRT Runtime DLLs (needed by haven-cpp & haven-diffusion)

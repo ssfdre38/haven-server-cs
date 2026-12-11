@@ -96,6 +96,8 @@ Copy-Item (Join-Path $PSScriptRoot "Stop_Haven_Suite.bat") $StageDir -Force
 Copy-Item (Join-Path $PSScriptRoot "haven-suite.ico") $StageDir -Force
 Copy-Item (Join-Path $PSScriptRoot "INSTALLER_LICENSE.txt") $StageDir -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") $StageDir -Force
+Copy-Item (Join-Path $RepoRoot "COMMERCIAL_LICENSE.md") $StageDir -Force
+Copy-Item (Join-Path $RepoRoot "RESELL_COMMERCIAL_LICENSE.md") $StageDir -Force
 
 # 5.5 Hard security hygiene gate before packaging
 $forbidden = Get-ChildItem -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {

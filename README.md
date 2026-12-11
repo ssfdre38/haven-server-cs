@@ -8,7 +8,7 @@
 
 > **Hardened, local-first `.NET 10` AI Control Plane** uniting bare-metal **`haven-cpp`** (LLM + SigLIP Vision + 64-bit HMB), bare-metal **`haven-diffusion`** (Clean-Room SD1.5 / SDXL / FLUX / Diffusion Forge `HavenBundle` + Multi-LoRA), and **RBAC / OAuth / Discord / Slack / Telegram / MCP / P2P Compute Grid** into one end-to-end sovereign AI stack.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: AGPLv3 / Commercial](https://img.shields.io/badge/License-AGPLv3%20%2F%20Commercial-blue.svg)](LICENSE)
 [![.NET 10](https://img.shields.io/badge/.NET-10-purple)](https://dotnet.microsoft.com/download)
 [![Haven Stack](https://img.shields.io/badge/Haven%20Stack-End--to--End%20Sovereign-06b6d4)](https://barrersoftware.com/products.html)
 
@@ -89,8 +89,8 @@ Download from the [latest release](https://github.com/ssfdre38/haven-server-cs/r
 
 | Platform | Package / Installer | Includes |
 |----------|---------------------|----------|
-| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.3-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
-| **Windows (x64) Portable** | `HavenSuite-v2.0.3-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
+| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.4-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
+| **Windows (x64) Portable** | `HavenSuite-v2.0.4-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
 | **Linux / macOS (All-In-One)** | `installer/install-haven-suite.sh` | Builds and installs all 3 engines into `/opt/haven-suite` with `haven-suite` CLI |
 
 **Built-In 1-Click Sovereign Model Hub (zero manual downloads):**
@@ -101,8 +101,8 @@ Open **http://127.0.0.1:18799** and click **`📦 Model Hub`** (or **`Model Hub`
 
 **Windows (build the All-In-One installer locally with Inno Setup 6):**
 ```powershell
-.\installer\build-suite-installer.ps1 -Version 2.0.3
-# Outputs to build\dist\HavenSuite-Setup-v2.0.3-win-x64.exe + portable .zip + SHA256SUMS.txt
+.\installer\build-suite-installer.ps1 -Version 2.0.4
+# Outputs to build\dist\HavenSuite-Setup-v2.0.4-win-x64.exe + portable .zip + SHA256SUMS.txt
 ```
 
 **Linux / macOS (All-In-One installer):**
@@ -372,20 +372,30 @@ ash-server/
 
 ---
 
-## The Ash Ecosystem
+## The Haven Sovereign Ecosystem
 
 | Project | Description |
 |---------|-------------|
-| **ash-server** | This — secure AI backend |
-| [gemma4-turbo](https://ollama.com/ssfdre38/gemma4-turbo) | IQ4_XS Gemma 4 for Ollama — 17.3k+ downloads |
-| [ash-bot](https://github.com/ssfdre38/ash-bot) | .NET 10 Discord bot — Ash's personality, 20 built-in tools, long-term memory |
-| [Discord](https://discord.gg/DCYC2fFQQ6) | Join us on the G4Turbo.com Discord server.
+| **[haven-server-cs](https://github.com/ssfdre38/haven-server-cs)** | Unified `.NET 10` AI Control Plane, Web UI, 1-Click Model Hub & All-In-One Installer |
+| **[haven-cpp](https://github.com/ssfdre38/haven-cpp)** | Bare-metal ISO C++20 LLM, SigLIP Vision, CUDA / TPU v6e & 64-bit HMB engine |
+| **[haven-diffusion](https://github.com/ssfdre38/haven-diffusion)** | Clean-room ISO C++20 SD 1.5 / SDXL / FLUX / `HavenBundle` + Multi-LoRA engine |
+| **[diffusion-forge](https://github.com/ssfdre38/diffusion-forge)** | Zero-Python `.NET 10` from-scratch image model trainer (CUDA / Vulkan / AVX2) |
+| **[Haven AI Portal](https://haven.barrersoftware.com)** | Downloads, live screenshots, architecture & API docs |
+| **[Discord](https://discord.gg/DCYC2fFQQ6)** | Join the Barrer Software / G4Turbo community |
 
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+**Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.**
 
-Model weights: [Gemma Terms of Use](https://ai.google.dev/gemma/terms).
+`haven-server-cs` (and the entire All-In-One Haven Sovereign Full-Stack AI Suite) is **multi-licensed** under the same Barrer Software shield as `haven-cpp`, `haven-diffusion`, and `diffusion-forge`:
+
+- **GNU Affero General Public License v3.0 (AGPLv3)** — free for personal, academic, indie, and open-source self-hosting; see [LICENSE](LICENSE).
+- **Commercial License** — for proprietary internal/enterprise deployment, closed-source embedding, or commercial hosted SaaS without AGPLv3 Section 13 source disclosure; see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md).
+- **Resell, Marketplace & OEM Commercial License** — for white-label SaaS, paid marketplaces, and OEM bundling; see [RESELL_COMMERCIAL_LICENSE.md](RESELL_COMMERCIAL_LICENSE.md).
+
+**100% Creator & User Output Ownership:** No copyleft ever touches your chats, prompts, custom companion personas, 64-bit HMB vaults, trained weights, LoRAs, or generated artwork. Everything you create belongs 100% to you.
+
+Model weights remain subject to their respective upstream model licenses (e.g., [Gemma Terms of Use](https://ai.google.dev/gemma/terms)).
 

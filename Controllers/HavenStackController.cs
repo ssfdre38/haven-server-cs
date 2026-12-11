@@ -75,7 +75,7 @@ public class HavenStackController : ControllerBase
             control_plane = new
             {
                 name = "haven-server-cs",
-                version = "2.0.3",
+                version = "2.0.4",
                 runtime = ".NET 10"
             },
             llm = new

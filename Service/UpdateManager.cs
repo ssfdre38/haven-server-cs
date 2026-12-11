@@ -16,13 +16,13 @@ public record UpdateCheckResult(
 
 public class UpdateManager
 {
-    public static readonly string CurrentVersion = "2.0.3";
+    public static readonly string CurrentVersion = "2.0.4";
     private static readonly HttpClient Http = new();
 
     static UpdateManager()
     {
         // GitHub API requires a User-Agent header
-        Http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("HavenServer-Updater", "2.0.3"));
+        Http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("HavenServer-Updater", "2.0.4"));
     }
 
     public async Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken ct = default)
