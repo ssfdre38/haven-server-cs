@@ -287,8 +287,8 @@ select.form-input{cursor:pointer}
           <p style="font-size:12.5px; color:var(--text-muted); margin:0; line-height:1.5;">
             Your Haven Server CS is currently listening on all network interfaces and is accessible via a public IP address. To prevent brute-force or scanner attacks:
             <br>
-            1. Configure <strong>"Host": "127.0.0.1"</strong> or bind to your private mesh VPN IP (like Tailscale) in <code style="background:var(--surface2); padding:1px 5px; border-radius:3px;">config.json</code>.
-            2. Run a secure mesh VPN (Tailscale) on the host for private, encrypted remote access.
+            1. Enable <strong>Mesh-Only Lock</strong> in the Mesh Network Subsystem card below, or set <strong>"Host": "127.0.0.1"</strong> in <code style="background:var(--surface2); padding:1px 5px; border-radius:3px;">config.json</code>.
+            2. Run a secure mesh VPN (NetBird, Tailscale, ZeroTier, or WireGuard) on the host for private, encrypted remote access.
           </p>
         </div>
       </div>
@@ -450,42 +450,102 @@ select.form-input{cursor:pointer}
         </div>
 
         <div class="card" style="margin-top:20px;">
-          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center;">
-            <span>Mesh Network (Tailscale)</span>
-            <span id="mesh-badge" class="badge badge-muted">Checking...</span>
-          </div>
-          
-          <div id="mesh-loading" style="display:flex; align-items:center; gap:10px; padding:10px 0;">
-            <div class="spinner" style="width:18px; height:18px; border:2px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite;"></div>
-            <span style="font-size:13px; color:var(--text-muted);">Querying Tailscale status...</span>
+          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span>🌐 Mesh Network Subsystem <span style="font-size:11px; font-weight:400; color:var(--text-muted); margin-left:6px;">NetBird · Tailscale · ZeroTier · WireGuard</span></span>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span id="mesh-badge" class="badge badge-muted">Checking...</span>
+              <button class="btn btn-sm" style="padding:3px 9px; font-size:11px;" onclick="loadMeshNetworkStatus()">↻ Refresh</button>
+            </div>
           </div>
 
-          <div id="mesh-active" style="display:none; padding:10px 0;">
+          <div id="mesh-provider-pills" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;"></div>
+
+          <div id="mesh-loading" style="display:flex; align-items:center; gap:10px; padding:10px 0;">
+            <div class="spinner" style="width:18px; height:18px; border:2px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite;"></div>
+            <span style="font-size:13px; color:var(--text-muted);">Probing NetBird, Tailscale, ZeroTier &amp; WireGuard...</span>
+          </div>
+
+          <div id="mesh-active" style="display:none; padding:6px 0;">
             <table class="kv-table" style="margin-bottom:14px;">
-              <tr><td>Secure IP Address</td><td>
+              <tr><td>Primary Provider</td><td id="mesh-provider-info" class="mono">—</td></tr>
+              <tr><td>Secure Mesh IP</td><td>
                 <span class="mono" id="mesh-ip" style="font-weight:600; color:var(--accent);">—</span>
-                <button class="btn btn-sm" style="padding:2px 8px; margin-left:8px; font-size:11px;" onclick="copyMeshIp()">Copy</button>
+                <span class="mono txt-muted" id="mesh-ipv6" style="font-size:11px; margin-left:8px;"></span>
+                <button class="btn btn-sm" style="padding:2px 8px; margin-left:8px; font-size:11px;" onclick="copyMeshIp()">Copy IP</button>
               </td></tr>
-              <tr><td>Tailnet Domain</td><td id="mesh-tailnet" class="mono txt-muted">—</td></tr>
+              <tr><td>Mesh FQDN / Domain</td><td id="mesh-tailnet" class="mono txt-muted">—</td></tr>
+              <tr id="mesh-mgmt-row" style="display:none;"><td>Management Server</td><td id="mesh-mgmt" class="mono txt-muted">—</td></tr>
+              <tr><td>Direct Haven URL</td><td>
+                <span class="mono" id="mesh-access-url" style="font-size:12px;">—</span>
+                <button class="btn btn-sm" style="padding:2px 8px; margin-left:8px; font-size:11px;" onclick="copyMeshUrl()">Copy URL</button>
+              </td></tr>
               <tr><td>Device Hostname</td><td id="mesh-device" class="mono txt-muted">—</td></tr>
             </table>
-            <p style="font-size:12px; color:var(--text-muted); margin:0;">
-              ✓ You can safely access your Haven Server CS instance from any device on your Tailscale mesh network using the secure IP above.
+            <p id="mesh-active-hint" style="font-size:12px; color:var(--text-muted); margin:0 0 14px 0;">
+              ✓ Private encrypted mesh tunnel is active. Mobile pairing QR codes automatically prioritize your Mesh VPN endpoint.
             </p>
+
+            <!-- Mesh Peers & 1-Click Haven Discovery -->
+            <div id="mesh-peers-section" style="display:none; border-top:1px solid var(--border); padding-top:14px; margin-top:6px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
+                <div>
+                  <strong style="font-size:13px;">Mesh Peers</strong>
+                  <span id="mesh-peers-summary" class="txt-muted" style="font-size:12px; margin-left:8px;"></span>
+                </div>
+                <button class="btn btn-sm btn-primary" id="mesh-scan-btn" onclick="scanMeshPeers()">🔍 Scan Peers for Haven</button>
+              </div>
+              <div style="overflow-x:auto;">
+                <table class="data-table" style="font-size:12px;">
+                  <thead>
+                    <tr>
+                      <th>Peer</th>
+                      <th>Mesh IP</th>
+                      <th>Status</th>
+                      <th>Link</th>
+                      <th>Haven Services</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mesh-peers-tbody"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
 
           <div id="mesh-inactive" style="display:none; padding:10px 0;">
             <p style="font-size:13px; color:var(--text-muted); margin-bottom:14px;">
-              No secure mesh network is active. Your server can only be reached locally or via your public network interfaces.
+              No active Mesh VPN tunnel detected. Your server can currently only be reached locally or via your regular network interfaces.
             </p>
             <div style="font-size:13px; margin-bottom:14px; background:var(--surface2); border:1px solid var(--border); padding:10px 12px; border-radius:8px;">
-              <strong>Secure Your Server in 2 Steps:</strong>
-              <ul style="margin:6px 0 0 16px; padding:0; line-height:1.6; font-size:12.5px;">
-                <li>Install Tailscale on this machine: <a href="https://tailscale.com/download" target="_blank" style="color:var(--accent); font-weight:500;">tailscale.com/download</a></li>
-                <li>Run <code style="background:var(--bg); padding:1px 5px; border-radius:3px; font-size:11.5px;">tailscale up</code> in the terminal to join your secure tailnet.</li>
+              <strong>Supported Zero-Trust Mesh Providers:</strong>
+              <ul style="margin:6px 0 0 16px; padding:0; line-height:1.65; font-size:12.5px;">
+                <li><strong>NetBird</strong> (Self-hostable / WireGuard) — <a href="https://netbird.io" target="_blank" style="color:var(--accent); font-weight:500;">netbird.io</a> · <code style="background:var(--bg); padding:1px 5px; border-radius:3px; font-size:11.5px;">netbird up</code></li>
+                <li><strong>Tailscale</strong> — <a href="https://tailscale.com/download" target="_blank" style="color:var(--accent); font-weight:500;">tailscale.com/download</a> · <code style="background:var(--bg); padding:1px 5px; border-radius:3px; font-size:11.5px;">tailscale up</code></li>
+                <li><strong>ZeroTier</strong> — <a href="https://www.zerotier.com/download/" target="_blank" style="color:var(--accent); font-weight:500;">zerotier.com/download</a> · <code style="background:var(--bg); padding:1px 5px; border-radius:3px; font-size:11.5px;">zerotier-cli join &lt;nwid&gt;</code></li>
+                <li><strong>WireGuard</strong> — native <code style="background:var(--bg); padding:1px 5px; border-radius:3px; font-size:11.5px;">wg*</code> / Nebula tunnel interfaces auto-detected</li>
               </ul>
             </div>
-            <button class="btn btn-sm" onclick="loadMeshNetworkStatus()">Reload Status</button>
+          </div>
+
+          <!-- Mesh-Only Binding Policy -->
+          <div style="border-top:1px solid var(--border); margin-top:14px; padding-top:12px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap;">
+              <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; cursor:pointer; user-select:none;">
+                <input type="checkbox" id="mesh-only-toggle" style="accent-color:var(--accent); width:15px; height:15px;">
+                <span><strong>Mesh-Only Lock</strong> <span class="txt-muted">(bind Mesh VPN IP + localhost only; requires restart)</span></span>
+              </label>
+              <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-muted);">
+                <span>Primary:</span>
+                <select id="mesh-preferred-provider" class="form-input" style="padding:3px 8px; font-size:12px; height:auto; width:auto; margin:0;">
+                  <option value="auto">Auto-detect</option>
+                  <option value="netbird">NetBird</option>
+                  <option value="tailscale">Tailscale</option>
+                  <option value="zerotier">ZeroTier</option>
+                  <option value="wireguard">WireGuard</option>
+                </select>
+              </label>
+            </div>
+            <button class="btn btn-sm" onclick="saveMeshConfig()">Save Mesh Policy</button>
           </div>
         </div>
 
@@ -836,7 +896,7 @@ select.form-input{cursor:pointer}
       <!-- Compute Grid -->
       <div class="tab-content" id="grid">
         <p class="txt-muted" style="font-size:12px;margin-bottom:16px">
-          Manage your compute cluster. Link multiple <code>haven-server-cs</code> instances together over your private network (Tailscale) to spread LLM inference workload.
+          Manage your compute cluster. Link multiple <code>haven-server-cs</code> instances together over your private mesh VPN (NetBird, Tailscale, ZeroTier, or WireGuard) to spread LLM inference workload.
         </p>
 
         <!-- Segmented Role Selector -->
@@ -1455,7 +1515,7 @@ select.form-input{cursor:pointer}
                     </select>
                     <input type="text" id="cfg-server-host" class="form-input mono" style="width:140px; margin:0;" placeholder="0.0.0.0" oninput="syncHostSelect()">
                   </div>
-                  <span class="form-hint">Auto-discovers local and secure Tailscale VPN IP adapters.</span>
+                  <span class="form-hint">Auto-discovers local and secure Mesh VPN IP adapters (NetBird, Tailscale, ZeroTier, WireGuard).</span>
                 </div>
                 <div class="form-group"><label class="form-label">Port</label><input type="number" id="cfg-server-port" class="form-input" placeholder="8765" min="1" max="65535"></div>
                 <div class="form-group"><label class="form-label">Require Login</label>
@@ -3804,36 +3864,149 @@ async function checkPublicExposure() {
   } catch {}
 }
 
+let latestMeshSnapshot = null;
+
+function renderMeshPeersTable(peers, scanned = false) {
+  const section = document.getElementById('mesh-peers-section');
+  const tbody = document.getElementById('mesh-peers-tbody');
+  const summary = document.getElementById('mesh-peers-summary');
+  if (!section || !tbody) return;
+
+  if (!peers || peers.length === 0) {
+    section.style.display = 'none';
+    tbody.innerHTML = '';
+    return;
+  }
+
+  section.style.display = 'block';
+  const connected = peers.filter(p => (p.status || '').toLowerCase() === 'connected').length;
+  const havenCount = peers.filter(p => p.haven_server_online || p.haven_llm_online || p.haven_diffusion_online).length;
+  summary.textContent = scanned
+    ? `${peers.length} total · ${connected} connected · ${havenCount} Haven node${havenCount === 1 ? '' : 's'} detected`
+    : `${peers.length} total · ${connected} connected`;
+
+  const port = (latestMeshSnapshot && latestMeshSnapshot.port) || 18799;
+
+  tbody.innerHTML = peers.map(p => {
+    const isConn = (p.status || '').toLowerCase() === 'connected';
+    const statusBadge = isConn
+      ? '<span class="badge badge-success" style="font-size:10.5px;">Connected</span>'
+      : `<span class="badge badge-muted" style="font-size:10.5px;">${escHtml(p.status || 'Idle')}</span>`;
+
+    const linkParts = [];
+    if (p.connection_type) linkParts.push(escHtml(p.connection_type));
+    if (typeof p.latency_ms === 'number') linkParts.push(`${p.latency_ms} ms`);
+    const linkStr = linkParts.length > 0 ? linkParts.join(' · ') : '—';
+
+    let svcHtml = '<span class="txt-muted" style="font-size:11px;">Not scanned</span>';
+    if (p.haven_server_online !== null && p.haven_server_online !== undefined) {
+      const chips = [];
+      if (p.haven_server_online) chips.push('<span class="badge badge-success" style="font-size:10px;">Server :' + port + '</span>');
+      if (p.haven_llm_online) chips.push('<span class="badge badge-success" style="font-size:10px;">LLM :11436</span>');
+      if (p.haven_diffusion_online) chips.push('<span class="badge badge-success" style="font-size:10px;">Diffusion :1235</span>');
+      svcHtml = chips.length > 0 ? `<div style="display:flex; gap:4px; flex-wrap:wrap;">${chips.join('')}</div>` : '<span class="txt-muted" style="font-size:11px;">No Haven ports</span>';
+    }
+
+    const actions = [];
+    if (p.haven_server_online) {
+      actions.push(`<a class="btn btn-sm" style="padding:2px 7px; font-size:11px; text-decoration:none;" href="http://${encodeURIComponent(p.ip)}:${port}" target="_blank">Open</a>`);
+    }
+    if (p.haven_llm_online) {
+      actions.push(`<button class="btn btn-sm btn-primary" style="padding:2px 7px; font-size:11px;" onclick="addMeshPeerBackend('${escHtml(p.ip)}','${escHtml(p.name || p.ip)}','${escHtml(p.provider || 'mesh')}')">+ Add LLM</button>`);
+    }
+    if (actions.length === 0) {
+      actions.push(`<button class="btn btn-sm" style="padding:2px 7px; font-size:11px;" title="Register peer port 11436 as an LLM backend" onclick="addMeshPeerBackend('${escHtml(p.ip)}','${escHtml(p.name || p.ip)}','${escHtml(p.provider || 'mesh')}')">+ LLM</button>`);
+    }
+
+    return `<tr>
+      <td>
+        <div style="font-weight:500;">${escHtml(p.name || p.ip)}</div>
+        ${p.fqdn && p.fqdn !== p.name ? `<div class="mono txt-muted" style="font-size:10.5px;">${escHtml(p.fqdn)}</div>` : ''}
+      </td>
+      <td class="mono">${escHtml(p.ip)}</td>
+      <td>${statusBadge}</td>
+      <td class="mono txt-muted" style="font-size:11px;">${linkStr}</td>
+      <td>${svcHtml}</td>
+      <td><div style="display:flex; gap:5px; align-items:center;">${actions.join('')}</div></td>
+    </tr>`;
+  }).join('');
+}
+
 async function loadMeshNetworkStatus() {
   const loading = document.getElementById('mesh-loading');
   const active = document.getElementById('mesh-active');
   const inactive = document.getElementById('mesh-inactive');
   const badge = document.getElementById('mesh-badge');
+  const pillsEl = document.getElementById('mesh-provider-pills');
 
   loading.style.display = 'flex';
   active.style.display = 'none';
   inactive.style.display = 'none';
   badge.className = 'badge badge-muted';
-  badge.textContent = 'Checking...';
+  badge.textContent = 'Probing...';
 
   try {
     const res = await fetch('/api/admin/network/mesh', { headers: { Authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error();
     const data = await res.json();
+    latestMeshSnapshot = data;
+
+    // Render provider pills
+    if (pillsEl && Array.isArray(data.providers)) {
+      pillsEl.innerHTML = data.providers.map(p => {
+        if (p.active) {
+          const ver = p.version ? ` v${escHtml(p.version)}` : '';
+          return `<span class="badge badge-success" style="font-size:11px;">● ${escHtml(p.display_name)}${ver}</span>`;
+        }
+        if (p.installed) {
+          return `<span class="badge badge-warn" style="font-size:11px;">○ ${escHtml(p.display_name)} (${escHtml(p.status)})</span>`;
+        }
+        return `<span class="badge badge-muted" style="font-size:11px; opacity:0.65;">○ ${escHtml(p.display_name)}</span>`;
+      }).join('');
+    }
+
+    // Sync policy controls
+    const onlyToggle = document.getElementById('mesh-only-toggle');
+    const prefSelect = document.getElementById('mesh-preferred-provider');
+    if (onlyToggle) onlyToggle.checked = !!data.mesh_only;
+    if (prefSelect && data.preferred_provider) prefSelect.value = data.preferred_provider;
 
     loading.style.display = 'none';
     if (data.active) {
+      const primaryProv = (data.providers || []).find(p => p.provider === data.provider);
+      const provBits = [data.display_name || data.provider];
+      if (data.version) provBits.push(`v${data.version}`);
+      if (primaryProv && primaryProv.relays_summary) provBits.push(`(${primaryProv.relays_summary})`);
+      document.getElementById('mesh-provider-info').textContent = provBits.join(' ');
+
       document.getElementById('mesh-ip').textContent = data.ip || '—';
-      document.getElementById('mesh-tailnet').textContent = data.tailnet || '—';
+      document.getElementById('mesh-ipv6').textContent = data.ipv6 ? `(${data.ipv6})` : '';
+      document.getElementById('mesh-tailnet').textContent = data.fqdn || data.tailnet || '—';
       document.getElementById('mesh-device').textContent = data.device_name || '—';
-      
-      badge.textContent = 'Mesh VPN Active';
+      document.getElementById('mesh-access-url').textContent = data.access_url || (data.ip ? `http://${data.ip}:${data.port || 18799}` : '—');
+
+      const mgmtRow = document.getElementById('mesh-mgmt-row');
+      if (data.management_url) {
+        document.getElementById('mesh-mgmt').textContent = data.management_url;
+        mgmtRow.style.display = '';
+      } else {
+        mgmtRow.style.display = 'none';
+      }
+
+      const hint = document.getElementById('mesh-active-hint');
+      if (hint) {
+        hint.textContent = `✓ ${data.display_name || data.provider} encrypted mesh tunnel is active. Mobile pairing QR codes automatically prioritize your Mesh VPN endpoint.`;
+      }
+
+      badge.textContent = `${data.display_name || data.provider} Active${data.mesh_only ? ' · Locked' : ''}`;
       badge.className = 'badge badge-success';
       active.style.display = 'block';
+      renderMeshPeersTable(data.peers || [], false);
     } else {
       badge.textContent = 'Inactive';
       badge.className = 'badge badge-muted';
       inactive.style.display = 'block';
+      renderMeshPeersTable([], false);
     }
   } catch (err) {
     loading.style.display = 'none';
@@ -3843,11 +4016,76 @@ async function loadMeshNetworkStatus() {
   }
 }
 
+async function scanMeshPeers() {
+  const btn = document.getElementById('mesh-scan-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Scanning peers...'; }
+  try {
+    const res = await fetch('/api/admin/network/mesh/scan', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) throw new Error('Peer scan failed');
+    const data = await res.json();
+    renderMeshPeersTable(data.peers || [], true);
+    toast(`Scanned ${data.scanned} mesh peers — found ${data.haven_nodes} Haven node${data.haven_nodes === 1 ? '' : 's'}.`);
+  } catch (err) {
+    toast(err.message || 'Failed to scan mesh peers', 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 Scan Peers for Haven'; }
+  }
+}
+
+async function saveMeshConfig() {
+  const meshOnly = !!document.getElementById('mesh-only-toggle')?.checked;
+  const preferredProvider = document.getElementById('mesh-preferred-provider')?.value || 'auto';
+  try {
+    const res = await fetch('/api/admin/network/mesh/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ mesh_only: meshOnly, preferred_provider: preferredProvider })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to save mesh policy');
+    toast(data.note || 'Mesh network policy saved.');
+    loadMeshNetworkStatus();
+  } catch (err) {
+    toast(err.message || 'Failed to save mesh policy', 'error');
+  }
+}
+
+async function addMeshPeerBackend(ip, name, provider) {
+  try {
+    const res = await fetch('/api/admin/network/mesh/add-backend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ ip, name, provider, port: 11436 })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to register peer backend');
+    if (data.already_exists) {
+      toast(`Backend for ${name} (${ip}:11436) is already registered.`);
+    } else {
+      toast(`Added ${name} (${ip}:11436) to AI Backends!`);
+      if (typeof loadBackends === 'function') loadBackends();
+    }
+  } catch (err) {
+    toast(err.message || 'Failed to add peer backend', 'error');
+  }
+}
+
 function copyMeshIp() {
   const ip = document.getElementById('mesh-ip').textContent;
   if (ip && ip !== '—') {
     navigator.clipboard.writeText(ip);
     toast('Mesh IP address copied to clipboard!');
+  }
+}
+
+function copyMeshUrl() {
+  const url = document.getElementById('mesh-access-url').textContent;
+  if (url && url !== '—') {
+    navigator.clipboard.writeText(url);
+    toast('Direct Haven Mesh URL copied to clipboard!');
   }
 }
 
@@ -3882,21 +4120,28 @@ async function showMobilePairingModal() {
     urlsList.innerHTML = '';
     const port = data.port || 18799;
     
-    let urls = [`http://localhost:${port}`];
+    let urls = [];
+    if (data.mesh_fqdn) {
+      urls.push({ url: `http://${data.mesh_fqdn}:${port}`, tag: `${(data.mesh_provider || 'mesh').toUpperCase()} FQDN` });
+    }
     if (data.ips && data.ips.length > 0) {
-      data.ips.forEach(ip => {
-        urls.push(`http://${ip}:${port}`);
+      data.ips.forEach((ip, idx) => {
+        urls.push({ url: `http://${ip}:${port}`, tag: (idx === 0 && data.mesh_provider) ? `${data.mesh_provider.toUpperCase()} MESH` : '' });
       });
     }
+    urls.push({ url: `http://localhost:${port}`, tag: 'LOCAL' });
     
-    urls.forEach(url => {
+    urls.forEach(item => {
       const row = document.createElement('div');
       row.style.display = 'flex';
       row.style.justifyContent = 'space-between';
       row.style.alignItems = 'center';
+      row.style.gap = '6px';
       
       const txt = document.createElement('span');
-      txt.textContent = url;
+      txt.innerHTML = item.tag
+        ? `${escHtml(item.url)} <span class="badge ${item.tag === 'LOCAL' ? 'badge-muted' : 'badge-success'}" style="font-size:9.5px; padding:1px 5px; margin-left:4px;">${escHtml(item.tag)}</span>`
+        : escHtml(item.url);
       
       const copyBtn = document.createElement('span');
       copyBtn.innerHTML = '📋';
@@ -3904,7 +4149,7 @@ async function showMobilePairingModal() {
       copyBtn.style.fontSize = '12px';
       copyBtn.title = 'Copy URL';
       copyBtn.onclick = () => {
-        navigator.clipboard.writeText(url);
+        navigator.clipboard.writeText(item.url);
         toast('URL copied to clipboard!');
       };
       

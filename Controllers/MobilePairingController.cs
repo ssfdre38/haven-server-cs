@@ -9,6 +9,7 @@ using System.IdentityModel.Tokens.Jwt;
 using AshServer.Auth;
 using AshServer.Data;
 using AshServer.Models;
+using AshServer.Service;
 
 namespace AshServer.Controllers;
 
@@ -18,16 +19,18 @@ public class MobilePairingController : ControllerBase
     private readonly Database _db;
     private readonly AuthService _auth;
     private readonly IConfiguration _config;
+    private readonly MeshNetworkService _mesh;
     private readonly ILogger<MobilePairingController> _log;
 
     // Cache to hold pairing codes. Cleared after 5 minutes or upon consumption.
     private static readonly ConcurrentDictionary<string, MobilePairingSession> _pairingSessions = new();
 
-    public MobilePairingController(Database db, AuthService auth, IConfiguration config, ILogger<MobilePairingController> log)
+    public MobilePairingController(Database db, AuthService auth, IConfiguration config, MeshNetworkService mesh, ILogger<MobilePairingController> log)
     {
         _db = db;
         _auth = auth;
         _config = config;
+        _mesh = mesh;
         _log = log;
     }
 
@@ -36,7 +39,7 @@ public class MobilePairingController : ControllerBase
 
     [HttpPost("api/auth/mobile/pair/initiate")]
     [Authorize]
-    public IActionResult InitiatePairing()
+    public async Task<IActionResult> InitiatePairing(CancellationToken ct)
     {
         // 1. Generate a user-friendly 6-character code
         var code = GeneratePairingCode();
@@ -55,8 +58,41 @@ public class MobilePairingController : ControllerBase
             }
         }
 
-        // 3. Resolve active IPv4 network interface addresses
+        // 3. Resolve active IPv4 addresses, prioritizing active Mesh VPN (NetBird/Tailscale/ZeroTier/WireGuard) first
         var ips = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? meshProvider = null;
+        string? meshFqdn = null;
+
+        try
+        {
+            var meshSnap = await _mesh.GetStatusAsync(ct);
+            if (meshSnap.Active && !string.IsNullOrWhiteSpace(meshSnap.Ip))
+            {
+                meshProvider = meshSnap.Provider;
+                meshFqdn = string.IsNullOrWhiteSpace(meshSnap.Fqdn) ? null : meshSnap.Fqdn;
+                if (seen.Add(meshSnap.Ip)) ips.Add(meshSnap.Ip);
+
+                foreach (var p in meshSnap.Providers.Where(p => p.Active && !string.IsNullOrWhiteSpace(p.Ip)))
+                {
+                    if (seen.Add(p.Ip)) ips.Add(p.Ip);
+                }
+            }
+            else
+            {
+                var (fastMeshIp, fastProv) = MeshNetworkService.DiscoverPrimaryMeshIp(_config["MeshProvider"]);
+                if (fastMeshIp != null && seen.Add(fastMeshIp.ToString()))
+                {
+                    meshProvider = fastProv;
+                    ips.Add(fastMeshIp.ToString());
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "Mesh status probe skipped during mobile pairing");
+        }
+
         try
         {
             foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
@@ -69,9 +105,9 @@ public class MobilePairingController : ControllerBase
                     if (addr.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) // IPv4
                     {
                         var ipStr = addr.Address.ToString();
-                        if (ipStr != "127.0.0.1" && ipStr != "0.0.0.0")
+                        if (ipStr != "127.0.0.1" && ipStr != "0.0.0.0" && !ipStr.StartsWith("169.254."))
                         {
-                            ips.Add(ipStr);
+                            if (seen.Add(ipStr)) ips.Add(ipStr);
                         }
                     }
                 }
@@ -84,13 +120,15 @@ public class MobilePairingController : ControllerBase
 
         var port = _config.GetValue("Port", 18799);
 
-        // 4. Formulate the QR payload
+        // 4. Formulate the QR payload (backwards-compatible + mesh metadata)
         var qrPayload = new
         {
             ips = ips.ToArray(),
             port = port,
             code = code,
-            username = Username
+            username = Username,
+            mesh_provider = meshProvider,
+            mesh_fqdn = meshFqdn
         };
 
         return Ok(new
@@ -99,6 +137,8 @@ public class MobilePairingController : ControllerBase
             expires_at = expiresAt.ToString("o"),
             ips = ips,
             port = port,
+            mesh_provider = meshProvider,
+            mesh_fqdn = meshFqdn,
             qr_data = JsonSerializer.Serialize(qrPayload)
         });
     }

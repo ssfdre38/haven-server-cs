@@ -88,8 +88,7 @@ public class Program
         // ── Config ──────────────────────────────────────────────────────────
         // Merge appsettings.json with optional config.json beside the exe
         var configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
-        if (File.Exists(configPath))
-            builder.Configuration.AddJsonFile(configPath, optional: true, reloadOnChange: true);
+        builder.Configuration.AddJsonFile(configPath, optional: true, reloadOnChange: true);
 
         // Configure Kestrel based on network settings in configuration
         builder.WebHost.ConfigureKestrel(options =>
@@ -125,21 +124,24 @@ public class Program
                 }
             }
 
-            var tailscaleOnly = builder.Configuration.GetValue("TailscaleOnly", false);
+            var meshOnly = builder.Configuration.GetValue("MeshOnly", false) ||
+                           builder.Configuration.GetValue("TailscaleOnly", false);
+            var preferredMesh = builder.Configuration["MeshProvider"] ?? "auto";
 
-            if (tailscaleOnly)
+            if (meshOnly)
             {
-                var tsIp = DiscoverTailscaleIp();
-                if (tsIp != null)
+                var (meshIp, meshProvider) = MeshNetworkService.DiscoverPrimaryMeshIp(preferredMesh);
+                if (meshIp != null)
                 {
-                    Console.WriteLine($"[startup] TailscaleOnly is enabled. Binding Kestrel to Tailscale IP: {tsIp}:{port}");
-                    options.Listen(tsIp, port);
+                    Console.WriteLine($"[startup] MeshOnly is enabled ({meshProvider}). Binding Kestrel to Mesh IP {meshIp}:{port} + localhost:{port}");
+                    options.Listen(meshIp, port);
+                    options.ListenLocalhost(port);
                     return;
                 }
                 else
                 {
                     Console.ForegroundColor = ConsoleColor.Red;
-                    Console.WriteLine($"[startup] ERROR: TailscaleOnly is enabled, but no Tailscale interface was found! Falling back to localhost (127.0.0.1) for safety.");
+                    Console.WriteLine($"[startup] ERROR: MeshOnly is enabled, but no active Mesh VPN interface (NetBird/Tailscale/ZeroTier/WireGuard) was found! Falling back to localhost (127.0.0.1) for safety.");
                     Console.ResetColor();
                     options.ListenLocalhost(port);
                     return;
@@ -225,6 +227,7 @@ public class Program
         builder.Services.AddSingleton<HavenDiffusionService>();
         builder.Services.AddSingleton<HavenHmbService>();
         builder.Services.AddSingleton<HavenModelHubService>();
+        builder.Services.AddSingleton<MeshNetworkService>();
 
         builder.Services.AddSingleton<AshServer.Plugins.PluginManager>();
         builder.Services.AddSingleton<McpManager>();
@@ -431,8 +434,11 @@ public class Program
 
         var port = builder.Configuration.GetValue("Port", 18799);
         var host = builder.Configuration.GetValue("Host", "0.0.0.0")?.Trim() ?? "0.0.0.0";
+        var isMeshOnly = builder.Configuration.GetValue("MeshOnly", false) ||
+                         builder.Configuration.GetValue("TailscaleOnly", false);
+        var (detectedMeshIp, detectedMeshProv) = MeshNetworkService.DiscoverPrimaryMeshIp(builder.Configuration["MeshProvider"]);
 
-        PublicExposureDetected = IsPublicIpExposureDetected(host);
+        PublicExposureDetected = !isMeshOnly && IsPublicIpExposureDetected(host);
         if (PublicExposureDetected)
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
@@ -440,19 +446,20 @@ public class Program
 
                 ⚠️  SECURITY WARNING: Public Network Exposure Detected!
                    Your Haven Server CS is accessible over the public internet on a non-private IP.
-                   We highly recommend setting up a secure mesh VPN (Tailscale) and binding
-                   the Host to '127.0.0.1' or your private VPN IP in config.json.
+                   We highly recommend enabling Mesh-Only mode (NetBird / Tailscale / ZeroTier / WireGuard)
+                   or binding Host to '127.0.0.1' in config.json.
 
                 """);
             Console.ResetColor();
         }
 
         Console.WriteLine($"""
-            ⬡ Haven Server CS v2.0.0 starting on http://{host}:{port}
+            ⬡ Haven Server CS v2.0.0 starting on http://{(isMeshOnly && detectedMeshIp != null ? detectedMeshIp.ToString() : host)}:{port}
                Database  : {dbPath}
                LLM Engine: {profiler.ActiveLlmEngine} ({profiler.ActiveLlmUrl})
                Diffusion : {profiler.ActiveDiffusionEngine} ({profiler.ActiveDiffusionUrl})
                64-bit HMB: {(string.IsNullOrEmpty(profiler.SharedHmbVaultPath) ? "auto" : profiler.SharedHmbVaultPath)}
+               Mesh VPN  : {(detectedMeshIp != null ? $"{detectedMeshProv} ({detectedMeshIp}){(isMeshOnly ? " [Mesh-Only Lock]" : "")}" : "none detected")}
             """);
 
         app.Run();
@@ -639,33 +646,8 @@ public class Program
         return pass.ToString();
     }
 
-    public static System.Net.IPAddress? DiscoverTailscaleIp()
-    {
-        try
-        {
-            foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
-                
-                var ipProps = ni.GetIPProperties();
-                foreach (var addr in ipProps.UnicastAddresses)
-                {
-                    if (addr.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                    {
-                        var ipBytes = addr.Address.GetAddressBytes();
-                        // Tailscale IPs are in the CGNAT 100.64.0.0/10 range:
-                        // 100.64.0.0 to 100.127.255.255
-                        if (ipBytes[0] == 100 && ipBytes[1] >= 64 && ipBytes[1] <= 127)
-                        {
-                            return addr.Address;
-                        }
-                    }
-                }
-            }
-        }
-        catch { }
-        return null;
-    }
+    public static System.Net.IPAddress? DiscoverTailscaleIp() =>
+        MeshNetworkService.DiscoverPrimaryMeshIp().Ip;
 
     public static System.Net.IPAddress? DiscoverInterfaceIp(string interfaceName)
     {

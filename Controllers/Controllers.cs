@@ -513,11 +513,12 @@ public class AdminController : ControllerBase
     private readonly UpdateManager _updateManager;
     private readonly AshServer.AI.GridManager _grid;
     private readonly AshServer.AI.GoogleOAuthService _oauth;
+    private readonly MeshNetworkService _mesh;
 
     public AdminController(Database db, AshServer.AI.BackendManager backends, IConfiguration config,
         AshServer.Personality.PersonalityLoader personality, AshServer.Plugins.PluginManager plugins,
         ILogger<AdminController> log, IWebHostEnvironment env, UpdateManager updateManager,
-        AshServer.AI.GridManager grid, AshServer.AI.GoogleOAuthService oauth)
+        AshServer.AI.GridManager grid, AshServer.AI.GoogleOAuthService oauth, MeshNetworkService mesh)
     {
         _db = db;
         _backends = backends;
@@ -529,9 +530,11 @@ public class AdminController : ControllerBase
         _updateManager = updateManager;
         _grid = grid;
         _oauth = oauth;
+        _mesh = mesh;
     }
 
     private string ConfigPath => Path.Combine(_env.ContentRootPath, "config.json");
+    private static string AppConfigPath => Path.Combine(AppContext.BaseDirectory, "config.json");
 
     private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
 
@@ -539,14 +542,19 @@ public class AdminController : ControllerBase
     public IActionResult GetTailscaleStatus()
     {
         if (!IsAdmin) return Forbid();
-        
-        var tailscaleOnly = _config.GetValue("TailscaleOnly", false);
-        var tsIp = AshServer.Program.DiscoverTailscaleIp();
-        
+
+        var meshOnly = _config.GetValue("MeshOnly", false) || _config.GetValue("TailscaleOnly", false);
+        var preferred = _config["MeshProvider"] ?? "auto";
+        var (meshIp, provider) = MeshNetworkService.DiscoverPrimaryMeshIp(preferred);
+
         return Ok(new
         {
-            tailscale_only = tailscaleOnly,
-            tailscale_ip = tsIp?.ToString()
+            tailscale_only = meshOnly,
+            tailscale_ip = meshIp?.ToString(),
+            mesh_only = meshOnly,
+            mesh_provider = provider,
+            preferred_provider = preferred,
+            mesh_ip = meshIp?.ToString()
         });
     }
 
@@ -557,7 +565,13 @@ public class AdminController : ControllerBase
         if (!body.TryGetValue("tailscale_only", out var tailscaleOnly))
             return BadRequest(new { error = "tailscale_only field is required" });
 
-        var path = ConfigPath;
+        await PersistMeshConfigAsync(tailscaleOnly, null);
+        return Ok(new { ok = true, note = "Mesh-only binding saved. Restart server to apply network binding changes." });
+    }
+
+    private static async Task PersistMeshConfigAsync(bool? meshOnly, string? preferredProvider)
+    {
+        var path = AppConfigPath;
         System.Text.Json.Nodes.JsonObject root;
         if (System.IO.File.Exists(path))
         {
@@ -569,12 +583,18 @@ public class AdminController : ControllerBase
             root = new System.Text.Json.Nodes.JsonObject();
         }
 
-        root["TailscaleOnly"] = tailscaleOnly;
+        if (meshOnly.HasValue)
+        {
+            root["MeshOnly"] = meshOnly.Value;
+            root["TailscaleOnly"] = meshOnly.Value;
+        }
+        if (!string.IsNullOrWhiteSpace(preferredProvider))
+        {
+            root["MeshProvider"] = preferredProvider.Trim().ToLowerInvariant();
+        }
 
         var opts = new System.Text.Json.JsonSerializerOptions { WriteIndented = true };
         await System.IO.File.WriteAllTextAsync(path, root.ToJsonString(opts));
-
-        return Ok(new { ok = true, note = "Tailscale settings saved. Restart server to apply network binding changes." });
     }
 
     [HttpGet("grid/nodes")]
@@ -1398,76 +1418,106 @@ public class AdminController : ControllerBase
     }
 
     [HttpGet("network/mesh")]
-    public async Task<IActionResult> GetMeshNetworkStatus()
+    public async Task<IActionResult> GetMeshNetworkStatus(CancellationToken ct)
+    {
+        if (!IsAdmin) return Forbid();
+        var snapshot = await _mesh.GetStatusAsync(ct);
+        return Ok(snapshot);
+    }
+
+    [HttpPost("network/mesh/scan")]
+    public async Task<IActionResult> ScanMeshPeers(CancellationToken ct)
+    {
+        if (!IsAdmin) return Forbid();
+        var peers = await _mesh.ScanPeersForHavenServicesAsync(ct);
+        return Ok(new
+        {
+            ok = true,
+            scanned = peers.Count,
+            haven_nodes = peers.Count(p => p.HavenServerOnline == true || p.HavenLlmOnline == true || p.HavenDiffusionOnline == true),
+            peers
+        });
+    }
+
+    [HttpPost("network/mesh/config")]
+    public async Task<IActionResult> SaveMeshConfig([FromBody] JsonElement body)
     {
         if (!IsAdmin) return Forbid();
 
-        try
+        bool? meshOnly = null;
+        if (body.ValueKind == JsonValueKind.Object &&
+            body.TryGetProperty("mesh_only", out var mo) &&
+            (mo.ValueKind == JsonValueKind.True || mo.ValueKind == JsonValueKind.False))
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "tailscale",
-                Arguments = "ip -4",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            using var proc = Process.Start(psi);
-            if (proc != null)
-            {
-                await proc.WaitForExitAsync();
-                if (proc.ExitCode == 0)
-                {
-                    var ip = (await proc.StandardOutput.ReadToEndAsync()).Trim();
-
-                    // Get hostname / tailnet domain if possible
-                    var tailnet = "";
-                    var deviceName = "";
-                    try
-                    {
-                        var statusPsi = new ProcessStartInfo
-                        {
-                            FileName = "tailscale",
-                            Arguments = "status --json",
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true,
-                            UseShellExecute = false,
-                            CreateNoWindow = true
-                        };
-                        using var statusProc = Process.Start(statusPsi);
-                        if (statusProc != null)
-                        {
-                            await statusProc.WaitForExitAsync();
-                            if (statusProc.ExitCode == 0)
-                            {
-                                var json = await statusProc.StandardOutput.ReadToEndAsync();
-                                using var doc = JsonDocument.Parse(json);
-                                if (doc.RootElement.TryGetProperty("Self", out var self))
-                                {
-                                    if (self.TryGetProperty("DNSName", out var dnsName))
-                                        tailnet = dnsName.GetString()?.TrimEnd('.');
-                                    if (self.TryGetProperty("HostName", out var hostName))
-                                        deviceName = hostName.GetString();
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-
-                    return Ok(new {
-                        active = true,
-                        provider = "tailscale",
-                        ip = ip,
-                        tailnet = tailnet,
-                        device_name = deviceName
-                    });
-                }
-            }
+            meshOnly = mo.GetBoolean();
         }
-        catch { }
 
-        return Ok(new { active = false, provider = "none", ip = "", tailnet = "", device_name = "" });
+        string? preferred = null;
+        if (body.ValueKind == JsonValueKind.Object &&
+            body.TryGetProperty("preferred_provider", out var pp) &&
+            pp.ValueKind == JsonValueKind.String)
+        {
+            var val = (pp.GetString() ?? "auto").Trim().ToLowerInvariant();
+            string[] allowed = ["auto", "netbird", "tailscale", "zerotier", "wireguard"];
+            if (!allowed.Contains(val))
+                return BadRequest(new { error = "preferred_provider must be one of: auto, netbird, tailscale, zerotier, wireguard" });
+            preferred = val;
+        }
+
+        await PersistMeshConfigAsync(meshOnly, preferred);
+
+        return Ok(new
+        {
+            ok = true,
+            mesh_only = meshOnly ?? (_config.GetValue("MeshOnly", false) || _config.GetValue("TailscaleOnly", false)),
+            preferred_provider = preferred ?? (_config["MeshProvider"] ?? "auto"),
+            note = "Mesh network policy saved to config.json. Restart server to apply Kestrel binding changes."
+        });
+    }
+
+    [HttpPost("network/mesh/add-backend")]
+    public async Task<IActionResult> AddMeshPeerBackend([FromBody] JsonElement body)
+    {
+        if (!IsAdmin) return Forbid();
+        if (body.ValueKind != JsonValueKind.Object)
+            return BadRequest(new { error = "JSON body required" });
+
+        var ip = body.TryGetProperty("ip", out var ipEl) && ipEl.ValueKind == JsonValueKind.String
+            ? (ipEl.GetString() ?? "").Trim()
+            : "";
+        if (!System.Net.IPAddress.TryParse(ip, out var parsedIp))
+            return BadRequest(new { error = "A valid peer IP address is required." });
+
+        var peerName = body.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String
+            ? (nameEl.GetString() ?? "").Trim()
+            : ip;
+        if (string.IsNullOrWhiteSpace(peerName)) peerName = ip;
+
+        var port = 11436;
+        if (body.TryGetProperty("port", out var portEl) && portEl.TryGetInt32(out var p) && p is >= 1 and <= 65535)
+            port = p;
+
+        var provider = body.TryGetProperty("provider", out var provEl) && provEl.ValueKind == JsonValueKind.String
+            ? (provEl.GetString() ?? "mesh").Trim()
+            : "mesh";
+
+        var host = parsedIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"[{parsedIp}]" : parsedIp.ToString();
+        var baseUrl = $"http://{host}:{port}";
+        var displayName = $"Mesh Peer · {peerName} ({provider})";
+
+        var existing = (await _db.GetAllBackends())
+            .FirstOrDefault(b => b.BaseUrl.TrimEnd('/').Equals(baseUrl, StringComparison.OrdinalIgnoreCase));
+
+        if (existing != null)
+        {
+            return Ok(new { ok = true, already_exists = true, backend = existing });
+        }
+
+        var created = await _db.CreateBackend(displayName, "haven_cpp", baseUrl, null);
+        _backends.Invalidate();
+        _log.LogInformation("[mesh] Registered mesh peer LLM backend '{Name}' at {Url}", displayName, baseUrl);
+
+        return Ok(new { ok = true, already_exists = false, backend = created });
     }
 
     [HttpPost("updates/apply")]
