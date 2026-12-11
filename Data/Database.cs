@@ -4,15 +4,17 @@ using AshServer.Models;
 namespace AshServer.Data;
 
 /// <summary>
-/// All SQLite operations for ash-server.
+/// All SQLite operations for haven-server-cs.
 /// Uses a single connection string; operations are async-friendly via thread-pool dispatch.
 /// </summary>
 public class Database
 {
     private readonly string _connectionString;
+    public string DbPath { get; }
 
     public Database(string dbPath)
     {
+        DbPath = dbPath;
         if (!string.IsNullOrWhiteSpace(dbPath) && !dbPath.Equals(":memory:", StringComparison.OrdinalIgnoreCase))
         {
             var fullDir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
@@ -28,6 +30,40 @@ public class Database
         conn.Open();
         return conn;
     }
+
+    /// <summary>
+    /// Creates a 100% WAL-safe, consistent, compacted online SQLite snapshot using VACUUM INTO.
+    /// </summary>
+    public Task CreateOnlineBackupAsync(string destinationPath) => Task.Run(() =>
+    {
+        if (File.Exists(destinationPath))
+            File.Delete(destinationPath);
+
+        using var conn = Open();
+        using var ckpt = conn.CreateCommand();
+        ckpt.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
+        ckpt.ExecuteNonQuery();
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "VACUUM INTO $dest;";
+        cmd.Parameters.AddWithValue("$dest", destinationPath);
+        cmd.ExecuteNonQuery();
+    });
+
+    /// <summary>
+    /// Flushes and truncates the WAL journal and compacts unused database pages online.
+    /// </summary>
+    public Task CheckpointAndCompactAsync() => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var ckpt = conn.CreateCommand();
+        ckpt.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+        ckpt.ExecuteNonQuery();
+
+        using var vac = conn.CreateCommand();
+        vac.CommandText = "VACUUM;";
+        vac.ExecuteNonQuery();
+    });
 
     // ── Schema ─────────────────────────────────────────────────────────────
 

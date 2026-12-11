@@ -490,6 +490,74 @@ public class ModelsController : ControllerBase
         });
     }
 
+    // ── RAG Knowledge Document Endpoints ─────────────────────────────────────
+
+    [HttpGet("rag/documents")]
+    [Authorize]
+    public async Task<IActionResult> ListRagDocuments()
+    {
+        var docs = await _ragService.ListDocumentsAsync();
+        return Ok(new { ok = true, count = docs.Count, documents = docs });
+    }
+
+    [HttpPost("rag/index")]
+    [Authorize]
+    public async Task<IActionResult> IndexRagDocument([FromBody] JsonElement body, CancellationToken ct)
+    {
+        if (body.ValueKind != JsonValueKind.Object)
+            return BadRequest(new { error = "JSON body required" });
+        var filename = body.TryGetProperty("filename", out var fEl) && fEl.ValueKind == JsonValueKind.String
+            ? (fEl.GetString() ?? "").Trim() : "";
+        var content = body.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String
+            ? cEl.GetString() ?? "" : "";
+
+        if (string.IsNullOrWhiteSpace(filename) || string.IsNullOrWhiteSpace(content))
+            return BadRequest(new { error = "Both 'filename' and 'content' are required." });
+
+        var (docId, chunks, embedded) = await _ragService.IndexDocumentAsync(filename, content, ct);
+        return Ok(new { ok = true, document_id = docId, filename, chunk_count = chunks, embedded_count = embedded });
+    }
+
+    [HttpPost("rag/search")]
+    [Authorize]
+    public async Task<IActionResult> SearchRag([FromBody] JsonElement body, CancellationToken ct)
+    {
+        if (body.ValueKind != JsonValueKind.Object)
+            return BadRequest(new { error = "JSON body required" });
+        var query = body.TryGetProperty("query", out var qEl) && qEl.ValueKind == JsonValueKind.String
+            ? (qEl.GetString() ?? "").Trim() : "";
+        var filename = body.TryGetProperty("filename", out var fEl) && fEl.ValueKind == JsonValueKind.String
+            ? fEl.GetString() : null;
+        var limit = body.TryGetProperty("limit", out var lEl) && lEl.TryGetInt32(out var l) ? l : 5;
+
+        if (string.IsNullOrWhiteSpace(query))
+            return BadRequest(new { error = "'query' is required." });
+
+        var hits = await _ragService.SearchAsync(query, filename, limit, ct);
+        return Ok(new
+        {
+            ok = true,
+            count = hits.Count,
+            results = hits.Select(h => new
+            {
+                id = h.Id,
+                document_id = h.DocumentId,
+                filename = h.Filename,
+                content = h.Content,
+                similarity = Math.Round(h.Similarity, 4),
+                has_embedding = h.Embedding is { Length: > 0 }
+            })
+        });
+    }
+
+    [HttpDelete("rag/documents/{id}")]
+    [Authorize]
+    public async Task<IActionResult> DeleteRagDocument(string id)
+    {
+        var deleted = await _ragService.DeleteDocumentAsync(id);
+        return Ok(new { ok = true, deleted_chunks = deleted });
+    }
+
     private static bool IsTextFile(string ext) =>
         ext is ".txt" or ".md" or ".csv" or ".json" or ".yaml" or ".yml"
             or ".py" or ".js" or ".ts" or ".jsx" or ".tsx"
@@ -1073,7 +1141,7 @@ public class AdminController : ControllerBase
             },
             database = new
             {
-                path = _config["Database:Path"] ?? _config["DatabasePath"] ?? "ash_server.db"
+                path = _db.DbPath
             },
             uploads = new
             {
@@ -1295,28 +1363,60 @@ public class AdminController : ControllerBase
         return Ok(new { ok = true, loaded = _plugins.LoadedCount, enabled = _plugins.EnabledCount });
     }
 
+    private static bool IsAllowedBackupName(string filename) =>
+        !string.IsNullOrEmpty(filename) &&
+        !filename.Contains("..") && !filename.Contains('/') && !filename.Contains('\\') &&
+        filename.EndsWith(".db", StringComparison.OrdinalIgnoreCase) &&
+        (filename.StartsWith("haven_server_backup_", StringComparison.OrdinalIgnoreCase) ||
+         filename.StartsWith("ash_server_backup_", StringComparison.OrdinalIgnoreCase));
+
     [HttpPost("backup")]
-    public IActionResult Backup()
+    public async Task<IActionResult> Backup()
     {
         if (!IsAdmin) return Forbid();
-        var dbPath = _config["DatabasePath"] ?? "ash_server.db";
-        var fullPath = Path.GetFullPath(dbPath);
+        var fullPath = Path.GetFullPath(_db.DbPath);
         if (!System.IO.File.Exists(fullPath))
-            return NotFound(new { error = "Database file not found" });
-        
-        var backupName = $"ash_server_backup_{DateTime.UtcNow:yyyyMMdd_HHmmss}.db";
+            return NotFound(new { error = $"Database file not found: {fullPath}" });
+
+        var backupName = $"haven_server_backup_{DateTime.UtcNow:yyyyMMdd_HHmmss}.db";
         var dir = Path.GetDirectoryName(fullPath) ?? Directory.GetCurrentDirectory();
         var backupPath = Path.Combine(dir, backupName);
-        System.IO.File.Copy(fullPath, backupPath);
-        
+
+        await _db.CreateOnlineBackupAsync(backupPath);
         var size = new FileInfo(backupPath).Length;
-        
+
         return Ok(new
         {
             ok = true,
             filename = backupName,
-            size = size,
-            message = "Database backup created successfully."
+            size,
+            method = "sqlite_vacuum_into",
+            message = "WAL-safe compacted SQLite backup created successfully."
+        });
+    }
+
+    [HttpPost("database/compact")]
+    public async Task<IActionResult> CompactDatabase()
+    {
+        if (!IsAdmin) return Forbid();
+        var fullPath = Path.GetFullPath(_db.DbPath);
+        long beforeSize = System.IO.File.Exists(fullPath) ? new FileInfo(fullPath).Length : 0;
+        var walPath = fullPath + "-wal";
+        long beforeWal = System.IO.File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+
+        await _db.CheckpointAndCompactAsync();
+
+        long afterSize = System.IO.File.Exists(fullPath) ? new FileInfo(fullPath).Length : 0;
+        long afterWal = System.IO.File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
+
+        return Ok(new
+        {
+            ok = true,
+            before_size = beforeSize,
+            after_size = afterSize,
+            before_wal_size = beforeWal,
+            after_wal_size = afterWal,
+            message = "WAL journal checkpointed and database compacted."
         });
     }
 
@@ -1324,24 +1424,24 @@ public class AdminController : ControllerBase
     public IActionResult GetDatabaseStatus()
     {
         if (!IsAdmin) return Forbid();
-        
-        var dbPath = _config["DatabasePath"] ?? "ash_server.db";
-        var fullPath = Path.GetFullPath(dbPath);
-        
-        long dbSize = 0;
-        if (System.IO.File.Exists(fullPath))
-        {
-            dbSize = new FileInfo(fullPath).Length;
-        }
+
+        var fullPath = Path.GetFullPath(_db.DbPath);
+        long dbSize = System.IO.File.Exists(fullPath) ? new FileInfo(fullPath).Length : 0;
+        var walPath = fullPath + "-wal";
+        long walSize = System.IO.File.Exists(walPath) ? new FileInfo(walPath).Length : 0;
 
         var dir = Path.GetDirectoryName(fullPath) ?? Directory.GetCurrentDirectory();
         var backupFiles = new List<object>();
         if (Directory.Exists(dir))
         {
-            var files = Directory.GetFiles(dir, "ash_server_backup_*.db");
-            foreach (var f in files)
+            var files = Directory.GetFiles(dir, "haven_server_backup_*.db")
+                .Concat(Directory.GetFiles(dir, "ash_server_backup_*.db"))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(f => new FileInfo(f))
+                .OrderByDescending(fi => fi.CreationTimeUtc);
+
+            foreach (var fi in files)
             {
-                var fi = new FileInfo(f);
                 backupFiles.Add(new
                 {
                     filename = fi.Name,
@@ -1353,35 +1453,42 @@ public class AdminController : ControllerBase
 
         return Ok(new
         {
-            path = dbPath,
+            path = _db.DbPath,
+            full_path = fullPath,
             size = dbSize,
+            wal_size = walSize,
+            journal_mode = "WAL",
             backups = backupFiles
         });
+    }
+
+    [HttpGet("database/backups/{filename}/download")]
+    public IActionResult DownloadBackup(string filename)
+    {
+        if (!IsAdmin) return Forbid();
+        if (!IsAllowedBackupName(filename))
+            return BadRequest(new { error = "Invalid backup filename" });
+
+        var dir = Path.GetDirectoryName(Path.GetFullPath(_db.DbPath)) ?? Directory.GetCurrentDirectory();
+        var targetFile = Path.Combine(dir, filename);
+        if (!System.IO.File.Exists(targetFile))
+            return NotFound(new { error = "Backup file not found" });
+
+        return PhysicalFile(targetFile, "application/vnd.sqlite3", filename);
     }
 
     [HttpDelete("database/backups/{filename}")]
     public IActionResult DeleteBackup(string filename)
     {
         if (!IsAdmin) return Forbid();
-        
-        if (string.IsNullOrEmpty(filename) || filename.Contains("..") || filename.Contains("/") || filename.Contains("\\"))
-        {
-            return BadRequest(new { error = "Invalid filename" });
-        }
-        if (!filename.StartsWith("ash_server_backup_") || !filename.EndsWith(".db"))
-        {
+        if (!IsAllowedBackupName(filename))
             return BadRequest(new { error = "Invalid backup file format" });
-        }
 
-        var dbPath = _config["DatabasePath"] ?? "ash_server.db";
-        var fullPath = Path.GetFullPath(dbPath);
-        var dir = Path.GetDirectoryName(fullPath) ?? Directory.GetCurrentDirectory();
+        var dir = Path.GetDirectoryName(Path.GetFullPath(_db.DbPath)) ?? Directory.GetCurrentDirectory();
         var targetFile = Path.Combine(dir, filename);
 
         if (!System.IO.File.Exists(targetFile))
-        {
             return NotFound(new { error = "Backup file not found" });
-        }
 
         try
         {

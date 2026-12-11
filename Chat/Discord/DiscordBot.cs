@@ -300,7 +300,7 @@ public sealed class DiscordBot : IHostedService, IAsyncDisposable
         {
             await msg.Channel.SendMessageAsync(
                 "❌ That code is invalid, expired, or already used.\n" +
-                "Request a new one from the ash-server web interface.");
+                "Request a new one from the Haven Server CS web interface.");
             return;
         }
 
@@ -310,7 +310,7 @@ public sealed class DiscordBot : IHostedService, IAsyncDisposable
             userId, "identity_linked");
 
         await msg.Channel.SendMessageAsync(
-            "✅ **Account linked!** Your Discord account is now connected to your ash-server profile.\n" +
+            "✅ **Account linked!** Your Discord account is now connected to your Haven Server CS profile.\n" +
             "Your role permissions will apply to all future messages in configured channels.");
     }
 

@@ -20,7 +20,7 @@
 | :--- | :--- | :---: | :--- |
 | **`haven-cpp`** | `haven-server` (ISO C++20) | `11436` | Bare-metal LLM, native SigLIP Vision, CUDA / TPU v6e / AVX2, 64-bit HMB vault |
 | **`haven-diffusion`** | `haven-diff-server` (ISO C++20) | `1235` | Clean-room SD1.5 / SDXL / FLUX / `HavenBundle` generation, Multi-LoRA, ESRGAN, shared `--hmb` |
-| **`haven-server-cs`** | `haven-server-cs` (`.NET 10`) | `18799` | Unified Control Plane: Web UI, JWT/RBAC, PromptGuard, Discord/Slack/Telegram, MCP, OpenAI `/v1/chat/completions` + `/v1/images/generations`, P2P Grid |
+| **`haven-server-cs`** | `haven-server-cs` (`.NET 10`) | `18799` | Unified Control Plane: Web UI, JWT/RBAC, PromptGuard, Discord/Slack/Telegram/WhatsApp, Voice STT/TTS, Shared HMB Vault, Smart `auto` Router, Reminders, MCP, OpenAI `/v1/*` Gateway, Multi-Provider Mesh VPN, Hardened OTA, Compute Grid v2, AGY CLI Subsystem |
 
 **One-command full-stack launch:**
 ```powershell
@@ -41,24 +41,24 @@
 
 Self-hosted AI platforms like [OpenClaw](https://github.com/badlogic/lemmy) have grown rapidly — but without security foundations. The result is a class of real vulnerabilities:
 
-| Problem | OpenClaw | Ash Server |
-|---------|----------|------------|
+| Problem | OpenClaw | Haven Server CS |
+|---------|----------|-----------------|
 | Identity layer | ❌ None | ✅ JWT auth + RBAC roles |
 | External chat permissions | ❌ Anyone can invoke agent | ✅ Permission-gated by linked identity |
 | Prompt injection protection | ❌ None | ✅ 7-pattern injection guard |
 | Rate limiting | ❌ None | ✅ Per-user sliding window |
 | Credential management | ❌ Edit JSON files | ✅ Admin panel, masked storage |
 | Audit trail | ❌ None | ✅ Full per-action audit log |
-| Discord/Slack/Telegram security | ❌ No gates | ✅ RBAC via identity linking |
-| Service deployment | ❌ Manual | ✅ Windows/Linux/macOS installer |
+| Discord/Slack/Telegram/WhatsApp security | ❌ No gates | ✅ RBAC via identity linking + HMAC |
+| Service deployment | ❌ Manual | ✅ Windows/Linux/macOS installer + SHA-256 OTA |
 
-Ash Server is not a wrapper around OpenClaw — it is a clean reimplementation in **C# / ASP.NET Core** with safety and trust built into every layer.
+Haven Server CS is not a wrapper around OpenClaw — it is a clean-room sovereign implementation in **C# / ASP.NET Core** with safety and trust built into every layer.
 
 ---
 
 ## Powered by Gemma 4 Turbo
 
-Ash Server ships with first-class support for [`ssfdre38/gemma4-turbo`](https://ollama.com/ssfdre38/gemma4-turbo) — a purpose-built quantization of Google's Gemma 4 family:
+Haven Server CS ships with first-class support for [`ssfdre38/gemma4-turbo`](https://ollama.com/ssfdre38/gemma4-turbo) — a purpose-built quantization of Google's Gemma 4 family:
 
 - **IQ4_XS** non-linear quantization applied to **original bf16 source weights** (not re-quantizing already-quantized weights)
 - Full **vision + multimodal** capabilities preserved
@@ -89,8 +89,8 @@ Download from the [latest release](https://github.com/ssfdre38/haven-server-cs/r
 
 | Platform | Package / Installer | Includes |
 |----------|---------------------|----------|
-| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.4-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
-| **Windows (x64) Portable** | `HavenSuite-v2.0.4-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
+| **Windows (x64) Installer** | `HavenSuite-Setup-v2.1.0-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
+| **Windows (x64) Portable** | `HavenSuite-v2.1.0-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
 | **Linux / macOS (All-In-One)** | `installer/install-haven-suite.sh` | Builds and installs all 3 engines into `/opt/haven-suite` with `haven-suite` CLI |
 
 **Built-In 1-Click Sovereign Model Hub (zero manual downloads):**
@@ -101,8 +101,8 @@ Open **http://127.0.0.1:18799** and click **`📦 Model Hub`** (or **`Model Hub`
 
 **Windows (build the All-In-One installer locally with Inno Setup 6):**
 ```powershell
-.\installer\build-suite-installer.ps1 -Version 2.0.4
-# Outputs to build\dist\HavenSuite-Setup-v2.0.4-win-x64.exe + portable .zip + SHA256SUMS.txt
+.\installer\build-suite-installer.ps1 -Version 2.1.0
+# Outputs to build\dist\HavenSuite-Setup-v2.1.0-win-x64.exe + portable .zip + SHA256SUMS.txt
 ```
 
 **Linux / macOS (All-In-One installer):**
@@ -186,8 +186,8 @@ External Message (Discord / Slack / Telegram)
                │ clean
         ▼
   ┌─────────────────────────────┐
-  │  IdentityResolver           │  Discord/Slack/Telegram user
-  │                             │  → linked ash-server account
+  │  IdentityResolver           │  Discord/Slack/Telegram/WhatsApp user
+  │                             │  → linked Haven Server CS account
   └────────────┬────────────────┘
                │ resolve
         ▼
@@ -229,10 +229,18 @@ External Message (Discord / Slack / Telegram)
 - **Audit log** — every external chat action recorded with provider, channel, user
 - **Masked credential storage** — tokens shown as `••••` + last 4 chars
 
-### Integrations
-- **Discord bot** — full gateway bot with `/link` command, thread support
-- **Slack bot** — Socket Mode, rate-limited, permission-gated
+### Integrations & Companion Systems
+- **WhatsApp (Dual-Mode)** — Official Meta Cloud API (HMAC-SHA256 verified) **and** supervised self-hosted QR Bridge right inside Admin UI (live PNG QR scan, voice notes, images, `/remind`, `/models`)
+- **Discord bot** — full gateway bot with `/link` command, thread support, shared HMB recall
+- **Slack bot** — Socket Mode / Events API, rate-limited, permission-gated
 - **Telegram bot** — polling-based, per-chat conversation state
+- **Local Voice STT & TTS** — Windows SAPI, Piper, Whisper CLI/HTTP, FFmpeg Opus voice notes, Web UI mic/speak, and OpenAI-compatible `/v1/audio/speech` + `/v1/audio/transcriptions`
+- **Shared 64-bit HMB Memory Vault** — auto-recall + `[REMEMBER:...]` persistence shared across Web UI, Discord, WhatsApp, `haven-cpp`, and `haven-diffusion` + interactive **🧠 Memory Vault** UI
+- **Smart `auto` Router** — Local-First routing with automatic quota-aware frontier AGY escalation
+- **Proactive Reminders** — SQLite-backed scheduler with `/remind` & `/reminders` across Web UI and WhatsApp
+- **Hybrid RAG Engine** — multi-backend embeddings (Haven C++, OpenAI-compat, Ollama, Gemini) with built-in BM25 lexical fallback + `/api/rag/*` document CRUD
+- **Optional Antigravity CLI (`agy`) Subsystem** — auto-detects installed `agy`, syncs grouped frontier models on demand, and sleeps cleanly when idle
+- **OpenAI `/v1/*` Gateway** — `/v1/chat/completions`, `/v1/models`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/embeddings`
 - All integrations: PromptGuard + ExternalRateLimiter enforced on every message
 
 ### Admin Panel (`/admin.html`)
@@ -255,25 +263,22 @@ External Message (Discord / Slack / Telegram)
 
 ---
 
-## P2P AI Compute Grid & VPN Binding (v1.2)
+## P2P AI Compute Grid v2 & Multi-Provider Mesh VPN
 
-Ash Server version 1.2 introduces two powerful network-level capabilities to support decentralized, private, and distributed local AI architectures:
+Haven Server CS features a multiplexed compute cluster and zero-trust Mesh VPN subsystem built for private distributed AI:
 
-### 1. P2P AI Compute Grid
-Ash Server features a built-in hub-and-spoke peer compute sharing system. Multiple instances of Ash Server can cluster together to distribute LLM inference work across different physical machines:
-*   **Master Node (Orchestrator)**: Receives client requests, maintains connection pools, and routes tasks based on the capabilities, CPU/GPU, and memory parameters of connected workers.
-*   **Worker Node**: Connects to the Master via secure WebSockets to process local inference queries.
-    *   *To start in Worker Mode:*
+### 1. Compute Grid v2 (Multiplexed & Model-Aware)
+Link multiple `haven-server-cs` instances together across your Mesh VPN or LAN without opening inbound ports on worker nodes:
+*   **Master Node (Coordinator)**: Maintains send-locked, `Channel<T>`-backed zero-drop WebSocket tunnels, displays live CPU/RAM/GPU/VRAM/model/RTT telemetry, exposes worker models as `grid:<workerId>/<model>` in `/api/models`, routes bare model names automatically, and propagates remote job cancellation when a user clicks Stop.
+*   **Worker Node (Hot-Join & Hot-Leave)**: Join or leave a Master live from **Admin → Compute Grid → Worker Mode** (no server restart required) or via CLI:
         ```bash
-        ash-server --worker --master http://<master-ip>:18799 --token <pairing-token>
+        haven-server-cs --worker --master http://<mesh-master>:18799 --token <pairing-token>
         ```
-    *   *Auto-Pairing & Reconnection*: Dynamically authenticates with a one-time pairing token, stores a secure generated worker identity, and automatically reconnects with exponential backoff if the link drops.
 
-### 2. Generalized VPN & Adapter Binding
-Rather than binding to all public interfaces (`0.0.0.0`) or being hardcoded to a single VPN, Ash Server features generic network interface auto-discovery and binding:
-*   **Zero-Trust Mesh & Tunnel Support**: Natively scans and detects secure VPNs like **NetBird**, **Tailscale**, **Proton VPN**, **WireGuard**, **OpenVPN**, and custom adapters, resolving their statuses and IPs.
-*   **UI-Driven Interface Pinning**: Exposes active interfaces in the Admin Panel network tab. Administrators can select an interface (e.g. `"NetBird"`, `"Tailscale Tunnel"`, or `"ProtonVPN"`) to save `BindInterface` to config.
-*   **Resilient Startup**: Dynamically binds Kestrel to the chosen network IP. If the VPN interface drops or is disabled, the server automatically binds to localhost (`127.0.0.1`) for local-only safety rather than failing to boot.
+### 2. Multi-Provider Mesh VPN Subsystem & Live Exposure Advisor
+*   **Zero Vendor Lock-In**: Auto-detects **NetBird**, **Tailscale**, **ZeroTier**, and **WireGuard / Nebula** tunnels (plus standard VPN adapters), lists live peers, scans peers for active Haven services (`:18799` / `:11436` / `:1235`), registers peer LLM nodes in 1 click, and prioritizes Mesh VPN endpoints in Android QR pairing.
+*   **Mesh-Only Lock**: Enabling `"MeshOnly": true` binds Kestrel exclusively to the active Mesh VPN IP + `127.0.0.1` (zero public exposure).
+*   **Live Exposure Advisor**: Inspects actual Kestrel bindings, live `config.json`, and active Mesh/VPN adapters to offer 1-click lock-to-mesh, localhost binding, or firewall dismissal.
 
 ---
 
@@ -288,11 +293,10 @@ Instead of manually typing NPM packages, arguments, and environment keys to conf
 *   **Pre-built High-Fidelity Apps**: Includes out-of-the-box configurations for *Filesystem*, *Google Search*, *GitHub Integration*, *PostgreSQL*, *Puppeteer Browser*, and *SQLite Database Manager*.
 *   **Universal Tool Calling**: Leverages our fully integrated OpenAI tool-calling adapter to enable multi-step agents and MCP tool execution for OpenAI, Groq, Mistral, Together AI, OpenRouter, and local OpenAI endpoints (LM Studio, Jan, LocalAI).
 
-### 2. Native Self-Updating System
-Keeping a self-hosted AI orchestrator updated is traditionally complex, especially under different system service contexts:
-*   **Dynamic File Swapping**: Renames locked executing binary files first (which filesystems permit) and writes the new build in place, recursively replacing web assets in `wwwroot` while fully preserving configurations and databases.
-*   **Deferred Service Restarts**: Automatically detects your platform service manager (**Windows SCM**, **systemd**, or **launchd**) and schedules a delayed daemon shell script to stop, restart the service, and terminate the previous process.
-*   **Sleek Update Center Dashboard**: An administrative center showing current vs latest tags, raw markdown release notes, and real-time installation log polling that automatically reconnects the browser session once the server is back online.
+### 2. Hardened SHA-256 OTA Update System
+*   **Strict Release Integrity**: Enforces an official GitHub Release URL allowlist, verifies `SHA256SUMS*.txt` digests before modifying any file, and blocks Zip-Slip archive traversal.
+*   **Server & Full Haven Suite OTA**: Supports updating `haven-server-cs` standalone (`wwwroot/`, `scripts/`, native libs) or updating the **Full Haven AI Suite** (`haven-server-cs` + `bin/haven-server.exe` & `bin/haven-diff-server.exe`) while preserving databases, `config.json`, `personality/`, uploads, and WhatsApp `auth_state/`.
+*   **Automatic Rollback & PID-Synchronized Restarts**: Rolls back `.old` automatically on swap failure, preserves Unix `0755` permissions, triggers clean systemd restarts (`exit 42`) under `NoNewPrivileges=true`, waits for the previous PID to release port `18799` before relaunching, and streams live progress to the Admin Update Center.
 
 ---
 
@@ -303,7 +307,9 @@ Keeping a self-hosted AI orchestrator updated is traditionally complex, especial
 ```json
 {
   "Port": 18799,
-  "DatabasePath": "ash_server.db",
+  "MeshOnly": false,
+  "MeshProvider": "auto",
+  "DatabasePath": "haven_server.db",
   "PersonalityDir": "personality",
   "Jwt": {
     "Secret": "change-me-32-chars-minimum-in-production"
@@ -332,24 +338,25 @@ Keeping a self-hosted AI orchestrator updated is traditionally complex, especial
 ## Project Structure
 
 ```
-ash-server/
-├── AI/              # Backend manager, Ollama + OpenAI-compat clients
+haven-server-cs/
+├── AI/              # Backend manager, Haven C++, Smart Router, AGY, Voice, Hybrid RAG, Compute Grid
 ├── Agent/           # Tool definitions + agent runner loop
-├── Auth/            # JWT + BCrypt + permission evaluation
+├── Auth/            # JWT + BCrypt + RBAC permission evaluation
 ├── Chat/
 │   ├── Discord/     # Discord.Net gateway bot + message router
 │   ├── Slack/       # Slack Events API bot (HMAC verified)
 │   ├── Telegram/    # Telegram polling bot
+│   ├── WhatsApp/    # Meta Cloud API + supervised QR bridge bot
 │   ├── ChatHandler.cs      # Core WebSocket/streaming handler
 │   ├── IdentityResolver.cs # Provider → RBAC resolution
 │   └── PromptGuard.cs      # Injection detection
-├── Controllers/     # REST API (auth, conversations, admin, MCP, bots)
-├── Data/            # SQLite + FTS5 database layer
+├── Controllers/     # REST API (auth, conversations, admin, OpenAI /v1, RAG, Voice, Reminders, MCP, bots)
+├── Data/            # SQLite WAL + FTS5 + VACUUM INTO online backup layer
 ├── Middleware/      # ExternalRateLimiter
 ├── Models/          # Records + DTOs
 ├── Personality/     # soul.json loader + default personality/
 ├── Plugins/         # Plugin manifest + manager
-├── Service/         # Cross-platform service installer
+├── Service/         # Mesh VPN, Hardened OTA Updater, Reminders scheduler, Service installer
 ├── build/
 │   ├── publish-all.ps1     # Build all 5 platform targets
 │   ├── publish-all.sh

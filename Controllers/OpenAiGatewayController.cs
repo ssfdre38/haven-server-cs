@@ -1,12 +1,7 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading;
-using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
@@ -15,32 +10,51 @@ using AshServer.Chat;
 using AshServer.Data;
 using AshServer.Mcp;
 using AshServer.Models;
+using AshServer.Service;
 
 namespace AshServer.Controllers;
 
-public record OpenClawMessage(
+public record OpenAiMessage(
     [property: JsonPropertyName("role")] string Role,
     [property: JsonPropertyName("content")] JsonElement Content
 );
 
-public record OpenClawChatRequest(
+public record OpenAiChatRequest(
     [property: JsonPropertyName("model")] string? Model,
-    [property: JsonPropertyName("messages")] List<OpenClawMessage> Messages,
+    [property: JsonPropertyName("messages")] List<OpenAiMessage> Messages,
     [property: JsonPropertyName("temperature")] double? Temperature,
     [property: JsonPropertyName("max_tokens")] int? MaxTokens,
     [property: JsonPropertyName("stream")] bool? Stream
 );
 
-public record OpenClawAgentRunRequest(
+public record OpenAiSpeechRequest(
+    [property: JsonPropertyName("model")] string? Model,
+    [property: JsonPropertyName("input")] string Input,
+    [property: JsonPropertyName("voice")] string? Voice,
+    [property: JsonPropertyName("response_format")] string? ResponseFormat
+);
+
+public record OpenAiEmbeddingRequest(
+    [property: JsonPropertyName("model")] string? Model,
+    [property: JsonPropertyName("input")] JsonElement Input
+);
+
+public record HavenAgentRunRequest(
     [property: JsonPropertyName("goal")] string Goal,
     [property: JsonPropertyName("max_steps")] int? MaxSteps,
     [property: JsonPropertyName("enable_tools")] bool? EnableTools
 );
 
+/// <summary>
+/// Full OpenAI-compatible Sovereign AI API Gateway (/v1/*).
+/// Exposes Chat Completions (SSE + non-streaming + Vision), Image Generations (haven-diffusion),
+/// Audio TTS &amp; STT (/v1/audio/speech, /v1/audio/transcriptions), Embeddings (/v1/embeddings),
+/// Models discovery, Stack Health, and Autonomous Agent execution behind JWT/RBAC + PromptGuard.
+/// </summary>
 [ApiController]
 [Authorize]
 [Route("v1")]
-public class OpenClawGatewayController : ControllerBase
+public class OpenAiGatewayController : ControllerBase
 {
     private readonly BackendManager _backends;
     private readonly Database _db;
@@ -50,8 +64,11 @@ public class OpenClawGatewayController : ControllerBase
     private readonly HavenDiffusionService _diffusion;
     private readonly HavenHmbService _hmb;
     private readonly AgyCliSubsystem _agy;
+    private readonly VoiceService _voice;
+    private readonly RagService _rag;
+    private readonly GridManager _grid;
 
-    public OpenClawGatewayController(
+    public OpenAiGatewayController(
         BackendManager backends,
         Database db,
         PromptGuard promptGuard,
@@ -59,7 +76,10 @@ public class OpenClawGatewayController : ControllerBase
         HardwareProfiler profiler,
         HavenDiffusionService diffusion,
         HavenHmbService hmb,
-        AgyCliSubsystem agy)
+        AgyCliSubsystem agy,
+        VoiceService voice,
+        RagService rag,
+        GridManager grid)
     {
         _backends = backends;
         _db = db;
@@ -69,6 +89,9 @@ public class OpenClawGatewayController : ControllerBase
         _diffusion = diffusion;
         _hmb = hmb;
         _agy = agy;
+        _voice = voice;
+        _rag = rag;
+        _grid = grid;
     }
 
     private static (string Text, List<string>? Images) ParseOpenAiContent(JsonElement content)
@@ -95,7 +118,7 @@ public class OpenClawGatewayController : ControllerBase
                         : (iu.ValueKind == JsonValueKind.Object && iu.TryGetProperty("url", out var uEl) ? uEl.GetString() : null);
                     if (!string.IsNullOrWhiteSpace(url))
                     {
-                        images ??= new List<string>();
+                        images ??= [];
                         images.Add(url);
                     }
                 }
@@ -120,7 +143,8 @@ public class OpenClawGatewayController : ControllerBase
         return Ok(new
         {
             status = "online",
-            server = "Haven Server CS v2.0.0 (Sovereign Full-Stack Control Plane)",
+            version = UpdateManager.CurrentVersion,
+            server = $"Haven Server CS v{UpdateManager.CurrentVersion} (Sovereign Full-Stack Control Plane)",
             architecture = "C# .NET 10 Control Plane + ISO C++20 haven-cpp + ISO C++20 haven-diffusion",
             llm_engine = new
             {
@@ -139,8 +163,12 @@ public class OpenClawGatewayController : ControllerBase
                 online = hmbStats != null,
                 stats = hmbStats
             },
+            voice = _voice.GetStatusSnapshot(),
             privacy = "100% Sovereign Local Offline Zero-Trust",
-            grid_cluster = "Master/Worker Compute Grid Active"
+            grid_cluster = new
+            {
+                online_workers = _grid.ActiveWorkers.Count
+            }
         });
     }
 
@@ -238,13 +266,97 @@ public class OpenClawGatewayController : ControllerBase
     }
 
     [EnableRateLimiting("api")]
+    [HttpPost("audio/speech")]
+    public async Task<IActionResult> CreateSpeech([FromBody] OpenAiSpeechRequest req, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(req.Input))
+            return BadRequest(new { error = "Field 'input' is required." });
+
+        var fmt = (req.ResponseFormat ?? "wav").Trim().ToLowerInvariant();
+        var wantOpus = fmt is "opus" or "ogg";
+
+        var res = await _voice.SynthesizeAsync(req.Input, preferOpusOgg: wantOpus, ct);
+        if (!res.Ok || res.AudioBytes == null)
+            return StatusCode(503, new { error = res.Error ?? "TTS engine unavailable." });
+
+        return File(res.AudioBytes, res.MimeType);
+    }
+
+    [EnableRateLimiting("api")]
+    [HttpPost("audio/transcriptions")]
+    [RequestSizeLimit(15 * 1024 * 1024)]
+    public async Task<IActionResult> CreateTranscription(CancellationToken ct)
+    {
+        if (!Request.HasFormContentType)
+            return BadRequest(new { error = "multipart/form-data with 'file' field is required." });
+
+        var form = await Request.ReadFormAsync(ct);
+        var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+        if (file == null || file.Length == 0)
+            return BadRequest(new { error = "Audio file is required." });
+
+        using var ms = new MemoryStream();
+        await file.CopyToAsync(ms, ct);
+        var mime = string.IsNullOrWhiteSpace(file.ContentType) ? "audio/wav" : file.ContentType;
+
+        var res = await _voice.TranscribeAsync(ms.ToArray(), mime, ct);
+        if (!res.Ok)
+            return StatusCode(503, new { error = res.Error ?? "STT engine unavailable." });
+
+        return Ok(new { text = res.Text });
+    }
+
+    [EnableRateLimiting("api")]
+    [HttpPost("embeddings")]
+    public async Task<IActionResult> CreateEmbeddings([FromBody] OpenAiEmbeddingRequest req, CancellationToken ct)
+    {
+        var inputs = new List<string>();
+        if (req.Input.ValueKind == JsonValueKind.String)
+        {
+            var s = req.Input.GetString();
+            if (!string.IsNullOrWhiteSpace(s)) inputs.Add(s);
+        }
+        else if (req.Input.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var el in req.Input.EnumerateArray())
+            {
+                if (el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
+                    inputs.Add(el.GetString()!);
+            }
+        }
+
+        if (inputs.Count == 0)
+            return BadRequest(new { error = "Field 'input' must be a non-empty string or array of strings." });
+
+        var data = new List<object>(inputs.Count);
+        for (int i = 0; i < inputs.Count; i++)
+        {
+            var vec = await _rag.GenerateEmbeddingAsync(inputs[i], ct);
+            if (vec == null)
+                return StatusCode(503, new { error = "No active backend currently exposes an embeddings endpoint." });
+
+            data.Add(new
+            {
+                @object = "embedding",
+                index = i,
+                embedding = vec
+            });
+        }
+
+        return Ok(new
+        {
+            @object = "list",
+            model = req.Model ?? "default",
+            data
+        });
+    }
+
+    [EnableRateLimiting("api")]
     [HttpPost("chat/completions")]
-    public async Task<IActionResult> CreateChatCompletion([FromBody] OpenClawChatRequest req, CancellationToken ct)
+    public async Task<IActionResult> CreateChatCompletion([FromBody] OpenAiChatRequest req, CancellationToken ct)
     {
         if (req.Messages == null || req.Messages.Count == 0)
-        {
             return BadRequest(new { error = "Messages array cannot be empty." });
-        }
 
         var chatMessages = new List<ChatMessage>(req.Messages.Count);
         foreach (var m in req.Messages)
@@ -255,8 +367,7 @@ public class OpenClawGatewayController : ControllerBase
 
         var lastMessage = chatMessages[^1].Content ?? "";
 
-        // Enforce PromptGuard 7-pattern injection defense
-        var guardResult = _promptGuard.Check(lastMessage, "OpenClawGateway");
+        var guardResult = _promptGuard.Check(lastMessage, "HavenOpenAiGateway");
         if (!guardResult.Safe)
         {
             return StatusCode(403, new
@@ -276,10 +387,10 @@ public class OpenClawGatewayController : ControllerBase
             if (_agy.AdminOnly && !isAdmin)
                 return StatusCode(403, new { error = "Antigravity CLI (agy) models require Administrator privileges." });
         }
+
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..10];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-        // Streaming response via SSE (OpenAI spec)
         if (req.Stream == true)
         {
             Response.ContentType = "text/event-stream";
@@ -335,12 +446,9 @@ public class OpenClawGatewayController : ControllerBase
             return new EmptyResult();
         }
 
-        // Non-streaming response
         var sb = new StringBuilder();
         await foreach (var token in _backends.StreamChat(targetModel, chatMessages, ct))
-        {
             sb.Append(token);
-        }
 
         string answer = sb.Length > 0 ? sb.ToString() : "Haven Server CS standby mode: local inference completed.";
 
@@ -374,18 +482,14 @@ public class OpenClawGatewayController : ControllerBase
 
     [EnableRateLimiting("api")]
     [HttpPost("agent/run")]
-    public async Task<IActionResult> RunAgent([FromBody] OpenClawAgentRunRequest req, CancellationToken ct)
+    public async Task<IActionResult> RunAgent([FromBody] HavenAgentRunRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Goal))
-        {
             return BadRequest(new { error = "Agent goal is required." });
-        }
 
-        var guardResult = _promptGuard.Check(req.Goal, "OpenClawAgent");
+        var guardResult = _promptGuard.Check(req.Goal, "HavenSovereignAgent");
         if (!guardResult.Safe)
-        {
             return StatusCode(403, new { error = "Agent Goal Blocked by PromptGuard", rule = guardResult.Rule, reason = guardResult.Reason });
-        }
 
         var steps = new List<object>();
 
@@ -397,9 +501,7 @@ public class OpenClawGatewayController : ControllerBase
 
         var sb = new StringBuilder();
         await foreach (var token in _backends.StreamChat("default", chatMessages, ct))
-        {
             sb.Append(token);
-        }
 
         string response = sb.Length > 0 ? sb.ToString() : "Goal formulation completed successfully by Haven Sovereign Agent.";
 

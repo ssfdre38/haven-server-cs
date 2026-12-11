@@ -1581,7 +1581,7 @@ select.form-input{cursor:pointer}
                   </div>
                   <span class="form-hint">Auto-discovers local and secure Mesh VPN IP adapters (NetBird, Tailscale, ZeroTier, WireGuard).</span>
                 </div>
-                <div class="form-group"><label class="form-label">Port</label><input type="number" id="cfg-server-port" class="form-input" placeholder="8765" min="1" max="65535"></div>
+                <div class="form-group"><label class="form-label">Port</label><input type="number" id="cfg-server-port" class="form-input" placeholder="18799" min="1" max="65535"></div>
                 <div class="form-group"><label class="form-label">Require Login</label>
                   <select id="cfg-require-auth" class="form-input">
                     <option value="false">No — open access (local use)</option>
@@ -1646,17 +1646,21 @@ select.form-input{cursor:pointer}
         <!-- Database Info Card -->
         <div class="card" style="margin-bottom:16px;">
           <div class="card-title">Database Status</div>
-          <table class="kv-table" style="max-width:500px; margin-top:12px;">
+          <table class="kv-table" style="max-width:560px; margin-top:12px;">
             <tr><td>Database Path</td><td id="db-path" class="mono">—</td></tr>
             <tr><td>Database Size</td><td id="db-size" class="mono">—</td></tr>
+            <tr><td>WAL Journal Size</td><td id="db-wal-size" class="mono txt-muted">—</td></tr>
           </table>
         </div>
 
         <!-- Backup Action Card -->
         <div class="card" style="margin-bottom:16px;">
-          <div class="card-title">Create Database Backup</div>
-          <p class="txt-muted" style="font-size:13px;margin-bottom:14px;">Creates a timestamped copy of the SQLite database in the server database directory.</p>
-          <button class="btn btn-primary" onclick="createBackup()">Create Backup</button>
+          <div class="card-title">Database Maintenance &amp; Snapshots</div>
+          <p class="txt-muted" style="font-size:13px;margin-bottom:14px;">Creates a WAL-safe, compacted online snapshot via SQLite <code>VACUUM INTO</code> (never drops uncommitted WAL transactions).</p>
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn btn-primary" onclick="createBackup()">Create WAL-Safe Backup</button>
+            <button class="btn" onclick="compactDatabase()">Checkpoint WAL &amp; Compact</button>
+          </div>
           <div id="backup-status" style="margin-top:12px;font-size:13px;"></div>
         </div>
 
@@ -2669,7 +2673,7 @@ async function loadConfigToMenu() {
     // Sync the host select list with active config value
     syncHostSelect();
     
-    document.getElementById('cfg-server-port').value        = config.server?.port ?? 8765;
+    document.getElementById('cfg-server-port').value        = config.server?.port ?? 18799;
     document.getElementById('cfg-require-auth').value       = String(config.server?.require_auth ?? false);
     document.getElementById('cfg-allow-registration').value = String(config.server?.allow_registration ?? true);
     document.getElementById('cfg-fallback-model').value      = config.ai?.model ?? config.ollama?.model ?? '';
@@ -2794,6 +2798,7 @@ function selectModel(modelName) {
 async function loadDatabaseStatus() {
   const pathEl = document.getElementById('db-path');
   const sizeEl = document.getElementById('db-size');
+  const walEl = document.getElementById('db-wal-size');
   const listEl = document.getElementById('backups-list');
   if (!pathEl || !sizeEl || !listEl) return;
 
@@ -2804,25 +2809,27 @@ async function loadDatabaseStatus() {
     
     pathEl.textContent = data.path || 'haven_server.db';
     sizeEl.textContent = data.size ? `${(data.size / 1024).toFixed(1)} KB` : '0 KB';
+    if (walEl) walEl.textContent = data.wal_size ? `${(data.wal_size / 1024).toFixed(1)} KB (WAL)` : '0 KB (clean)';
     
     const backups = data.backups || [];
     if (!backups.length) {
-      listEl.innerHTML = '<tr><td colspan="4" class="txt-center txt-muted">No backups found. Click "Create Backup" above to generate one.</td></tr>';
+      listEl.innerHTML = '<tr><td colspan="4" class="txt-center txt-muted">No backups found. Click "Create WAL-Safe Backup" above to generate one.</td></tr>';
       return;
     }
     
     listEl.innerHTML = backups.map(b => `
       <tr>
-        <td class="mono" style="font-weight:600;">${b.filename}</td>
+        <td class="mono" style="font-weight:600;">${escHtml(b.filename)}</td>
         <td class="mono">${(b.size / 1024).toFixed(1)} KB</td>
         <td class="txt-muted">${formatDate(b.created_at)}</td>
-        <td class="actions">
-          <button class="btn btn-sm btn-danger" onclick="deleteBackup('${b.filename}')">Delete</button>
+        <td class="actions" style="display:flex;gap:6px;">
+          <button class="btn btn-sm" onclick="downloadBackup('${escHtml(b.filename)}')">Download</button>
+          <button class="btn btn-sm btn-danger" onclick="deleteBackup('${escHtml(b.filename)}')">Delete</button>
         </td>
       </tr>
     `).join('');
   } catch (err) {
-    listEl.innerHTML = `<tr><td colspan="4" class="txt-center txt-error">Failed to load backups: ${err.message}</td></tr>`;
+    listEl.innerHTML = `<tr><td colspan="4" class="txt-center txt-error">Failed to load backups: ${escHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -2830,25 +2837,61 @@ async function createBackup() {
   const statusDiv = document.getElementById('backup-status');
   if (!statusDiv) return;
   
-  statusDiv.innerHTML = '<span class="txt-muted">Creating backup...</span>';
+  statusDiv.innerHTML = '<span class="txt-muted">Creating WAL-safe online snapshot...</span>';
   try {
     const resp = await fetch('/api/admin/backup', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
     if (!resp.ok) throw new Error(await resp.text());
     const result = await resp.json();
     
     toast(`Backup created: ${result.filename} (${(result.size / 1024).toFixed(1)} KB)`);
-    statusDiv.innerHTML = `<span class="txt-success">\u2713 ${result.message} \u2014 <strong>${result.filename}</strong></span>`;
+    statusDiv.innerHTML = `<span class="txt-success">\u2713 ${escHtml(result.message)} \u2014 <strong>${escHtml(result.filename)}</strong></span>`;
     loadDatabaseStatus();
   } catch (err) {
     toast('Backup failed: ' + err.message, 'error');
-    statusDiv.innerHTML = `<span class="txt-error">Backup failed: ${err.message}</span>`;
+    statusDiv.innerHTML = `<span class="txt-error">Backup failed: ${escHtml(err.message)}</span>`;
+  }
+}
+
+async function compactDatabase() {
+  const statusDiv = document.getElementById('backup-status');
+  if (statusDiv) statusDiv.innerHTML = '<span class="txt-muted">Checkpointing WAL & compacting database...</span>';
+  try {
+    const resp = await fetch('/api/admin/database/compact', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    if (!resp.ok) throw new Error(await resp.text());
+    const result = await resp.json();
+    toast(result.message || 'Database compacted.');
+    if (statusDiv) statusDiv.innerHTML = `<span class="txt-success">\u2713 ${escHtml(result.message)} (${(result.after_size / 1024).toFixed(1)} KB)</span>`;
+    loadDatabaseStatus();
+  } catch (err) {
+    toast('Compact failed: ' + err.message, 'error');
+    if (statusDiv) statusDiv.innerHTML = `<span class="txt-error">Compact failed: ${escHtml(err.message)}</span>`;
+  }
+}
+
+async function downloadBackup(filename) {
+  try {
+    const res = await fetch(`/api/admin/database/backups/${encodeURIComponent(filename)}/download`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    toast('Download failed: ' + err.message, 'error');
   }
 }
 
 async function deleteBackup(filename) {
   if (!confirm(`Are you sure you want to delete backup file "${filename}"? This action cannot be undone.`)) return;
   try {
-    const res = await fetch(`/api/admin/database/backups/${filename}`, {
+    const res = await fetch(`/api/admin/database/backups/${encodeURIComponent(filename)}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` }
     });
@@ -2856,7 +2899,7 @@ async function deleteBackup(filename) {
     toast('Backup deleted successfully');
     loadDatabaseStatus();
   } catch (err) {
-    alert(`Failed to delete backup: ${err.message}`);
+    toast(`Failed to delete backup: ${err.message}`, 'error');
   }
 }
 
