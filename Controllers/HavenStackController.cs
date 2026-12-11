@@ -153,7 +153,8 @@ public class HavenStackController : ControllerBase
             effort: Str(body, "effort"),
             workspaceDir: Str(body, "workspace_dir", "workspaceDir"),
             adminOnly: Bool(body, "admin_only", "adminOnly"),
-            maxWorkers: Int(body, "max_workers", "maxWorkers"));
+            maxWorkers: Int(body, "max_workers", "maxWorkers"),
+            syncIntervalMinutes: Int(body, "sync_interval_minutes", "syncIntervalMinutes"));
 
         if (!ok) return BadRequest(new { ok = false, error = message });
         return Ok(new { ok = true, message, status = _agy.GetStatusSnapshot() });

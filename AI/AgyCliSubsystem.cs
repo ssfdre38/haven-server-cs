@@ -6,9 +6,11 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -18,8 +20,17 @@ namespace AshServer.AI;
 
 public sealed record AgyModelEntry(string Id, string Label);
 
+public sealed record AgyCatalogDiff(
+    List<string> Added,
+    List<string> Removed,
+    DateTimeOffset SyncedAtUtc,
+    string Reason,
+    string CatalogVersion,
+    int TotalModels
+);
+
 public sealed record AgyStreamEvent(
-    string Kind, // "delta" | "tool_call" | "error"
+    string Kind, // "delta" | "tool_call" | "warning" | "error"
     string Text,
     string? ToolName = null,
     string? ToolArgs = null
@@ -38,24 +49,23 @@ public sealed record AgyWorkerSnapshot(
 
 /// <summary>
 /// Auto-detecting Antigravity CLI (agy) Subsystem for haven-server-cs.
-/// When agy / agy.exe is detected on the host machine, activates a warm persistent
-/// stream-json worker pool and exposes all authenticated AGY models through
-/// BackendManager, Web UI, Haven AI Studio (Android), /v1/chat/completions, and bots.
-/// Stays completely dormant (zero overhead) on machines without agy installed.
+/// - Auto-detects agy / agy.exe on host boot (dormant with zero overhead if absent).
+/// - Automatically syncs the live `agy models` catalog on boot, on a configurable periodic timer,
+///   whenever the `agy` binary or settings file changes on disk, and on runtime model-deprecation errors.
+/// - Diffs added vs discontinued models, persists last-known-good catalog to data/agy_models_cache.json,
+///   evicts warm workers pinned to discontinued models, auto-routes stale requests to the closest living
+///   family successor, and broadcasts live `models_updated` events to connected WebSocket clients.
 /// </summary>
 public sealed class AgyCliSubsystem : IDisposable
 {
     public const string ModelPrefix = "agy:";
     public const int VirtualBackendId = -100;
 
-    private static readonly AgyModelEntry[] FallbackModels =
+    private static readonly AgyModelEntry[] BootstrapFallbackModels =
     [
         new("gemini-4-neon-high", "Gemini 4 Neon (High)"),
-        new("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
-        new("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
         new("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
         new("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
-        new("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
         new("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
         new("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
         new("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)")
@@ -71,16 +81,29 @@ public sealed class AgyCliSubsystem : IDisposable
         "default", "none", "low", "medium", "high", "xhigh", "max"
     };
 
+    private static readonly Regex DiscontinuedErrorRegex = new(
+        @"(model[^\n]*(not found|unknown|invalid|deprecated|discontinued|unsupported|unavailable|retired)|no longer available|unsupported model)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly IConfiguration _config;
     private readonly ConcurrentDictionary<string, AgyResidentWorker> _workers = new(StringComparer.Ordinal);
-    private readonly Timer _sweepTimer;
+    private readonly Timer _maintenanceTimer;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
-    private Task<List<AgyModelEntry>>? _inFlightRefresh;
     private readonly object _refreshSync = new();
+    private Task<List<AgyModelEntry>>? _inFlightRefresh;
 
-    private volatile List<AgyModelEntry> _cachedModels = [.. FallbackModels];
+    private volatile List<AgyModelEntry> _cachedModels = [.. BootstrapFallbackModels];
+    private volatile string _catalogSource = "fallback"; // "live" | "disk_cache" | "fallback"
+    private volatile string _catalogVersion = "";
+    private volatile string? _lastSyncError;
+    private volatile AgyCatalogDiff? _lastChangeDiff;
     private DateTimeOffset _lastModelRefreshUtc = DateTimeOffset.MinValue;
+    private DateTime _lastKnownBinaryWriteUtc = DateTime.MinValue;
+    private DateTime _lastKnownSettingsWriteUtc = DateTime.MinValue;
+    private bool _hasCompletedLiveSync;
     private bool _disposed;
+
+    public event Action<AgyCatalogDiff>? CatalogChanged;
 
     public bool IsDetected { get; private set; }
     public string? BinaryPath { get; private set; }
@@ -91,6 +114,8 @@ public sealed class AgyCliSubsystem : IDisposable
     public bool AdminOnly { get; private set; } = true;
     public int MaxWorkers { get; private set; } = 4;
     public int IdleTimeoutMinutes { get; private set; } = 15;
+    public int ModelSyncIntervalMinutes { get; private set; } = 30;
+    public string CacheFilePath { get; private set; }
 
     public bool IsActive => IsDetected && Enabled && !string.IsNullOrWhiteSpace(BinaryPath);
     public IAiBackend Backend { get; }
@@ -99,8 +124,36 @@ public sealed class AgyCliSubsystem : IDisposable
     {
         _config = config;
         Backend = new AgyCliBackend(this);
+        CacheFilePath = ResolveCacheFilePath(config);
         LoadSettingsFromConfig();
-        _sweepTimer = new Timer(_ => SweepIdleWorkers(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        LoadDiskCacheIfPresent();
+        _catalogVersion = ComputeCatalogVersion(_cachedModels);
+        _maintenanceTimer = new Timer(_ => OnMaintenanceTick(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+    }
+
+    private static string ResolveCacheFilePath(IConfiguration config)
+    {
+        var configured = config["AgySubsystem:ModelCachePath"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(configured))
+            return configured;
+
+        var dbPath = config["DatabasePath"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(dbPath))
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
+            if (!string.IsNullOrWhiteSpace(dir))
+                return Path.Combine(dir, "agy_models_cache.json");
+        }
+
+        return Path.Combine(AppContext.BaseDirectory, "data", "agy_models_cache.json");
+    }
+
+    private static string GetAgySettingsFilePath()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return string.IsNullOrWhiteSpace(home)
+            ? ""
+            : Path.Combine(home, ".gemini", "antigravity-cli", "settings.json");
     }
 
     private void LoadSettingsFromConfig()
@@ -120,6 +173,82 @@ public sealed class AgyCliSubsystem : IDisposable
         AdminOnly = _config.GetValue("AgySubsystem:AdminOnly", true);
         MaxWorkers = Math.Clamp(_config.GetValue("AgySubsystem:MaxWorkers", 4), 1, 16);
         IdleTimeoutMinutes = Math.Clamp(_config.GetValue("AgySubsystem:IdleTimeoutMinutes", 15), 2, 120);
+        ModelSyncIntervalMinutes = Math.Clamp(_config.GetValue("AgySubsystem:ModelSyncIntervalMinutes", 30), 5, 1440);
+    }
+
+    private void LoadDiskCacheIfPresent()
+    {
+        try
+        {
+            if (!File.Exists(CacheFilePath)) return;
+            using var doc = JsonDocument.Parse(File.ReadAllText(CacheFilePath));
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("models", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return;
+
+            var loaded = new List<AgyModelEntry>();
+            foreach (var item in arr.EnumerateArray())
+            {
+                var id = item.TryGetProperty("id", out var idEl) ? idEl.GetString()?.Trim() : null;
+                var label = item.TryGetProperty("label", out var lbEl) ? lbEl.GetString()?.Trim() : null;
+                if (!string.IsNullOrWhiteSpace(id))
+                    loaded.Add(new AgyModelEntry(id, string.IsNullOrWhiteSpace(label) ? id : label));
+            }
+
+            if (loaded.Count > 0)
+            {
+                _cachedModels = loaded;
+                _catalogSource = "disk_cache";
+                if (root.TryGetProperty("synced_at_utc", out var tsEl) &&
+                    DateTimeOffset.TryParse(tsEl.GetString(), out var parsedTs))
+                {
+                    _lastModelRefreshUtc = parsedTs;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[agy-subsystem] Could not read model cache '{CacheFilePath}': {ex.Message}");
+        }
+    }
+
+    private void SaveDiskCache(List<AgyModelEntry> models, AgyCatalogDiff? diff)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(CacheFilePath));
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+
+            var payload = new
+            {
+                catalog_version = _catalogVersion,
+                synced_at_utc = _lastModelRefreshUtc.ToString("o"),
+                binary_path = BinaryPath ?? "",
+                models = models.Select(m => new { id = m.Id, label = m.Label }).ToList(),
+                last_diff = diff == null ? null : new
+                {
+                    added = diff.Added,
+                    removed = diff.Removed,
+                    synced_at_utc = diff.SyncedAtUtc.ToString("o"),
+                    reason = diff.Reason
+                }
+            };
+
+            var tmpPath = CacheFilePath + ".tmp";
+            File.WriteAllText(tmpPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmpPath, CacheFilePath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[agy-subsystem] Failed to write model cache '{CacheFilePath}': {ex.Message}");
+        }
+    }
+
+    private static string ComputeCatalogVersion(IEnumerable<AgyModelEntry> models)
+    {
+        var joined = string.Join("|", models.Select(m => m.Id).OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(joined));
+        return Convert.ToHexString(hash)[..12].ToLowerInvariant();
     }
 
     public Task InitializeAsync(CancellationToken ct = default)
@@ -136,19 +265,37 @@ public sealed class AgyCliSubsystem : IDisposable
         }
 
         Enabled = configuredMode != "false" && configuredMode != "0" && configuredMode != "off";
+        SnapshotWatchedFileTimestamps();
 
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.WriteLine($"[agy-subsystem] Detected Antigravity CLI: {BinaryPath}");
-        Console.WriteLine($"[agy-subsystem] Subsystem {(Enabled ? "ACTIVE" : "PAUSED (disabled in config)")} · mode={PermissionMode} · admin_only={AdminOnly} · max_workers={MaxWorkers}");
+        Console.WriteLine($"[agy-subsystem] Subsystem {(Enabled ? "ACTIVE" : "PAUSED (disabled in config)")} · mode={PermissionMode} · auto_sync={ModelSyncIntervalMinutes}m · admin_only={AdminOnly}");
         Console.ResetColor();
 
         if (Enabled)
         {
-            // Non-blocking background live model catalog fetch so server startup stays instant
-            _ = Task.Run(() => RefreshModelsAsync(CancellationToken.None));
+            _ = Task.Run(() => RefreshModelsAsync("startup", CancellationToken.None));
         }
 
         return Task.CompletedTask;
+    }
+
+    private void SnapshotWatchedFileTimestamps()
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(BinaryPath) && File.Exists(BinaryPath))
+                _lastKnownBinaryWriteUtc = File.GetLastWriteTimeUtc(BinaryPath);
+        }
+        catch { }
+
+        try
+        {
+            var settingsPath = GetAgySettingsFilePath();
+            if (!string.IsNullOrWhiteSpace(settingsPath) && File.Exists(settingsPath))
+                _lastKnownSettingsWriteUtc = File.GetLastWriteTimeUtc(settingsPath);
+        }
+        catch { }
     }
 
     public static string? DetectAgyBinary(string? configuredPath = null)
@@ -162,7 +309,6 @@ public sealed class AgyCliSubsystem : IDisposable
         var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
         var names = isWin ? new[] { "agy.exe", "agy.cmd" } : new[] { "agy" };
 
-        // 1. Search PATH
         var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -177,7 +323,6 @@ public sealed class AgyCliSubsystem : IDisposable
             }
         }
 
-        // 2. Search standard install locations
         var candidates = new List<string>();
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (isWin)
@@ -218,7 +363,10 @@ public sealed class AgyCliSubsystem : IDisposable
 
     public IReadOnlyList<AgyModelEntry> GetModelsSnapshot() => _cachedModels;
 
-    public Task<List<AgyModelEntry>> RefreshModelsAsync(CancellationToken ct = default)
+    public Task<List<AgyModelEntry>> RefreshModelsAsync(CancellationToken ct = default) =>
+        RefreshModelsAsync("manual", ct);
+
+    public Task<List<AgyModelEntry>> RefreshModelsAsync(string reason, CancellationToken ct = default)
     {
         if (!IsDetected || string.IsNullOrWhiteSpace(BinaryPath))
             return Task.FromResult<List<AgyModelEntry>>([.. _cachedModels]);
@@ -228,14 +376,14 @@ public sealed class AgyCliSubsystem : IDisposable
         {
             if (_inFlightRefresh == null || _inFlightRefresh.IsCompleted)
             {
-                _inFlightRefresh = RefreshModelsCoreAsync();
+                _inFlightRefresh = RefreshModelsCoreAsync(reason);
             }
             task = _inFlightRefresh;
         }
         return task.WaitAsync(ct);
     }
 
-    private async Task<List<AgyModelEntry>> RefreshModelsCoreAsync()
+    private async Task<List<AgyModelEntry>> RefreshModelsCoreAsync(string reason)
     {
         await _refreshLock.WaitAsync();
         try
@@ -256,42 +404,41 @@ public sealed class AgyCliSubsystem : IDisposable
             };
 
             using var proc = Process.Start(psi);
-            if (proc == null) return [.. _cachedModels];
+            if (proc == null)
+            {
+                _lastSyncError = "Failed to spawn agy models process.";
+                return [.. _cachedModels];
+            }
 
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
             await proc.WaitForExitAsync(timeoutCts.Token);
 
             var stdout = await stdoutTask;
-            _ = await stderrTask;
+            var stderr = await stderrTask;
 
-            var parsed = new List<AgyModelEntry>();
-            foreach (var rawLine in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            // Zero false-pruning: if agy models fails (offline / auth blip / non-zero exit), keep last-known-good catalog!
+            if (proc.ExitCode != 0)
             {
-                var line = rawLine.Trim();
-                if (line.Length == 0 || line.StartsWith("Fetching", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var tabIdx = line.IndexOf('\t');
-                if (tabIdx > 0)
-                {
-                    var id = line[..tabIdx].Trim();
-                    var label = line[(tabIdx + 1)..].Trim();
-                    if (!string.IsNullOrWhiteSpace(id) && !id.Contains(' '))
-                        parsed.Add(new AgyModelEntry(id, string.IsNullOrWhiteSpace(label) ? id : label));
-                }
+                _lastSyncError = $"agy models exited with code {proc.ExitCode}: {stderr.Trim()}";
+                Console.Error.WriteLine($"[agy-subsystem] {_lastSyncError} (keeping {_cachedModels.Count} cached models)");
+                return [.. _cachedModels];
             }
 
-            if (parsed.Count > 0)
+            var parsed = ParseModelsOutput(stdout);
+            if (parsed.Count == 0)
             {
-                _cachedModels = parsed;
-                _lastModelRefreshUtc = DateTimeOffset.UtcNow;
-                Console.WriteLine($"[agy-subsystem] Loaded {parsed.Count} live models from agy CLI.");
+                _lastSyncError = "agy models returned 0 parseable models (keeping cached catalog).";
+                Console.Error.WriteLine($"[agy-subsystem] {_lastSyncError}");
+                return [.. _cachedModels];
             }
+
+            ApplyDiscoveredModels(parsed, reason);
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[agy-subsystem] Model refresh warning (using cached list): {ex.Message}");
+            _lastSyncError = ex.Message;
+            Console.Error.WriteLine($"[agy-subsystem] Model sync warning (keeping cached catalog): {ex.Message}");
         }
         finally
         {
@@ -301,6 +448,184 @@ public sealed class AgyCliSubsystem : IDisposable
         return [.. _cachedModels];
     }
 
+    public static List<AgyModelEntry> ParseModelsOutput(string stdout)
+    {
+        var parsed = new List<AgyModelEntry>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rawLine in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 ||
+                line.StartsWith("Fetching", StringComparison.OrdinalIgnoreCase) ||
+                line.StartsWith("Available", StringComparison.OrdinalIgnoreCase) ||
+                line.StartsWith("---"))
+                continue;
+
+            string? id = null;
+            string? label = null;
+
+            var tabIdx = line.IndexOf('\t');
+            if (tabIdx > 0)
+            {
+                id = line[..tabIdx].Trim();
+                label = line[(tabIdx + 1)..].Trim();
+            }
+            else
+            {
+                // Also tolerate 2+ spaces separator if a future agy build aligns columns with spaces
+                var parts = Regex.Split(line, @"\s{2,}");
+                if (parts.Length >= 2 && !parts[0].Contains(' '))
+                {
+                    id = parts[0].Trim();
+                    label = parts[1].Trim();
+                }
+                else if (parts.Length == 1 && !line.Contains(' ') && line.Contains('-'))
+                {
+                    id = line;
+                    label = line;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(id) && !id.Contains(' ') && seen.Add(id))
+            {
+                parsed.Add(new AgyModelEntry(id, string.IsNullOrWhiteSpace(label) ? id : label));
+            }
+        }
+
+        return parsed;
+    }
+
+    private void ApplyDiscoveredModels(List<AgyModelEntry> fresh, string reason)
+    {
+        var previous = _cachedModels;
+        var prevSet = previous.Select(m => m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var freshSet = fresh.Select(m => m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var added = fresh.Where(m => !prevSet.Contains(m.Id)).Select(m => ModelPrefix + m.Id).ToList();
+        var removed = previous.Where(m => !freshSet.Contains(m.Id)).Select(m => ModelPrefix + m.Id).ToList();
+
+        var wasFallbackBootstrap = !_hasCompletedLiveSync && _catalogSource == "fallback";
+        _hasCompletedLiveSync = true;
+        _cachedModels = fresh;
+        _catalogSource = "live";
+        _lastSyncError = null;
+        _lastModelRefreshUtc = DateTimeOffset.UtcNow;
+        _catalogVersion = ComputeCatalogVersion(fresh);
+        SnapshotWatchedFileTimestamps();
+
+        // Recycle any warm resident workers pinned to now-discontinued models
+        int evictedDiscontinued = 0;
+        if (removed.Count > 0)
+        {
+            foreach (var kv in _workers.ToArray())
+            {
+                if (!freshSet.Contains(kv.Value.Model))
+                {
+                    if (_workers.TryRemove(kv.Key, out var staleWorker))
+                    {
+                        staleWorker.Dispose();
+                        evictedDiscontinued++;
+                    }
+                }
+            }
+        }
+
+        AgyCatalogDiff? diff = null;
+        if (added.Count > 0 || removed.Count > 0)
+        {
+            diff = new AgyCatalogDiff(
+                Added: added,
+                Removed: removed,
+                SyncedAtUtc: _lastModelRefreshUtc,
+                Reason: reason,
+                CatalogVersion: _catalogVersion,
+                TotalModels: fresh.Count
+            );
+            _lastChangeDiff = diff;
+
+            if (!wasFallbackBootstrap)
+            {
+                if (added.Count > 0)
+                    Console.WriteLine($"[agy-subsystem] + Discovered {added.Count} new AGY model(s) ({reason}): {string.Join(", ", added)}");
+                if (removed.Count > 0)
+                    Console.WriteLine($"[agy-subsystem] - Removed {removed.Count} discontinued AGY model(s) ({reason}): {string.Join(", ", removed)}" +
+                                      (evictedDiscontinued > 0 ? $" (recycled {evictedDiscontinued} worker(s))" : ""));
+            }
+            else
+            {
+                Console.WriteLine($"[agy-subsystem] Synced {fresh.Count} live AGY model(s) on {reason} (catalog v{_catalogVersion}).");
+            }
+        }
+        else
+        {
+            Console.WriteLine($"[agy-subsystem] Verified {fresh.Count} live AGY model(s) ({reason}) — no catalog changes.");
+        }
+
+        SaveDiskCache(fresh, diff ?? _lastChangeDiff);
+
+        if (diff != null)
+        {
+            try { CatalogChanged?.Invoke(diff); }
+            catch (Exception ex) { Console.Error.WriteLine($"[agy-subsystem] CatalogChanged listener error: {ex.Message}"); }
+        }
+    }
+
+    /// <summary>
+    /// Resolves a requested AGY model ID against the live catalog.
+    /// If the requested model was discontinued, selects the closest living successor in the same
+    /// vendor/family/tier so stale bookmarks, Android saved selections, or DefaultModel never break.
+    /// </summary>
+    public (string ResolvedModel, string? DiscontinuedNotice) ResolveModelWithFallback(string rawModel)
+    {
+        var requested = StripPrefix(rawModel).Trim();
+        var live = _cachedModels;
+        if (live.Count == 0)
+            return (string.IsNullOrEmpty(requested) ? "gemini-4-carbon-medium" : requested, null);
+
+        if (string.IsNullOrEmpty(requested))
+            return (live[0].Id, null);
+
+        var exact = live.FirstOrDefault(m => m.Id.Equals(requested, StringComparison.OrdinalIgnoreCase));
+        if (exact != null)
+            return (exact.Id, null);
+
+        // If we haven't even finished our first live sync yet, trust the requested ID directly
+        if (!_hasCompletedLiveSync)
+            return (requested, null);
+
+        // Score every living model by token overlap (vendor -> family -> tier -> effort)
+        var reqTokens = requested.ToLowerInvariant().Split(['-', '_', '.'], StringSplitOptions.RemoveEmptyEntries);
+        var reqVendor = reqTokens.FirstOrDefault() ?? "";
+        var reqSet = reqTokens.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        AgyModelEntry best = live[0];
+        int bestScore = -1;
+        foreach (var candidate in live)
+        {
+            var candTokens = candidate.Id.ToLowerInvariant().Split(['-', '_', '.'], StringSplitOptions.RemoveEmptyEntries);
+            int score = 0;
+            if (candTokens.FirstOrDefault() == reqVendor) score += 100; // same vendor (gemini / claude)
+            foreach (var t in candTokens)
+            {
+                if (reqSet.Contains(t))
+                {
+                    // Prioritize semantic family/tier keywords (neon, carbon, hydrogen, opus, sonnet, orchestrator) over numbers
+                    score += int.TryParse(t, out _) ? 5 : 25;
+                }
+            }
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = candidate;
+            }
+        }
+
+        var notice = $"Model '{ModelPrefix}{requested}' is no longer in your agy-cli catalog (discontinued/renamed) — automatically routed to '{ModelPrefix}{best.Id}'.";
+        Console.WriteLine($"[agy-subsystem] {notice}");
+        return (best.Id, notice);
+    }
+
     public object GetStatusSnapshot()
     {
         var workers = _workers.Values
@@ -308,6 +633,8 @@ public sealed class AgyCliSubsystem : IDisposable
             .OrderByDescending(w => w.IsBusy)
             .ThenBy(w => w.IdleSeconds)
             .ToList();
+
+        var lastDiff = _lastChangeDiff;
 
         return new
         {
@@ -321,8 +648,19 @@ public sealed class AgyCliSubsystem : IDisposable
             admin_only = AdminOnly,
             max_workers = MaxWorkers,
             idle_timeout_minutes = IdleTimeoutMinutes,
+            sync_interval_minutes = ModelSyncIntervalMinutes,
+            catalog_source = _catalogSource,
+            catalog_version = _catalogVersion,
             model_count = IsActive ? _cachedModels.Count : 0,
             last_model_refresh_utc = _lastModelRefreshUtc == DateTimeOffset.MinValue ? null : _lastModelRefreshUtc.ToString("o"),
+            last_sync_error = _lastSyncError,
+            recent_changes = lastDiff == null ? null : new
+            {
+                added = lastDiff.Added,
+                removed = lastDiff.Removed,
+                synced_at_utc = lastDiff.SyncedAtUtc.ToString("o"),
+                reason = lastDiff.Reason
+            },
             active_workers = workers.Count,
             workers = workers.Select(w => new
             {
@@ -347,7 +685,8 @@ public sealed class AgyCliSubsystem : IDisposable
         string? effort,
         string? workspaceDir,
         bool? adminOnly,
-        int? maxWorkers)
+        int? maxWorkers,
+        int? syncIntervalMinutes = null)
     {
         bool recycleNeeded = false;
 
@@ -392,12 +731,12 @@ public sealed class AgyCliSubsystem : IDisposable
 
         if (adminOnly.HasValue) AdminOnly = adminOnly.Value;
         if (maxWorkers.HasValue) MaxWorkers = Math.Clamp(maxWorkers.Value, 1, 16);
+        if (syncIntervalMinutes.HasValue) ModelSyncIntervalMinutes = Math.Clamp(syncIntervalMinutes.Value, 5, 1440);
 
         if (enabled.HasValue)
         {
             if (enabled.Value && !IsDetected)
             {
-                // Re-probe in case user just installed agy
                 BinaryPath = DetectAgyBinary(_config["AgySubsystem:BinaryPath"]);
                 IsDetected = !string.IsNullOrWhiteSpace(BinaryPath);
                 if (!IsDetected)
@@ -405,13 +744,13 @@ public sealed class AgyCliSubsystem : IDisposable
             }
             Enabled = enabled.Value;
             if (!Enabled) recycleNeeded = true;
-            else _ = Task.Run(() => RefreshModelsAsync(CancellationToken.None));
+            else _ = Task.Run(() => RefreshModelsAsync("enabled", CancellationToken.None));
         }
 
         if (recycleNeeded) RecycleAllWorkers();
         PersistSettingsToConfigJson();
 
-        return (true, $"AGY Subsystem updated (active={IsActive}, mode={PermissionMode}, effort={DefaultEffort}, admin_only={AdminOnly}).");
+        return (true, $"AGY Subsystem updated (active={IsActive}, mode={PermissionMode}, effort={DefaultEffort}, auto_sync={ModelSyncIntervalMinutes}m, admin_only={AdminOnly}).");
     }
 
     private void PersistSettingsToConfigJson()
@@ -439,7 +778,8 @@ public sealed class AgyCliSubsystem : IDisposable
                 ["WorkspaceDir"] = WorkspaceDir,
                 ["AdminOnly"] = AdminOnly,
                 ["MaxWorkers"] = MaxWorkers,
-                ["IdleTimeoutMinutes"] = IdleTimeoutMinutes
+                ["IdleTimeoutMinutes"] = IdleTimeoutMinutes,
+                ["ModelSyncIntervalMinutes"] = ModelSyncIntervalMinutes
             };
 
             File.WriteAllText(cfgPath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
@@ -466,9 +806,11 @@ public sealed class AgyCliSubsystem : IDisposable
         return count;
     }
 
-    private void SweepIdleWorkers()
+    private void OnMaintenanceTick()
     {
         if (_disposed) return;
+
+        // 1. Evict idle/closed workers
         var maxIdleSeconds = IdleTimeoutMinutes * 60.0;
         foreach (var kv in _workers.ToArray())
         {
@@ -481,6 +823,49 @@ public sealed class AgyCliSubsystem : IDisposable
                     Console.WriteLine($"[agy-subsystem] Evicted idle/closed worker '{kv.Key}' (PID {removed.Pid}).");
                 }
             }
+        }
+
+        if (!IsActive) return;
+
+        // 2. Check if agy binary or settings.json was updated (e.g., `agy update` ran!)
+        string? syncReason = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(BinaryPath) && File.Exists(BinaryPath))
+            {
+                var binWrite = File.GetLastWriteTimeUtc(BinaryPath);
+                if (binWrite != _lastKnownBinaryWriteUtc && _lastKnownBinaryWriteUtc != DateTime.MinValue)
+                    syncReason = "binary_updated";
+            }
+        }
+        catch { }
+
+        if (syncReason == null)
+        {
+            try
+            {
+                var settingsPath = GetAgySettingsFilePath();
+                if (!string.IsNullOrWhiteSpace(settingsPath) && File.Exists(settingsPath))
+                {
+                    var stWrite = File.GetLastWriteTimeUtc(settingsPath);
+                    if (stWrite != _lastKnownSettingsWriteUtc && _lastKnownSettingsWriteUtc != DateTime.MinValue)
+                        syncReason = "settings_updated";
+                }
+            }
+            catch { }
+        }
+
+        // 3. Periodic auto-sync check (every ModelSyncIntervalMinutes)
+        if (syncReason == null &&
+            (DateTimeOffset.UtcNow - _lastModelRefreshUtc) >= TimeSpan.FromMinutes(ModelSyncIntervalMinutes))
+        {
+            syncReason = "scheduled_sync";
+        }
+
+        if (syncReason != null)
+        {
+            var r = syncReason;
+            _ = Task.Run(() => RefreshModelsAsync(r, CancellationToken.None));
         }
     }
 
@@ -515,8 +900,8 @@ public sealed class AgyCliSubsystem : IDisposable
 
     /// <summary>
     /// Streams a chat turn through a warm persistent agy worker bound to (conversationKey, model).
-    /// On the first turn for a worker, injects Haven's companion soul & any prior conversation history.
-    /// On subsequent turns, sends just the new user turn so agy retains native context + subagents + MCP tools.
+    /// Automatically handles discontinued models (routes to closest living successor + emits warning)
+    /// and triggers self-healing catalog re-sync if agy reports a model-not-found / deprecated error.
     /// </summary>
     public async IAsyncEnumerable<AgyStreamEvent> StreamTurnAsync(
         string? conversationKey,
@@ -527,9 +912,11 @@ public sealed class AgyCliSubsystem : IDisposable
         if (!IsActive || string.IsNullOrWhiteSpace(BinaryPath))
             throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
 
-        var model = StripPrefix(rawModel).Trim();
-        if (string.IsNullOrEmpty(model))
-            model = _cachedModels.FirstOrDefault()?.Id ?? "gemini-4-carbon-medium";
+        var (model, discontinuedNotice) = ResolveModelWithFallback(rawModel);
+        if (!string.IsNullOrEmpty(discontinuedNotice))
+        {
+            yield return new AgyStreamEvent("warning", discontinuedNotice);
+        }
 
         var isPersistent = !string.IsNullOrWhiteSpace(conversationKey);
         var workerKey = isPersistent
@@ -570,6 +957,11 @@ public sealed class AgyCliSubsystem : IDisposable
         {
             await foreach (var evt in worker.ExecuteTurnAsync(prompt, ct).WithCancellation(ct))
             {
+                if (evt.Kind == "error" && DiscontinuedErrorRegex.IsMatch(evt.Text))
+                {
+                    // Self-heal: trigger background catalog refresh so discontinued model gets pruned immediately!
+                    _ = Task.Run(() => RefreshModelsAsync("model_error_self_heal", CancellationToken.None));
+                }
                 yield return evt;
             }
         }
@@ -605,7 +997,6 @@ public sealed class AgyCliSubsystem : IDisposable
             sb.AppendLine();
         }
 
-        // Include prior turns if user switched mid-conversation from local haven-cpp -> agy
         var prior = messages
             .Where(m => !ReferenceEquals(m, lastUser) &&
                         (m.Role.Equals("user", StringComparison.OrdinalIgnoreCase) ||
@@ -633,7 +1024,7 @@ public sealed class AgyCliSubsystem : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _sweepTimer.Dispose();
+        _maintenanceTimer.Dispose();
         RecycleAllWorkers();
         _refreshLock.Dispose();
     }
@@ -717,6 +1108,7 @@ internal sealed class AgyResidentWorker : IDisposable
     private int _turnCount;
 
     public int Pid { get; private set; }
+    public string Model => _model;
     public string? AgyConversationId { get; private set; }
     public bool IsClosed => _isClosed || (_proc?.HasExited ?? true);
     public bool IsBusy => _isBusy;
@@ -846,10 +1238,7 @@ internal sealed class AgyResidentWorker : IDisposable
 
                     HandleTurnJson(evType, root);
                 }
-                catch
-                {
-                    // Ignore non-JSON stdout diagnostic lines
-                }
+                catch { }
             }
         }
         catch { }
@@ -893,7 +1282,6 @@ internal sealed class AgyResidentWorker : IDisposable
 
             if (evType == "step_update" && root.TryGetProperty("step_update", out var upd) && upd.ValueKind == JsonValueKind.Object)
             {
-                // Surface live AGY tool calls to Web UI & Haven AI Studio (Android)
                 string? toolName = null;
                 string? toolArgs = null;
                 if (upd.TryGetProperty("tool_name", out var tn) && tn.ValueKind == JsonValueKind.String)
@@ -994,7 +1382,6 @@ internal sealed class AgyResidentWorker : IDisposable
         _isBusy = true;
         try
         {
-            // Wait for agy init handshake (up to 30s)
             using (var initTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 initTimeout.CancelAfter(TimeSpan.FromSeconds(30));

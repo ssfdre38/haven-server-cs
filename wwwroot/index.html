@@ -1069,6 +1069,16 @@ function connectWebSocket() {
     } else if (msg.type === 'conversation_id') {
       activeConvId = msg.content;
       renderConvList();
+    } else if (msg.type === 'warning') {
+      if (msg.content) toast(msg.content, 'info');
+    } else if (msg.type === 'models_updated') {
+      const added = Array.isArray(msg.added) ? msg.added.length : 0;
+      const removed = Array.isArray(msg.removed) ? msg.removed.length : 0;
+      if (typeof loadModels === 'function') loadModels();
+      const parts = [];
+      if (added > 0) parts.push(`+${added} new`);
+      if (removed > 0) parts.push(`-${removed} discontinued`);
+      if (parts.length) toast(`⚡ AGY models synced (${parts.join(', ')})`, 'success');
     }
   };
 }

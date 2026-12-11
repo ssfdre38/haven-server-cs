@@ -37,7 +37,8 @@
     "WorkspaceDir": "",
     "AdminOnly": true,
     "MaxWorkers": 4,
-    "IdleTimeoutMinutes": 15
+    "IdleTimeoutMinutes": 15,
+    "ModelSyncIntervalMinutes": 30
   },
   "Mcp": {
     "Servers": []

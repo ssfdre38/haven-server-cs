@@ -376,6 +376,8 @@ select.form-input{cursor:pointer}
             <table class="kv-table" style="margin-bottom:12px;">
               <tr><td>Detected Binary</td><td id="agy-binary-path" class="mono txt-muted">—</td></tr>
               <tr><td>Warm Resident Workers</td><td id="agy-workers-summary" class="mono txt-muted">0 active</td></tr>
+              <tr><td>Catalog Auto-Sync</td><td id="agy-catalog-summary" class="mono txt-muted">—</td></tr>
+              <tr id="agy-changes-row" style="display:none;"><td>Latest Model Diff</td><td id="agy-changes-detail" class="mono txt-muted">—</td></tr>
             </table>
             <div class="form-row" style="gap:10px; flex-wrap:wrap; margin-bottom:10px;">
               <div class="form-group" style="min-width:160px;">
@@ -422,6 +424,10 @@ select.form-input{cursor:pointer}
               <div class="form-group" style="width:110px;">
                 <label class="form-label">Max Workers</label>
                 <input type="number" id="agy-max-workers" class="form-input" min="1" max="16" value="4">
+              </div>
+              <div class="form-group" style="width:130px;">
+                <label class="form-label">Auto-Sync (min)</label>
+                <input type="number" id="agy-sync-min" class="form-input" min="5" max="1440" value="30">
               </div>
               <div class="form-group">
                 <button class="btn btn-primary" onclick="saveAgyConfig()">Save &amp; Apply</button>
@@ -1626,12 +1632,31 @@ async function loadHavenStackStatus() {
         document.getElementById('agy-binary-path').textContent = agy.binary_path || '—';
         document.getElementById('agy-workers-summary').textContent =
           `${agy.active_workers ?? 0} warm / ${agy.max_workers ?? 4} max · ${agy.model_count ?? 0} models available`;
+        const syncTime = agy.last_model_refresh_utc ? new Date(agy.last_model_refresh_utc).toLocaleTimeString() : 'pending';
+        document.getElementById('agy-catalog-summary').textContent =
+          `${agy.catalog_source || 'live'} (v${agy.catalog_version || '—'}) · every ${agy.sync_interval_minutes ?? 30}m + binary watch · last: ${syncTime}` +
+          (agy.last_sync_error ? ` · ⚠ ${agy.last_sync_error}` : '');
+        const rc = agy.recent_changes;
+        const chRow = document.getElementById('agy-changes-row');
+        const chDet = document.getElementById('agy-changes-detail');
+        if (chRow && chDet) {
+          if (rc && ((rc.added && rc.added.length) || (rc.removed && rc.removed.length))) {
+            chRow.style.display = '';
+            const bits = [];
+            if (rc.added?.length) bits.push(`+${rc.added.length} added (${rc.added.slice(0, 4).join(', ')}${rc.added.length > 4 ? '…' : ''})`);
+            if (rc.removed?.length) bits.push(`-${rc.removed.length} discontinued (${rc.removed.slice(0, 4).join(', ')}${rc.removed.length > 4 ? '…' : ''})`);
+            chDet.textContent = `${bits.join(' · ')} [${rc.reason || 'sync'}]`;
+          } else {
+            chRow.style.display = 'none';
+          }
+        }
         document.getElementById('agy-enabled').value = agy.enabled ? 'true' : 'false';
         document.getElementById('agy-perm-mode').value = agy.permission_mode || 'sandbox';
         document.getElementById('agy-effort').value = agy.effort || 'default';
         document.getElementById('agy-admin-only').value = agy.admin_only === false ? 'false' : 'true';
         document.getElementById('agy-workspace').value = agy.workspace_dir || '';
         document.getElementById('agy-max-workers').value = agy.max_workers ?? 4;
+        document.getElementById('agy-sync-min').value = agy.sync_interval_minutes ?? 30;
       }
     }
   } catch (err) {
@@ -1647,7 +1672,8 @@ async function saveAgyConfig() {
       effort: document.getElementById('agy-effort').value,
       admin_only: document.getElementById('agy-admin-only').value === 'true',
       workspace_dir: document.getElementById('agy-workspace').value.trim(),
-      max_workers: parseInt(document.getElementById('agy-max-workers').value || '4', 10)
+      max_workers: parseInt(document.getElementById('agy-max-workers').value || '4', 10),
+      sync_interval_minutes: parseInt(document.getElementById('agy-sync-min').value || '30', 10)
     };
     const resp = await fetch('/api/agy/config', {
       method: 'PUT',

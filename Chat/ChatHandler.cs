@@ -36,6 +36,7 @@ public class ChatHandler
     private readonly HavenDiffusionService? _diffusion;
     private readonly HavenHmbService? _hmb;
     private readonly AgyCliSubsystem? _agy;
+    private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _activeSockets = new();
 
     public ChatHandler(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp, IMemoryCache convCache,
@@ -55,6 +56,31 @@ public class ChatHandler
         _diffusion = diffusion;
         _hmb = hmb;
         _agy = agy;
+
+        if (_agy != null)
+        {
+            _agy.CatalogChanged += diff => _ = BroadcastAsync(new
+            {
+                type = "models_updated",
+                source = "agy_cli",
+                added = diff.Added,
+                removed = diff.Removed,
+                catalog_version = diff.CatalogVersion,
+                total_models = diff.TotalModels,
+                reason = diff.Reason
+            });
+        }
+    }
+
+    private async Task BroadcastAsync(object payload)
+    {
+        foreach (var kv in _activeSockets.ToArray())
+        {
+            var ws = kv.Key;
+            if (ws.State != WebSocketState.Open) continue;
+            try { await SendJsonLocked(ws, kv.Value, payload, CancellationToken.None); }
+            catch { }
+        }
     }
 
     public async Task Handle(HttpContext context, WebSocket ws, int userId, string username, bool isAdmin = false, HashSet<string>? permissions = null)
@@ -65,17 +91,20 @@ public class ChatHandler
         // Permission helper — admins bypass all checks; deny-by-default when permissions unknown
         bool HasPerm(string perm) => isAdmin || (permissions?.Contains(perm) ?? false);
 
+        var sendLock = new SemaphoreSlim(1, 1);
+        _activeSockets[ws] = sendLock;
+
         try
         {
             // Gate: api_access — if user has no chat access, reject immediately
             if (!HasPerm(AshServer.Auth.Permissions.ApiAccess))
             {
-                await SendJson(ws, new { type = "error", content = "Your account does not have chat access. Contact an administrator." }, cts.Token);
+                await SendJsonLocked(ws, sendLock, new { type = "error", content = "Your account does not have chat access. Contact an administrator." }, cts.Token);
                 await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "forbidden", cts.Token);
                 return;
             }
 
-            await SendJson(ws, new { type = "auth_ok", user = username }, cts.Token);
+            await SendJsonLocked(ws, sendLock, new { type = "auth_ok", user = username }, cts.Token);
 
             var buf = new byte[64 * 1024];
             while (ws.State == WebSocketState.Open)
@@ -204,11 +233,15 @@ public class ChatHandler
                                 if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                                 {
                                     responseText += evt.Text;
-                                    await SendJson(ws, new { type = "token", content = evt.Text }, cts.Token);
+                                    await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Text }, cts.Token);
+                                }
+                                else if (evt.Kind == "warning" && !string.IsNullOrEmpty(evt.Text))
+                                {
+                                    await SendJsonLocked(ws, sendLock, new { type = "warning", content = evt.Text }, cts.Token);
                                 }
                                 else if (evt.Kind == "tool_call" && !string.IsNullOrEmpty(evt.ToolName))
                                 {
-                                    await SendJson(ws, new { type = "agent_tool_call", tool = $"agy:{evt.ToolName}", args = evt.ToolArgs ?? "", iteration = ++agyToolIter }, cts.Token);
+                                    await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = $"agy:{evt.ToolName}", args = evt.ToolArgs ?? "", iteration = ++agyToolIter }, cts.Token);
                                 }
                                 else if (evt.Kind == "error")
                                 {
@@ -282,6 +315,8 @@ public class ChatHandler
         catch (WebSocketException) { }
         finally
         {
+            _activeSockets.TryRemove(ws, out _);
+            sendLock.Dispose();
             if (ws.State == WebSocketState.Open)
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
         }
@@ -295,6 +330,19 @@ public class ChatHandler
             .TakeLast(MaxHistoryMessages)
             .ToList();
         _convCache.Set(conversationId, history, CacheTtl);
+    }
+
+    private static async Task SendJsonLocked(WebSocket ws, SemaphoreSlim sendLock, object data, CancellationToken ct = default)
+    {
+        await sendLock.WaitAsync(ct);
+        try
+        {
+            await SendJson(ws, data, ct);
+        }
+        finally
+        {
+            sendLock.Release();
+        }
     }
 
     internal static async Task SendJson(WebSocket ws, object data, CancellationToken ct = default)
