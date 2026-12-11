@@ -293,6 +293,21 @@ public class Program
         app.UseDefaultFiles();
         app.UseStaticFiles();
         app.UseAuthentication();
+        app.Use(async (ctx, next) =>
+        {
+            if (!builder.Configuration.GetValue("RequireAuth", true) &&
+                !(ctx.User?.Identity?.IsAuthenticated ?? false))
+            {
+                var claims = new[]
+                {
+                    new Claim(ClaimTypes.NameIdentifier, "1"),
+                    new Claim(ClaimTypes.Name, "local"),
+                    new Claim("is_admin", "true"),
+                };
+                ctx.User = new ClaimsPrincipal(new ClaimsIdentity(claims, "LocalNoAuth"));
+            }
+            await next();
+        });
         app.UseAuthorization();
         app.UseRateLimiter();
         app.MapControllers();

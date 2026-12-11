@@ -104,12 +104,23 @@ public class MobilePairingController : ControllerBase
     }
 
     [HttpPost("api/auth/mobile/pair/confirm")]
-    public async Task<IActionResult> ConfirmPairing([FromBody] MobilePairConfirmRequest req)
+    public async Task<IActionResult> ConfirmPairing([FromBody] JsonElement body)
     {
-        if (req == null || string.IsNullOrWhiteSpace(req.Code))
+        static string? Str(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+                if (el.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String)
+                    return v.GetString();
+            return null;
+        }
+
+        var rawCode = Str(body, "code", "Code");
+        var deviceName = Str(body, "device_name", "deviceName", "DeviceName") ?? "Android Device";
+        if (string.IsNullOrWhiteSpace(rawCode))
             return BadRequest(new { error = "Pairing code is required" });
 
-        var code = req.Code.Trim().ToUpper();
+        var code = rawCode.Trim().ToUpper();
 
         // 1. Consume code from store
         if (!_pairingSessions.TryRemove(code, out var session))
@@ -127,12 +138,13 @@ public class MobilePairingController : ControllerBase
         // 4. Issue a long-lived JWT token (365 days / 1 year)
         var token = GenerateLongLivedToken(user);
         
-        _log.LogInformation("Successfully paired mobile device for user '{Username}' (ID: {UserId})", user.Username, user.Id);
+        _log.LogInformation("Successfully paired mobile device '{Device}' for user '{Username}' (ID: {UserId})", deviceName, user.Username, user.Id);
 
         return Ok(new
         {
             ok = true,
             token = token,
+            device_name = deviceName,
             user = await _auth.ToInfoWithPerms(user)
         });
     }

@@ -74,6 +74,7 @@ Name: "diffusion"; Description: "Haven Diffusion Engine (haven-diff-server + hav
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add Haven Suite CLI tools (haven-server-cs, haven-cli, haven-diff-cli) to user PATH"; GroupDescription: "System Integration:"
+Name: "firewall"; Description: "Allow Haven AI Studio (Android) LAN access on TCP 18799 (Private networks)"; GroupDescription: "System Integration:"; Check: IsAdminInstallMode
 
 [Dirs]
 Name: "{app}"; Permissions: users-modify; Check: IsAdminInstallMode
@@ -124,6 +125,7 @@ Name: "{group}\Uninstall Haven AI Suite"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Haven AI Suite"; Filename: "{app}\Start_Haven_Suite.bat"; WorkingDir: "{app}"; IconFilename: "{app}\haven-suite.ico"; Tasks: desktopicon
 
 [Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Haven AI Suite (TCP 18799)"" dir=in action=allow protocol=TCP localport=18799 profile=private"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "{app}\Start_Haven_Suite.bat"; WorkingDir: "{app}"; Description: "Launch Haven AI Suite now (starts all installed engines & opens Web UI)"; Flags: nowait postinstall skipifsilent shellexec
 
 [Registry]

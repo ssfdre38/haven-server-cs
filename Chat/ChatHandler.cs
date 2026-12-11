@@ -116,10 +116,18 @@ public class ChatHandler
                         if (images.Count == 0) images = null;
                     }
 
-                    if (root.TryGetProperty("conversation_id", out var cid) && !string.IsNullOrEmpty(cid.GetString()))
+                    if (root.TryGetProperty("new_conversation", out var nc) && nc.ValueKind == JsonValueKind.True)
                     {
-                        var reqId = cid.GetString()!;
-                        if (reqId != conversationId)
+                        conversationId = null;
+                    }
+                    else if (root.TryGetProperty("conversation_id", out var cid))
+                    {
+                        var reqId = cid.ValueKind == JsonValueKind.String ? cid.GetString() : null;
+                        if (string.IsNullOrEmpty(reqId))
+                        {
+                            conversationId = null;
+                        }
+                        else if (reqId != conversationId)
                         {
                             var conv = await _db.GetConversation(reqId, userId);
                             if (conv != null)
