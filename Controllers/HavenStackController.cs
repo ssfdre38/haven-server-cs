@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Mvc;
 using AshServer.AI;
 using AshServer.Chat;
 using AshServer.Personality;
+using AshServer.Service;
 
 namespace AshServer.Controllers;
 
@@ -55,18 +56,24 @@ public class HavenStackController : ControllerBase
         _agy = agy;
     }
 
+    private static async Task<T> SafeProbeAsync<T>(Func<Task<T>> probe, T fallback)
+    {
+        try { return await probe(); }
+        catch { return fallback; }
+    }
+
     [AllowAnonymous]
     [HttpGet("stack/status")]
     public async Task<IActionResult> GetStackStatus(CancellationToken ct)
     {
-        var llmEngineTask = _profiler.ProbeHealthEngineAsync(_profiler.ActiveLlmUrl, ct);
-        var diffHealthTask = _diffusion.GetHealthAsync(ct);
-        var hmbStatsTask = _hmb.GetStatsAsync(ct);
-        var llmModelsTask = _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false);
-        var diffModelsTask = _diffusion.ListModelsAsync(ct);
-        var diffLorasTask = _diffusion.ListLorasAsync(ct);
+        var llmEngineTask = SafeProbeAsync(() => _profiler.ProbeHealthEngineAsync(_profiler.ActiveLlmUrl, ct), null);
+        var diffHealthTask = SafeProbeAsync(() => _diffusion.GetHealthAsync(ct), null);
+        var hmbStatsTask = SafeProbeAsync(() => _hmb.GetStatsAsync(ct), null);
+        var llmModelCountTask = SafeProbeAsync(async () => (await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false)).Count, 0);
+        var diffModelsTask = SafeProbeAsync(() => _diffusion.ListModelsAsync(ct), new List<string>());
+        var diffLorasTask = SafeProbeAsync(() => _diffusion.ListLorasAsync(ct), new List<string>());
 
-        await Task.WhenAll(llmEngineTask, diffHealthTask, hmbStatsTask, llmModelsTask, diffModelsTask, diffLorasTask);
+        await Task.WhenAll(llmEngineTask, diffHealthTask, hmbStatsTask, llmModelCountTask, diffModelsTask, diffLorasTask);
 
         var llmOnline = llmEngineTask.Result != null;
         var diffOnline = diffHealthTask.Result != null;
@@ -78,7 +85,7 @@ public class HavenStackController : ControllerBase
             control_plane = new
             {
                 name = "haven-server-cs",
-                version = "2.0.5",
+                version = UpdateManager.CurrentVersion,
                 runtime = ".NET 10"
             },
             llm = new
@@ -86,7 +93,7 @@ public class HavenStackController : ControllerBase
                 online = llmOnline,
                 engine = llmEngineTask.Result ?? _profiler.ActiveLlmEngine,
                 url = _profiler.ActiveLlmUrl,
-                model_count = llmModelsTask.Result.Count
+                model_count = llmModelCountTask.Result
             },
             diffusion = new
             {

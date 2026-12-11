@@ -331,7 +331,7 @@ select.form-input{cursor:pointer}
             <span>⬡ Haven Sovereign Full-Stack Engines</span>
             <div style="display:flex; gap:8px;">
               <button class="btn btn-primary btn-sm" onclick="switchTab('model-hub')">📦 Download Models</button>
-              <button class="btn btn-sm" onclick="loadHavenStackStatus()">↺ Refresh Stack</button>
+              <button class="btn btn-sm" onclick="loadHavenStackStatus(true)">↺ Refresh Stack</button>
             </div>
           </div>
           <table class="kv-table">
@@ -359,7 +359,10 @@ select.form-input{cursor:pointer}
         </div>
         <div class="card" id="agy-subsystem-card" style="margin-bottom:20px;">
           <div class="card-title" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <span>⚡ Antigravity CLI Subsystem (agy)</span>
+            <span style="display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span>⚡ Antigravity CLI Subsystem (agy)</span>
+              <span id="agy-card-badge" class="badge badge-muted">Checking…</span>
+            </span>
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
               <button class="btn btn-sm" onclick="refreshAgyModels()">⚡ Wake &amp; Sync</button>
               <button class="btn btn-sm" onclick="sleepAgySubsystem()">🌙 Sleep</button>
@@ -1839,7 +1842,7 @@ function formatDateTime(dateStr, fallback = '—') {
       if (d.require_auth && token === 'noauth') { window.location.href = '/'; return; }
     }
   } catch {}
-  loadStats(); loadBackends(); loadGoogleOAuthStatus(); loadUsers(); loadAnalytics(); loadPlugins(); loadMcp(); loadConfigToMenu(); loadRoles(); loadAllIdentities(); loadChannels(); loadChatProviders(); loadMeshNetworkStatus(); checkPublicExposure();
+  loadAgyStatus(true); loadHavenStackStatus(true); loadStats(); loadBackends(); loadGoogleOAuthStatus(); loadUsers(); loadAnalytics(); loadPlugins(); loadMcp(); loadConfigToMenu(); loadRoles(); loadAllIdentities(); loadChannels(); loadChatProviders(); loadMeshNetworkStatus(); checkPublicExposure();
   const raw = token !== 'noauth' ? token.split('.')[1] : null;
   if (raw) {
     try {
@@ -1862,6 +1865,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     document.getElementById(tab).classList.add('active');
     document.getElementById('page-title').textContent = btn.dataset.title || tab;
     document.getElementById('page-sub').textContent   = btn.dataset.sub  || '';
+    if (tab === 'overview') { loadAgyStatus(false); loadHavenStackStatus(false); }
     if (tab === 'audit') loadAudit();
     if (tab === 'updates') checkUpdates();
     if (tab === 'grid') loadGridNodes();
@@ -1890,95 +1894,148 @@ async function loadStats() {
     // Show setup banner when no model is detected
     const banner = document.getElementById('setup-banner');
     if (banner) banner.style.display = s.server?.model ? 'none' : '';
-    loadHavenStackStatus();
   } catch (err) { console.error('loadStats:', err); }
 }
 
-async function loadHavenStackStatus() {
-  const setBadge = (id, ok, text) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = text;
-    el.className = 'badge ' + (ok ? 'badge-success' : 'badge-muted');
-  };
-  try {
-    const resp = await fetch('/api/stack/status');
-    const st = await resp.json();
-    const llm = st.llm || {};
-    const diff = st.diffusion || {};
-    const hmb = st.hmb || {};
-    setBadge('stack-llm-badge', !!llm.online, llm.online ? 'ONLINE' : 'OFFLINE');
-    document.getElementById('stack-llm-detail').textContent = `${llm.engine || 'haven-cpp'} · ${llm.url || ''} · ${llm.model_count ?? 0} model(s)`;
-    setBadge('stack-diff-badge', !!diff.online, diff.online ? 'ONLINE' : 'OFFLINE');
-    document.getElementById('stack-diff-detail').textContent = `${diff.engine || 'haven-diffusion'} · ${diff.url || ''} · ${diff.model_count ?? 0} ckpt(s), ${diff.lora_count ?? 0} LoRA(s)`;
-    setBadge('stack-hmb-badge', !!hmb.online, hmb.online ? 'ONLINE' : 'OFFLINE');
-    const hs = hmb.stats || {};
-    document.getElementById('stack-hmb-detail').textContent = hmb.online
-      ? `${hs.total_memories ?? 0} anchor(s) · ${hs.binary_hmb_bytes ?? 0} bytes (.hmb)`
-      : 'Standby — waiting for haven-cpp vault';
+let _agyPollTimer = null;
+let _agyFastPollCount = 0;
+let _agyFormInitialized = false;
 
-    const agy = st.agy || {};
-    const agyState = agy.lifecycle_state || (agy.active ? 'awake' : (agy.detected ? 'paused' : 'dormant'));
-    const agyAuth = agy.auth_state || 'unknown';
-    const agyBadgeText = !agy.detected ? 'DORMANT'
-      : !agy.active ? 'PAUSED'
-      : agyAuth === 'unauthenticated' ? 'SIGN IN'
-      : agyState === 'sleeping' ? 'SLEEPING'
-      : agyState === 'checking' ? 'CHECKING'
-      : 'AWAKE';
-    setBadge('stack-agy-badge', agy.active && agyAuth !== 'unauthenticated' && agyState === 'awake', agyBadgeText);
-    document.getElementById('stack-agy-detail').textContent = agy.detected
-      ? (agyAuth === 'unauthenticated'
-        ? `Not signed in — run 'agy login' on host · ${agyState}`
-        : `${agy.model_count ?? 0} model(s) (${agy.raw_model_count ?? agy.model_count ?? 0} variants) · ${agyState} · ${agy.active_workers ?? 0} warm worker(s)`)
+function isOverviewTabActive() {
+  const ov = document.getElementById('overview');
+  return !!ov && ov.classList.contains('active');
+}
+
+function setStatusBadge(id, variant, text) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  const cls = variant === 'success' ? 'badge-success'
+    : variant === 'warn' ? 'badge-warn'
+    : variant === 'accent' ? 'badge-accent'
+    : 'badge-muted';
+  el.className = 'badge ' + cls;
+}
+
+function renderAgyStatus(agy, syncFormInputs = false) {
+  if (!agy || typeof agy !== 'object') return;
+  const agyState = agy.lifecycle_state || (agy.active ? 'awake' : (agy.detected ? 'paused' : 'dormant'));
+  const agyAuth = agy.auth_state || 'unknown';
+  const busyWorkers = agy.busy_workers ?? 0;
+  const activeWorkers = agy.active_workers ?? 0;
+  const isChecking = !!agy.checking || agyState === 'checking';
+
+  let badgeVariant = 'muted';
+  let badgeText = 'DORMANT';
+  if (!agy.detected) {
+    badgeVariant = 'muted';
+    badgeText = 'DORMANT';
+  } else if (!agy.active) {
+    badgeVariant = 'muted';
+    badgeText = 'PAUSED';
+  } else if (agyAuth === 'unauthenticated') {
+    badgeVariant = 'warn';
+    badgeText = 'SIGN IN';
+  } else if (agyState === 'checking') {
+    badgeVariant = 'warn';
+    badgeText = 'CHECKING…';
+  } else if (agyAuth === 'error' && !(agy.model_count > 0)) {
+    badgeVariant = 'warn';
+    badgeText = 'PROBE ERROR';
+  } else if (busyWorkers > 0) {
+    badgeVariant = 'success';
+    badgeText = `ACTIVE · BUSY (${busyWorkers})`;
+  } else if (agyState === 'awake') {
+    badgeVariant = 'success';
+    badgeText = isChecking ? 'ACTIVE · SYNCING' : 'ACTIVE · AWAKE';
+  } else if (agyState === 'sleeping') {
+    badgeVariant = 'success';
+    badgeText = 'ACTIVE · STANDBY';
+  } else {
+    badgeVariant = 'success';
+    badgeText = 'ACTIVE';
+  }
+
+  setStatusBadge('stack-agy-badge', badgeVariant, badgeText);
+  setStatusBadge('agy-card-badge', badgeVariant, badgeText);
+
+  const detailEl = document.getElementById('stack-agy-detail');
+  if (detailEl) {
+    const stateLabel = agyState === 'sleeping' ? 'standby sleep' : (isChecking && agyState === 'awake' ? 'awake · syncing' : agyState);
+    const workerLabel = busyWorkers > 0
+      ? `${busyWorkers} busy / ${activeWorkers} warm worker(s)`
+      : `${activeWorkers} warm worker(s)`;
+    detailEl.textContent = agy.detected
+      ? (!agy.active
+        ? 'Paused in config — enable below to activate'
+        : agyAuth === 'unauthenticated'
+          ? `Not signed in — run 'agy login' on host · ${stateLabel}`
+          : `${agy.model_count ?? 0} model(s) (${agy.raw_model_count ?? agy.model_count ?? 0} variants) · ${stateLabel} · ${workerLabel}`)
       : 'Not detected (install agy CLI to auto-activate)';
+  }
 
-    const nd = document.getElementById('agy-not-detected');
-    const ctrls = document.getElementById('agy-controls');
-    if (nd && ctrls) {
-      nd.style.display = agy.detected ? 'none' : 'block';
-      ctrls.style.display = agy.detected ? 'block' : 'none';
-      if (agy.detected) {
-        document.getElementById('agy-binary-path').textContent = agy.binary_path || '—';
-        const lcEl = document.getElementById('agy-lifecycle-summary');
-        if (lcEl) {
-          if (agyState === 'sleeping') {
-            const sleptAt = agy.last_sleep_utc ? new Date(agy.last_sleep_utc).toLocaleTimeString() : 'boot';
-            lcEl.textContent = `🌙 Sleeping (since ${sleptAt} · zero background polling · wakes on UI/backend activity)`;
-          } else if (agyState === 'awake') {
-            lcEl.textContent = `⚡ Awake (trigger: ${agy.last_wake_reason || 'active'} · auto-sleeps after ${agy.idle_timeout_minutes ?? 15}m idle)`;
-          } else if (agyState === 'checking') {
-            lcEl.textContent = '↻ Checking login auth & model catalog…';
-          } else {
-            lcEl.textContent = agyState.toUpperCase();
-          }
+  const nd = document.getElementById('agy-not-detected');
+  const ctrls = document.getElementById('agy-controls');
+  if (nd && ctrls) {
+    nd.style.display = agy.detected ? 'none' : 'block';
+    ctrls.style.display = agy.detected ? 'block' : 'none';
+    if (agy.detected) {
+      const binEl = document.getElementById('agy-binary-path');
+      if (binEl) binEl.textContent = agy.binary_path || '—';
+      const lcEl = document.getElementById('agy-lifecycle-summary');
+      if (lcEl) {
+        if (!agy.active) {
+          lcEl.textContent = '⏸ Paused (disabled in config — set Subsystem Enabled to Active to hook)';
+        } else if (agyState === 'sleeping') {
+          const sleptAt = agy.last_sleep_utc ? new Date(agy.last_sleep_utc).toLocaleTimeString() : 'boot';
+          lcEl.textContent = `✅ Active · Standby Sleep (since ${sleptAt} · zero background polling · wakes on UI/backend activity)`;
+        } else if (agyState === 'awake') {
+          const busyNote = busyWorkers > 0 ? ` · ${busyWorkers} turn(s) running` : '';
+          const syncNote = isChecking ? ' · syncing catalog…' : '';
+          lcEl.textContent = `⚡ Active · Awake (trigger: ${agy.last_wake_reason || 'active'}${busyNote}${syncNote} · auto-sleeps after ${agy.idle_timeout_minutes ?? 15}m idle)`;
+        } else if (agyState === 'checking') {
+          lcEl.textContent = '↻ Checking login auth & model catalog… (auto-updating)';
+        } else {
+          lcEl.textContent = agyState.toUpperCase();
         }
-        const authEl = document.getElementById('agy-auth-summary');
-        if (authEl) {
-          const authTime = agy.last_auth_check_utc ? new Date(agy.last_auth_check_utc).toLocaleTimeString() : 'pending';
-          const icon = agyAuth === 'authenticated' ? '✅' : (agyAuth === 'unauthenticated' ? '⚠' : 'ℹ');
-          authEl.textContent = `${icon} ${agy.auth_message || agyAuth} · checked: ${authTime}`;
-        }
-        document.getElementById('agy-workers-summary').textContent =
-          `${agy.active_workers ?? 0} warm / ${agy.max_workers ?? 4} max · ${agy.model_count ?? 0} models available`;
+      }
+      const authEl = document.getElementById('agy-auth-summary');
+      if (authEl) {
+        const authTime = agy.last_auth_check_utc ? new Date(agy.last_auth_check_utc).toLocaleTimeString() : 'pending';
+        const icon = agyAuth === 'authenticated' ? '✅' : (agyAuth === 'unauthenticated' ? '⚠' : 'ℹ');
+        authEl.textContent = `${icon} ${agy.auth_message || agyAuth} · checked: ${authTime}`;
+      }
+      const workersEl = document.getElementById('agy-workers-summary');
+      if (workersEl) {
+        workersEl.textContent = `${activeWorkers} warm (${busyWorkers} busy) / ${agy.max_workers ?? 4} max · ${agy.model_count ?? 0} models available`;
+      }
+      const catEl = document.getElementById('agy-catalog-summary');
+      if (catEl) {
         const syncTime = agy.last_model_refresh_utc ? new Date(agy.last_model_refresh_utc).toLocaleTimeString() : 'pending';
-        document.getElementById('agy-catalog-summary').textContent =
+        catEl.textContent =
           `${agy.catalog_source || 'live'} (v${agy.catalog_version || '—'}) · on-demand wake TTL ${agy.sync_interval_minutes ?? 30}m + binary watch · last: ${syncTime}` +
           (agy.last_sync_error ? ` · ⚠ ${agy.last_sync_error}` : '');
-        const rc = agy.recent_changes;
-        const chRow = document.getElementById('agy-changes-row');
-        const chDet = document.getElementById('agy-changes-detail');
-        if (chRow && chDet) {
-          if (rc && ((rc.added && rc.added.length) || (rc.removed && rc.removed.length))) {
-            chRow.style.display = '';
-            const bits = [];
-            if (rc.added?.length) bits.push(`+${rc.added.length} added (${rc.added.slice(0, 4).join(', ')}${rc.added.length > 4 ? '…' : ''})`);
-            if (rc.removed?.length) bits.push(`-${rc.removed.length} discontinued (${rc.removed.slice(0, 4).join(', ')}${rc.removed.length > 4 ? '…' : ''})`);
-            chDet.textContent = `${bits.join(' · ')} [${rc.reason || 'sync'}]`;
-          } else {
-            chRow.style.display = 'none';
-          }
+      }
+      const rc = agy.recent_changes;
+      const chRow = document.getElementById('agy-changes-row');
+      const chDet = document.getElementById('agy-changes-detail');
+      if (chRow && chDet) {
+        if (rc && ((rc.added && rc.added.length) || (rc.removed && rc.removed.length))) {
+          chRow.style.display = '';
+          const bits = [];
+          if (rc.added?.length) bits.push(`+${rc.added.length} added (${rc.added.slice(0, 4).join(', ')}${rc.added.length > 4 ? '…' : ''})`);
+          if (rc.removed?.length) bits.push(`-${rc.removed.length} discontinued (${rc.removed.slice(0, 4).join(', ')}${rc.removed.length > 4 ? '…' : ''})`);
+          chDet.textContent = `${bits.join(' · ')} [${rc.reason || 'sync'}]`;
+        } else {
+          chRow.style.display = 'none';
         }
+      }
+
+      const formIds = ['agy-enabled', 'agy-perm-mode', 'agy-effort', 'agy-admin-only', 'agy-workspace', 'agy-max-workers', 'agy-sync-min'];
+      const activeId = document.activeElement?.id || '';
+      const userEditingForm = formIds.includes(activeId);
+      if ((syncFormInputs || !_agyFormInitialized) && !userEditingForm) {
+        _agyFormInitialized = true;
         document.getElementById('agy-enabled').value = agy.enabled ? 'true' : 'false';
         document.getElementById('agy-perm-mode').value = agy.permission_mode || 'sandbox';
         document.getElementById('agy-effort').value = agy.effort || 'default';
@@ -1988,8 +2045,81 @@ async function loadHavenStackStatus() {
         document.getElementById('agy-sync-min').value = agy.sync_interval_minutes ?? 30;
       }
     }
+  }
+
+  scheduleAgyStatusPoll(isChecking);
+}
+
+function scheduleAgyStatusPoll(isChecking) {
+  if (_agyPollTimer) { clearTimeout(_agyPollTimer); _agyPollTimer = null; }
+  if (document.visibilityState === 'hidden') return;
+  if (isChecking && _agyFastPollCount < 35) {
+    _agyFastPollCount++;
+    _agyPollTimer = setTimeout(() => loadAgyStatus(false), 1200);
+    return;
+  }
+  _agyFastPollCount = 0;
+  if (isOverviewTabActive()) {
+    // Pure in-memory GET /api/agy/status read — never wakes AGY from sleep
+    _agyPollTimer = setTimeout(() => loadAgyStatus(false), 10000);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && isOverviewTabActive()) {
+    loadAgyStatus(false);
+  } else if (document.visibilityState === 'hidden' && _agyPollTimer) {
+    clearTimeout(_agyPollTimer);
+    _agyPollTimer = null;
+  }
+});
+
+async function loadAgyStatus(syncFormInputs = false) {
+  try {
+    const resp = await fetch('/api/agy/status', { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const agy = await resp.json();
+    renderAgyStatus(agy, syncFormInputs);
+  } catch (err) {
+    console.error('loadAgyStatus:', err);
+    setStatusBadge('stack-agy-badge', 'warn', 'UNREACHABLE');
+    setStatusBadge('agy-card-badge', 'warn', 'UNREACHABLE');
+    if (_agyPollTimer) clearTimeout(_agyPollTimer);
+    if (document.visibilityState !== 'hidden' && isOverviewTabActive()) {
+      _agyPollTimer = setTimeout(() => loadAgyStatus(false), 5000);
+    }
+  }
+}
+
+async function loadHavenStackStatus(syncFormInputs = false) {
+  try {
+    const resp = await fetch('/api/stack/status', { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const st = await resp.json();
+    const llm = st.llm || {};
+    const diff = st.diffusion || {};
+    const hmb = st.hmb || {};
+    setStatusBadge('stack-llm-badge', llm.online ? 'success' : 'muted', llm.online ? 'ONLINE' : 'OFFLINE');
+    document.getElementById('stack-llm-detail').textContent = `${llm.engine || 'haven-cpp'} · ${llm.url || ''} · ${llm.model_count ?? 0} model(s)`;
+    setStatusBadge('stack-diff-badge', diff.online ? 'success' : 'muted', diff.online ? 'ONLINE' : 'OFFLINE');
+    document.getElementById('stack-diff-detail').textContent = `${diff.engine || 'haven-diffusion'} · ${diff.url || ''} · ${diff.model_count ?? 0} ckpt(s), ${diff.lora_count ?? 0} LoRA(s)`;
+    setStatusBadge('stack-hmb-badge', hmb.online ? 'success' : 'muted', hmb.online ? 'ONLINE' : 'OFFLINE');
+    const hs = hmb.stats || {};
+    document.getElementById('stack-hmb-detail').textContent = hmb.online
+      ? `${hs.total_memories ?? 0} anchor(s) · ${hs.binary_hmb_bytes ?? 0} bytes (.hmb)`
+      : 'Standby — waiting for haven-cpp vault';
+
+    if (st.agy) {
+      renderAgyStatus(st.agy, syncFormInputs);
+    } else {
+      loadAgyStatus(syncFormInputs);
+    }
   } catch (err) {
     console.error('loadHavenStackStatus:', err);
+    setStatusBadge('stack-llm-badge', 'warn', 'RETRY');
+    setStatusBadge('stack-diff-badge', 'warn', 'RETRY');
+    setStatusBadge('stack-hmb-badge', 'warn', 'RETRY');
+    loadAgyStatus(syncFormInputs);
   }
 }
 
@@ -2012,7 +2142,8 @@ async function saveAgyConfig() {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     toast(data.message || 'AGY Subsystem updated!');
-    loadHavenStackStatus();
+    if (data.status) renderAgyStatus(data.status, true);
+    else loadAgyStatus(true);
   } catch (err) {
     toast('AGY update failed: ' + err.message, 'error');
   }
@@ -2020,6 +2151,8 @@ async function saveAgyConfig() {
 
 async function refreshAgyModels() {
   try {
+    setStatusBadge('stack-agy-badge', 'warn', 'CHECKING…');
+    setStatusBadge('agy-card-badge', 'warn', 'CHECKING…');
     toast('Waking AGY subsystem — checking login auth & models…');
     const resp = await fetch('/api/agy/refresh-models', {
       method: 'POST',
@@ -2030,10 +2163,12 @@ async function refreshAgyModels() {
     const authState = data.status?.auth_state || 'unknown';
     toast(authState === 'unauthenticated'
       ? "AGY CLI not signed in — run 'agy login' on host."
-      : `AGY awake · ${data.count} model(s) synced!`, authState === 'unauthenticated' ? 'warn' : undefined);
-    loadHavenStackStatus();
+      : `AGY active & awake · ${data.count} model(s) synced!`, authState === 'unauthenticated' ? 'warn' : undefined);
+    if (data.status) renderAgyStatus(data.status, true);
+    else loadAgyStatus(true);
   } catch (err) {
     toast('Wake & sync failed: ' + err.message, 'error');
+    loadAgyStatus(false);
   }
 }
 
@@ -2046,9 +2181,10 @@ async function sleepAgySubsystem() {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     toast(data.sleeping
-      ? `AGY subsystem is now sleeping (${data.recycled} idle worker(s) recycled).`
+      ? `AGY subsystem is now in standby sleep (${data.recycled} idle worker(s) recycled).`
       : `Recycled ${data.recycled} idle worker(s); ${data.busy} busy turn(s) still finishing.`);
-    loadHavenStackStatus();
+    if (data.status) renderAgyStatus(data.status, true);
+    else loadAgyStatus(true);
   } catch (err) {
     toast('Sleep failed: ' + err.message, 'error');
   }
@@ -2063,7 +2199,8 @@ async function recycleAgyWorkers() {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     toast(`Recycled ${data.recycled} warm AGY worker(s).`);
-    loadHavenStackStatus();
+    if (data.status) renderAgyStatus(data.status, true);
+    else loadAgyStatus(true);
   } catch (err) {
     toast('Recycle failed: ' + err.message, 'error');
   }
