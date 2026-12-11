@@ -861,6 +861,17 @@ public class BackendManager
             }
         }
 
+        // Prepend virtual Smart Auto-Router ("auto") whenever at least one local or AGY backend is available
+        if (results.Count > 0 || (_agy?.IsActive == true && _agy.CanServeModels))
+        {
+            results.Insert(0, new ModelDescriptor(
+                Id: SmartAutoRouter.AutoModelId,
+                Name: "🧭 Haven Auto (Local-First + Frontier)",
+                BackendId: SmartAutoRouter.VirtualBackendId,
+                BackendName: "Smart Router",
+                BackendType: "haven_auto"));
+        }
+
         return results;
     }
 

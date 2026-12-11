@@ -405,6 +405,9 @@
         <button class="icon-btn" onclick="openDiffusionStudio()" title="Open Haven Diffusion Image Studio" style="border-color:rgba(167,139,250,0.4);color:var(--accent);">
           🎨 Image Studio
         </button>
+        <button class="icon-btn" onclick="openMemoryVault()" title="Browse &amp; Save Shared 64-Bit HMB Companion Memories" style="border-color:rgba(52,211,153,0.45);color:#6ee7b7;">
+          🧠 Memory
+        </button>
         <div class="export-dropdown" id="export-dropdown" style="display:none">
           <button class="icon-btn" onclick="toggleExportMenu(event)" title="Export conversation">
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 1v8M4 6l3 3 3-3M2 10v2h10v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -453,18 +456,27 @@
           <button class="attach-btn" id="attach-btn" onclick="document.getElementById('file-input').click()" title="Attach file">
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M12.5 6.5l-6 6a3.5 3.5 0 01-4.95-4.95l6-6a2 2 0 012.83 2.83l-6 6a.5.5 0 01-.71-.71l5.3-5.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
+          <button class="attach-btn" id="voice-mic-btn" onclick="toggleVoiceInput()" title="Voice Input (Local Whisper STT / Browser Speech)" style="font-size:14px;">🎙️</button>
           <textarea class="input-field" id="input-field" placeholder="Message Haven…" rows="1" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
           <button class="send-btn" id="send-btn" onclick="sendMessage()" disabled>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 14L14 8 2 2v4.5l8 1.5-8 1.5V14z" fill="currentColor"/></svg>
           </button>
         </div>
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div class="input-hint">Press <kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> new line · Type <code>/imagine prompt</code> for Haven Diffusion</div>
-          <div class="agent-toggle">
-            <label for="agent-mode-toggle">
-              <input type="checkbox" id="agent-mode-toggle" onchange="onAgentModeChange()">
-              🔧 Agent mode
-            </label>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div class="input-hint">Press <kbd>Enter</kbd> to send · <code>/imagine</code> art · <code>/remind in 30m …</code> · <code>/think</code> frontier</div>
+          <div style="display:flex; align-items:center; gap:12px;">
+            <div class="agent-toggle">
+              <label for="voice-speak-toggle" title="Speak assistant replies aloud via local TTS">
+                <input type="checkbox" id="voice-speak-toggle" onchange="onVoiceSpeakToggle()">
+                🔊 Voice replies
+              </label>
+            </div>
+            <div class="agent-toggle">
+              <label for="agent-mode-toggle">
+                <input type="checkbox" id="agent-mode-toggle" onchange="onAgentModeChange()">
+                🔧 Agent mode
+              </label>
+            </div>
           </div>
         </div>
       </div>
@@ -575,6 +587,42 @@
         <div style="margin-top:10px;display:flex;gap:8px;justify-content:center;">
           <a id="diff-download-link" class="icon-btn" download="haven_gen.png">⬇ Download PNG</a>
           <button class="icon-btn" onclick="sendStudioImageToChat()">💬 Post to Chat</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Shared 64-Bit HMB Memory Vault Modal -->
+<div class="modal-overlay" id="memory-vault-modal" style="display:none" onclick="if(event.target===this)closeMemoryVault()">
+  <div class="modal" style="max-width:740px;width:95vw;max-height:88vh;display:flex;flex-direction:column;">
+    <div class="modal-header" style="padding-bottom:12px;border-bottom:1px solid var(--border);">
+      <div>
+        <span class="modal-title">🧠 Shared 64-Bit HMB Memory Vault</span>
+        <div id="hmb-vault-stats" style="font-size:12px;color:var(--text-muted);margin-top:2px;">Loading shared vault status…</div>
+      </div>
+      <button class="modal-close" onclick="closeMemoryVault()">×</button>
+    </div>
+    <div class="modal-body" style="gap:12px;overflow-y:auto;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <input class="form-input" id="hmb-search-input" style="flex:1;min-width:200px;" placeholder="Search shared memories across Web, Android, WhatsApp &amp; Discord…" onkeydown="if(event.key==='Enter')searchMemoryVault()">
+        <button class="save-btn" style="width:auto;padding:8px 14px;" onclick="searchMemoryVault()">🔍 Search</button>
+      </div>
+      <div id="hmb-results-list" style="display:flex;flex-direction:column;gap:8px;max-height:300px;overflow-y:auto;"></div>
+      <div style="border-top:1px solid var(--border);padding-top:12px;">
+        <div class="settings-label" style="margin-bottom:8px;">Commit New Permanent Memory Anchor</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <select id="hmb-new-cat" class="model-select" style="width:160px;">
+            <option value="EPISODIC">EPISODIC</option>
+            <option value="SEMANTIC">SEMANTIC</option>
+            <option value="CORE_IDENTITY">CORE_IDENTITY</option>
+            <option value="EMOTIONAL">EMOTIONAL</option>
+          </select>
+          <input class="form-input" id="hmb-new-concept" style="flex:1;min-width:180px;" placeholder="Anchor title (e.g. Favorite Stack)">
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <input class="form-input" id="hmb-new-content" style="flex:1;min-width:220px;" placeholder="Fact or preference to remember across every channel…">
+          <button class="save-btn" style="width:auto;padding:8px 14px;" onclick="commitNewMemory()">💾 Save Anchor</button>
         </div>
       </div>
     </div>
@@ -868,6 +916,199 @@ async function initApp() {
   const savedAgentMode = localStorage.getItem('ash_agent_mode') === 'true';
   const toggle = document.getElementById('agent-mode-toggle');
   if (toggle) toggle.checked = savedAgentMode;
+  const speakToggle = document.getElementById('voice-speak-toggle');
+  if (speakToggle) speakToggle.checked = localStorage.getItem('haven_voice_speak') === 'true';
+  detectVoiceCapabilities();
+}
+
+// ── Shared 64-Bit HMB Memory Vault Explorer ───────────────────────────────
+async function openMemoryVault() {
+  document.getElementById('memory-vault-modal').style.display = 'flex';
+  await refreshMemoryVaultStats();
+  await searchMemoryVault();
+}
+function closeMemoryVault() {
+  document.getElementById('memory-vault-modal').style.display = 'none';
+}
+async function refreshMemoryVaultStats() {
+  const el = document.getElementById('hmb-vault-stats');
+  try {
+    const res = await fetch('/api/hmb/stats');
+    if (!res.ok) throw new Error();
+    const s = await res.json();
+    el.textContent = `● Online · ${s.total_memories ?? 0} anchor(s) · ${s.binary_hmb_bytes ?? 0} bytes (.hmb) · auto-recalled across Web, Android, WhatsApp & Discord`;
+  } catch {
+    el.textContent = '○ 64-bit HMB vault offline (start haven-cpp on :11436 to enable shared memory)';
+  }
+}
+async function searchMemoryVault() {
+  const q = document.getElementById('hmb-search-input')?.value?.trim() || '';
+  const list = document.getElementById('hmb-results-list');
+  list.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:8px;">Searching 64-bit HMB vault…</div>';
+  try {
+    const res = await fetch('/api/hmb/search?q=' + encodeURIComponent(q || 'haven'), {
+      headers: token ? { Authorization: 'Bearer ' + token } : {}
+    });
+    if (!res.ok) throw new Error('HMB offline');
+    const data = await res.json();
+    const matches = data.matches || [];
+    if (!matches.length) {
+      list.innerHTML = '<div style="font-size:12.5px;color:var(--text-muted);padding:10px;border:1px dashed var(--border);border-radius:8px;">No matching anchors found. Try another keyword or commit a new memory below.</div>';
+      return;
+    }
+    list.innerHTML = matches.map(m => `
+      <div style="padding:10px 12px;background:var(--surface2);border:1px solid var(--border);border-radius:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+          <strong style="font-size:13px;">${escHtml(m.concept || 'Anchor')}</strong>
+          <span style="font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(167,139,250,0.18);color:#c4b5fd;">${escHtml(m.category || 'EPISODIC')}</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-muted);line-height:1.45;">${escHtml(m.content || '')}</div>
+      </div>
+    `).join('');
+  } catch (err) {
+    list.innerHTML = `<div style="font-size:12.5px;color:#fca5a5;padding:10px;">Could not query HMB vault: ${escHtml(err.message)}</div>`;
+  }
+}
+async function commitNewMemory() {
+  const category = document.getElementById('hmb-new-cat').value;
+  const concept = document.getElementById('hmb-new-concept').value.trim();
+  const content = document.getElementById('hmb-new-content').value.trim();
+  if (!content) { toast('Enter memory content to save', 'warn'); return; }
+  try {
+    const res = await fetch('/api/hmb/memories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ concept: concept || 'Companion Memory', content, category })
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    document.getElementById('hmb-new-concept').value = '';
+    document.getElementById('hmb-new-content').value = '';
+    toast('🧠 Committed anchor to shared 64-bit HMB vault!', 'success');
+    await refreshMemoryVaultStats();
+    await searchMemoryVault();
+  } catch (err) {
+    toast('Failed to save memory: ' + err.message, 'error');
+  }
+}
+
+// ── Local Voice Mode (STT <-> TTS) ────────────────────────────────────────
+let _voiceCaps = { stt_available: false, tts_available: false };
+let _mediaRecorder = null;
+let _voiceChunks = [];
+let _speechRec = null;
+let _isListening = false;
+
+async function detectVoiceCapabilities() {
+  try {
+    const res = await fetch('/api/voice/status');
+    if (res.ok) _voiceCaps = await res.json();
+  } catch {}
+}
+function onVoiceSpeakToggle() {
+  const checked = document.getElementById('voice-speak-toggle')?.checked || false;
+  localStorage.setItem('haven_voice_speak', checked);
+}
+async function toggleVoiceInput() {
+  const btn = document.getElementById('voice-mic-btn');
+  if (_isListening) {
+    _isListening = false;
+    btn.style.color = '';
+    btn.textContent = '🎙️';
+    if (_mediaRecorder && _mediaRecorder.state !== 'inactive') _mediaRecorder.stop();
+    if (_speechRec) { try { _speechRec.stop(); } catch {} _speechRec = null; }
+    return;
+  }
+
+  // Prefer local server Whisper STT if configured, else instant browser Web Speech API
+  if (_voiceCaps.stt_available && navigator.mediaDevices?.getUserMedia) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      _voiceChunks = [];
+      _mediaRecorder = new MediaRecorder(stream);
+      _mediaRecorder.ondataavailable = e => { if (e.data.size > 0) _voiceChunks.push(e.data); };
+      _mediaRecorder.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(_voiceChunks, { type: _mediaRecorder.mimeType || 'audio/webm' });
+        const form = new FormData();
+        form.append('file', blob, 'voice.webm');
+        toast('🎙️ Transcribing locally…', 'info');
+        try {
+          const res = await fetch('/api/voice/transcribe', {
+            method: 'POST',
+            headers: token ? { Authorization: 'Bearer ' + token } : {},
+            body: form
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          const field = document.getElementById('input-field');
+          field.value = (field.value ? field.value + ' ' : '') + data.text;
+          autoResize(field); updateSendBtn();
+          toast('🎙️ Transcribed!', 'success');
+        } catch (err) {
+          toast('Voice transcription failed: ' + err.message, 'error');
+        }
+      };
+      _mediaRecorder.start();
+      _isListening = true;
+      btn.textContent = '⏹️';
+      btn.style.color = '#f87171';
+      toast('🎙️ Recording — click ⏹️ when done', 'info');
+      return;
+    } catch (err) {
+      toast('Mic error: ' + err.message, 'error');
+      return;
+    }
+  }
+
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) {
+    toast('Install local whisper-cli or use Chrome/Edge for built-in voice dictation.', 'warn');
+    return;
+  }
+  _speechRec = new SpeechRec();
+  _speechRec.lang = navigator.language || 'en-US';
+  _speechRec.interimResults = false;
+  _speechRec.onresult = (ev) => {
+    const transcript = ev.results?.[0]?.[0]?.transcript || '';
+    if (transcript) {
+      const field = document.getElementById('input-field');
+      field.value = (field.value ? field.value + ' ' : '') + transcript;
+      autoResize(field); updateSendBtn();
+    }
+  };
+  _speechRec.onerror = (ev) => { toast('Voice recognition: ' + ev.error, 'warn'); };
+  _speechRec.onend = () => {
+    _isListening = false;
+    btn.textContent = '🎙️';
+    btn.style.color = '';
+  };
+  _speechRec.start();
+  _isListening = true;
+  btn.textContent = '⏹️';
+  btn.style.color = '#f87171';
+}
+async function speakAssistantReply(text) {
+  try {
+    if (_voiceCaps.tts_available) {
+      const res = await fetch('/api/voice/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+        body: JSON.stringify({ text, format: 'wav' })
+      });
+      if (res.ok) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audio.onended = () => URL.revokeObjectURL(url);
+        audio.play().catch(() => {});
+        return;
+      }
+    }
+    if ('speechSynthesis' in window) {
+      const utt = new SpeechSynthesisUtterance(text.replace(/[*`#_~]/g, '').slice(0, 600));
+      window.speechSynthesis.speak(utt);
+    }
+  } catch {}
 }
 
 function onAgentModeChange() {
@@ -1131,6 +1372,7 @@ function connectWebSocket() {
       }
       renderMarkdown(streamBubble, streamBuffer);
     } else if (msg.type === 'done') {
+      const finishedReply = streamBuffer;
       isStreaming = false;
       streamBuffer = '';
       streamBubble = null;
@@ -1138,6 +1380,9 @@ function connectWebSocket() {
       updateSendBtn();
       loadConversations();
       scrollBottom();
+      if (finishedReply && document.getElementById('voice-speak-toggle')?.checked) {
+        speakAssistantReply(finishedReply);
+      }
     } else if (msg.type === 'typing') {
       handleTyping(msg.content);
     } else if (msg.type === 'error') {
@@ -1150,6 +1395,20 @@ function connectWebSocket() {
       renderConvList();
     } else if (msg.type === 'warning') {
       if (msg.content) toast(msg.content, 'info');
+    } else if (msg.type === 'route_info') {
+      const lbl = document.getElementById('chat-model-label');
+      if (lbl && msg.engine) {
+        lbl.textContent = `🧭 Auto → ${msg.engine}`;
+      }
+    } else if (msg.type === 'reminder') {
+      const title = msg.title || '⏰ Haven Reminder';
+      const body = msg.content || '';
+      toast(`${title}: ${body}`, 'success');
+      appendMessage('assistant', `**${title}**\n\n${body}`, false, msg.image_base64 ? [msg.image_base64] : null);
+      scrollBottom();
+      if (document.getElementById('voice-speak-toggle')?.checked && body) {
+        speakAssistantReply(body);
+      }
     } else if (msg.type === 'models_updated') {
       const added = Array.isArray(msg.added) ? msg.added.length : 0;
       const removed = Array.isArray(msg.removed) ? msg.removed.length : 0;

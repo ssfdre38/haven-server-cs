@@ -1093,6 +1093,27 @@ select.form-input{cursor:pointer}
             </div>
           </div>
 
+          <div style="font-size:12px;font-weight:600;color:var(--accent);margin:10px 0 6px">In-Admin Personal WhatsApp QR Pairing (Zero Terminal — Managed Local Bridge)</div>
+          <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <div>
+                <span style="font-size:12.5px;font-weight:600;">Bridge State: </span>
+                <span id="cp-wa-bridge-state" class="badge badge-muted">STOPPED</span>
+                <span id="cp-wa-bridge-jid" class="mono txt-muted" style="font-size:11.5px;margin-left:8px;"></span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary btn-sm" onclick="startManagedWhatsAppBridge()">📱 Start &amp; Show QR</button>
+                <button type="button" class="btn btn-sm" onclick="stopManagedWhatsAppBridge()">⏹ Stop</button>
+                <button type="button" class="btn btn-sm btn-danger" onclick="logoutManagedWhatsAppBridge()">🔓 Unpair &amp; Reset</button>
+              </div>
+            </div>
+            <div id="cp-wa-qr-wrap" style="display:none;text-align:center;padding:12px 0;">
+              <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Scan in <strong>WhatsApp → Settings → Linked Devices → Link a Device</strong>:</div>
+              <img id="cp-wa-qr-img" alt="WhatsApp Pairing QR Code" style="width:240px;height:240px;border-radius:10px;background:#fff;padding:8px;">
+            </div>
+            <pre id="cp-wa-bridge-logs" class="mono txt-muted" style="display:none;max-height:110px;overflow:auto;font-size:11px;background:rgba(0,0,0,0.25);padding:8px;border-radius:6px;margin:6px 0 0;"></pre>
+          </div>
+
           <div class="form-row" style="margin-top:8px;align-items:flex-end">
             <div class="form-group">
               <label class="form-label">Send Test Message To (E.164 phone)</label>
@@ -3296,7 +3317,84 @@ async function loadChatProviders() {
     setTokenHint('cp-wa-bridge-secret', wa.bridge_secret);
     setTokenHint('cp-wa-bridge-apikey', wa.bridge_api_key);
     setTokenHint('cp-bot-secret', d.bot_link_secret);
+    pollManagedWhatsAppBridge(false);
   } catch (err) { console.error('loadChatProviders:', err); }
+}
+
+let _waBridgePollTimer = null;
+async function pollManagedWhatsAppBridge(keepPolling = false) {
+  try {
+    const resp = await fetch('/api/admin/whatsapp/bridge/status', { headers: { Authorization: `Bearer ${token}` } });
+    if (!resp.ok) return;
+    const b = await resp.json();
+    const badge = document.getElementById('cp-wa-bridge-state');
+    const jidEl = document.getElementById('cp-wa-bridge-jid');
+    const qrWrap = document.getElementById('cp-wa-qr-wrap');
+    const qrImg = document.getElementById('cp-wa-qr-img');
+    const logsEl = document.getElementById('cp-wa-bridge-logs');
+
+    const st = (b.state || 'stopped').toLowerCase();
+    if (badge) {
+      badge.textContent = st.toUpperCase();
+      badge.className = 'badge ' + (st === 'connected' ? 'badge-success' : (st === 'qr_ready' ? 'badge-accent' : 'badge-muted'));
+    }
+    if (jidEl) {
+      jidEl.textContent = b.connected_jid ? `Linked: +${b.connected_jid}` : (!b.node_detected ? 'Node.js not detected on PATH' : '');
+    }
+    if (qrWrap && qrImg) {
+      if (b.qr_data_url) {
+        qrImg.src = b.qr_data_url;
+        qrWrap.style.display = 'block';
+      } else {
+        qrWrap.style.display = 'none';
+      }
+    }
+    if (logsEl && Array.isArray(b.recent_logs) && b.recent_logs.length) {
+      logsEl.style.display = 'block';
+      logsEl.textContent = b.recent_logs.slice(-10).join('\n');
+    }
+
+    if (_waBridgePollTimer) { clearTimeout(_waBridgePollTimer); _waBridgePollTimer = null; }
+    if (keepPolling || st === 'installing' || st === 'starting' || st === 'qr_ready') {
+      _waBridgePollTimer = setTimeout(() => pollManagedWhatsAppBridge(false), 2500);
+    }
+  } catch {}
+}
+
+async function startManagedWhatsAppBridge() {
+  try {
+    toast('Starting managed WhatsApp QR bridge…');
+    const resp = await fetch('/api/admin/whatsapp/bridge/start', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(data.message || 'Bridge started — waiting for QR code…');
+    pollManagedWhatsAppBridge(true);
+  } catch (err) {
+    toast('Bridge start failed: ' + err.message, 'error');
+  }
+}
+
+async function stopManagedWhatsAppBridge() {
+  try {
+    const resp = await fetch('/api/admin/whatsapp/bridge/stop', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    const data = await resp.json();
+    toast(data.message || 'Bridge stopped.');
+    pollManagedWhatsAppBridge(false);
+  } catch (err) {
+    toast('Bridge stop failed: ' + err.message, 'error');
+  }
+}
+
+async function logoutManagedWhatsAppBridge() {
+  try {
+    const resp = await fetch('/api/admin/whatsapp/bridge/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(data.message || 'WhatsApp pairing cleared.');
+    pollManagedWhatsAppBridge(false);
+  } catch (err) {
+    toast('Reset failed: ' + err.message, 'error');
+  }
 }
 
 function setTokenHint(inputId, maskedVal) {

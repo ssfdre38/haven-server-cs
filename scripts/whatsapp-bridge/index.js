@@ -1,15 +1,9 @@
 /**
- * Haven Server CS — Optional Personal WhatsApp QR Linked-Device Bridge
+ * Haven Server CS — Personal WhatsApp QR Linked-Device Bridge
  *
- * Pairs with your personal WhatsApp account via QR code (WhatsApp -> Linked Devices)
- * and forwards inbound text & photo messages to haven-server-cs (/whatsapp/bridge/webhook)
- * with sync_reply=true — no Meta Business account or public domain required.
- *
- * Environment variables:
- *   HAVEN_URL            Default: http://127.0.0.1:18799
- *   HAVEN_WA_SECRET      Shared secret matching ThirdPartyChat:WhatsApp:BridgeSecret
- *   WA_AUTH_DIR          Default: ./auth_state
- *   WA_ALLOW_SELF_CHAT   Default: true (allows messaging yourself / "Message Yourself" chat)
+ * Pairs with your personal WhatsApp account via QR code (in terminal OR live inside Haven Admin UI)
+ * and forwards inbound text, photo, and voice-note messages to haven-server-cs (/whatsapp/bridge/webhook).
+ * Also accepts NDJSON proactive send commands on stdin from WhatsAppBridgeSupervisor (reminders/alerts).
  */
 import makeWASocket, {
   DisconnectReason,
@@ -18,14 +12,34 @@ import makeWASocket, {
   useMultiFileAuthState
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import qrcode from 'qrcode-terminal';
+import QRCode from 'qrcode';
+import qrcodeTerminal from 'qrcode-terminal';
+import readline from 'node:readline';
 
 const HAVEN_URL = (process.env.HAVEN_URL || 'http://127.0.0.1:18799').replace(/\/+$/, '');
 const WA_SECRET = process.env.HAVEN_WA_SECRET || '';
 const AUTH_DIR = process.env.WA_AUTH_DIR || './auth_state';
 const ALLOW_SELF_CHAT = (process.env.WA_ALLOW_SELF_CHAT || 'true').toLowerCase() !== 'false';
+const EMIT_QR_JSON = process.env.HAVEN_WA_EMIT_QR_JSON === '1';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'warn' });
+const sentByBridge = new Set();
+let activeSock = null;
+
+function emitEvent(obj) {
+  if (EMIT_QR_JSON) {
+    process.stdout.write(`HAVEN_WA_EVENT:${JSON.stringify(obj)}\n`);
+  }
+}
+
+function trackSentId(id) {
+  if (!id) return;
+  sentByBridge.add(id);
+  if (sentByBridge.size > 1000) {
+    const first = sentByBridge.values().next().value;
+    sentByBridge.delete(first);
+  }
+}
 
 function extractText(msg) {
   const m = msg.message;
@@ -41,6 +55,41 @@ function extractText(msg) {
   ).trim();
 }
 
+// Accept proactive outbound messages over stdin from Haven's WhatsAppBridgeSupervisor
+if (process.stdin && !process.stdin.isTTY) {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', async (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const cmd = JSON.parse(trimmed);
+      if (cmd.type === 'send' && activeSock && cmd.to) {
+        const jid = cmd.to.includes('@') ? cmd.to : `${cmd.to.replace(/\D+/g, '')}@s.whatsapp.net`;
+        if (cmd.audio_base64) {
+          const sent = await activeSock.sendMessage(jid, {
+            audio: Buffer.from(cmd.audio_base64, 'base64'),
+            mimetype: cmd.audio_mime || 'audio/ogg; codecs=opus',
+            ptt: true
+          });
+          trackSentId(sent?.key?.id);
+        }
+        if (cmd.image_base64) {
+          const sent = await activeSock.sendMessage(jid, {
+            image: Buffer.from(cmd.image_base64, 'base64'),
+            caption: cmd.text || ''
+          });
+          trackSentId(sent?.key?.id);
+        } else if (cmd.text) {
+          const sent = await activeSock.sendMessage(jid, { text: cmd.text });
+          trackSentId(sent?.key?.id);
+        }
+      }
+    } catch (err) {
+      console.warn('[haven-wa-bridge] stdin command error:', err.message);
+    }
+  });
+}
+
 async function startBridge() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -52,26 +101,37 @@ async function startBridge() {
     printQRInTerminal: false,
     browser: ['Haven AI Suite', 'Desktop', '2.0']
   });
+  activeSock = sock;
 
   sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      console.log('\n[haven-wa-bridge] Scan this QR code in WhatsApp -> Settings -> Linked Devices:\n');
-      qrcode.generate(qr, { small: true });
+      if (EMIT_QR_JSON) {
+        try {
+          const dataUrl = await QRCode.toDataURL(qr, { width: 260, margin: 2 });
+          emitEvent({ type: 'qr', data_url: dataUrl });
+        } catch (err) {
+          console.warn('[haven-wa-bridge] QR render error:', err.message);
+        }
+      } else {
+        console.log('\n[haven-wa-bridge] Scan this QR code in WhatsApp -> Settings -> Linked Devices:\n');
+        qrcodeTerminal.generate(qr, { small: true });
+      }
     }
+
     if (connection === 'open') {
-      console.log(`[haven-wa-bridge] Connected to WhatsApp! Forwarding to ${HAVEN_URL}/whatsapp/bridge/webhook`);
+      const jid = (sock.user?.id || '').split(':')[0];
+      emitEvent({ type: 'status', state: 'open', jid });
+      console.log(`[haven-wa-bridge] Connected to WhatsApp (${jid}) -> ${HAVEN_URL}/whatsapp/bridge/webhook`);
     } else if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = code !== DisconnectReason.loggedOut;
-      console.warn(`[haven-wa-bridge] Connection closed (code=${code}). ${shouldReconnect ? 'Reconnecting in 3s…' : 'Logged out — delete auth_state to re-pair.'}`);
-      if (shouldReconnect) setTimeout(startBridge, 3000);
+      const loggedOut = code === DisconnectReason.loggedOut;
+      if (loggedOut) emitEvent({ type: 'status', state: 'logged_out' });
+      console.warn(`[haven-wa-bridge] Connection closed (code=${code}). ${!loggedOut ? 'Reconnecting in 3s…' : 'Logged out.'}`);
+      if (!loggedOut) setTimeout(startBridge, 3000);
     }
   });
-
-  // Track bot-sent message IDs so self-chat replies never loop
-  const sentByBridge = new Set();
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
@@ -89,7 +149,6 @@ async function startBridge() {
         const isGroup = remoteJid.endsWith('@g.us');
         const isSelfChat = myJid && remoteJid.startsWith(myJid);
 
-        // Ignore our own outbound messages unless user explicitly messaged themselves ("Message Yourself")
         if (msg.key?.fromMe && !(ALLOW_SELF_CHAT && isSelfChat)) continue;
 
         const sender = isGroup ? (msg.key?.participant || remoteJid) : remoteJid;
@@ -106,7 +165,19 @@ async function startBridge() {
           }
         }
 
-        if (!text && !imageBase64) continue;
+        let audioBase64 = null;
+        let audioMime = null;
+        if (msg.message?.audioMessage) {
+          try {
+            const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+            audioMime = msg.message.audioMessage.mimetype || 'audio/ogg; codecs=opus';
+            audioBase64 = buf.toString('base64');
+          } catch (err) {
+            console.warn('[haven-wa-bridge] Could not download inbound voice note:', err.message);
+          }
+        }
+
+        if (!text && !imageBase64 && !audioBase64) continue;
 
         await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
 
@@ -124,6 +195,8 @@ async function startBridge() {
             text,
             is_group: isGroup,
             image_base64: imageBase64,
+            audio_base64: audioBase64,
+            audio_mime: audioMime,
             sync_reply: true
           })
         });
@@ -147,15 +220,23 @@ async function startBridge() {
             },
             { quoted: msg }
           );
-          if (sent?.key?.id) sentByBridge.add(sent.key.id);
+          trackSentId(sent?.key?.id);
         } else if (data.reply) {
           const sent = await sock.sendMessage(remoteJid, { text: data.reply }, { quoted: msg });
-          if (sent?.key?.id) sentByBridge.add(sent.key.id);
+          trackSentId(sent?.key?.id);
         }
 
-        if (sentByBridge.size > 1000) {
-          const first = sentByBridge.values().next().value;
-          sentByBridge.delete(first);
+        if (data.audio_base64) {
+          const sentAudio = await sock.sendMessage(
+            remoteJid,
+            {
+              audio: Buffer.from(data.audio_base64, 'base64'),
+              mimetype: data.audio_mime || 'audio/ogg; codecs=opus',
+              ptt: true
+            },
+            { quoted: msg }
+          );
+          trackSentId(sentAudio?.key?.id);
         }
       } catch (err) {
         console.error('[haven-wa-bridge] Message handler error:', err);

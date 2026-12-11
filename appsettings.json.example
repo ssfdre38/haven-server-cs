@@ -40,6 +40,21 @@
     "IdleTimeoutMinutes": 15,
     "ModelSyncIntervalMinutes": 30
   },
+  "AutoRouter": {
+    "FrontierModel": "",
+    "MinAgyQuotaPercent": 5
+  },
+  "Voice": {
+    "SttUrl": "",
+    "SttModel": "whisper-1",
+    "WhisperCliPath": "",
+    "WhisperModelPath": "",
+    "TtsUrl": "",
+    "TtsModel": "tts-1",
+    "TtsVoice": "af_heart",
+    "PiperPath": "",
+    "PiperModelPath": ""
+  },
   "Mcp": {
     "Servers": []
   },

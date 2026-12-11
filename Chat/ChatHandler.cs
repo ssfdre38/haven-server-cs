@@ -36,13 +36,14 @@ public class ChatHandler
     private readonly HavenDiffusionService? _diffusion;
     private readonly HavenHmbService? _hmb;
     private readonly AgyCliSubsystem? _agy;
+    private readonly SmartAutoRouter? _autoRouter;
     private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _activeSockets = new();
 
     public ChatHandler(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp, IMemoryCache convCache,
         ILogger<ChatHandler> log, RagService rag,
         HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null,
-        AgyCliSubsystem? agy = null)
+        AgyCliSubsystem? agy = null, SmartAutoRouter? autoRouter = null)
     {
         _db = db;
         _backends = backends;
@@ -56,6 +57,7 @@ public class ChatHandler
         _diffusion = diffusion;
         _hmb = hmb;
         _agy = agy;
+        _autoRouter = autoRouter;
 
         if (_agy != null)
         {
@@ -71,6 +73,8 @@ public class ChatHandler
             });
         }
     }
+
+    public Task BroadcastNotificationAsync(object payload) => BroadcastAsync(payload);
 
     private async Task BroadcastAsync(object payload)
     {
@@ -175,6 +179,47 @@ public class ChatHandler
 
                     if (string.IsNullOrEmpty(userMessage)) continue;
 
+                    // Quick inline /remind & /reminders commands right from Web UI & Android chat
+                    if (userMessage.Equals("/reminders", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var pending = await _db.GetPendingReminders(isAdmin ? null : userId);
+                        var reply = pending.Count == 0
+                            ? "⏰ No pending reminders. Create one with `/remind in 30m check training` or `/remind at 08:30 morning sync`."
+                            : "**⏰ Pending Reminders**\n" + string.Join("\n", pending.Select(r =>
+                                $"- **#{r.Id}** — {r.Message} _(due {r.DueAtUtc.ToLocalTime():MMM d, h:mm tt}{(r.IntervalSeconds > 0 ? ", recurring" : "")})_")) +
+                              "\n\nCancel with `/remind cancel <id>`.";
+                        await SendJsonLocked(ws, sendLock, new { type = "token", content = reply }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "done" }, cts.Token);
+                        continue;
+                    }
+                    if (userMessage.StartsWith("/remind", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var arg = userMessage.Length > 7 ? userMessage[7..].Trim() : "";
+                        string reply;
+                        if (arg.StartsWith("cancel ", StringComparison.OrdinalIgnoreCase) &&
+                            int.TryParse(arg[7..].Trim().TrimStart('#'), out var cancelId))
+                        {
+                            var removed = await _db.CancelReminder(cancelId, isAdmin ? null : userId);
+                            reply = removed ? $"✅ Cancelled reminder #{cancelId}." : $"❌ Reminder #{cancelId} not found.";
+                        }
+                        else
+                        {
+                            var spec = AshServer.Service.ReminderSchedulerService.ParseReminderCommand(userMessage);
+                            if (spec is null)
+                            {
+                                reply = "Usage: `/remind in 30m check build`, `/remind at 08:30 standup`, or `/remind every 6h check vitals`.";
+                            }
+                            else
+                            {
+                                var created = await _db.CreateReminder(userId, "all", "", spec.Message, spec.DueAtUtc, spec.IntervalSeconds);
+                                reply = $"⏰ Reminder **#{created.Id}** scheduled {spec.HumanSummary}: _{created.Message}_ (delivers to Web UI & WhatsApp if enabled).";
+                            }
+                        }
+                        await SendJsonLocked(ws, sendLock, new { type = "token", content = reply }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "done" }, cts.Token);
+                        continue;
+                    }
+
                     if (conversationId == null)
                     {
                         conversationId = await _db.CreateConversation(userId);
@@ -210,19 +255,59 @@ public class ChatHandler
 
                     await SendJsonLocked(ws, sendLock, new { type = "typing", content = true }, cts.Token);
 
+                    // Smart Local-First + On-Demand Frontier Auto-Routing
+                    var effectiveModelId = modelId;
+                    var effectiveEffort = effort;
+                    var effectivePrompt = userMessage;
+                    if (_autoRouter != null && SmartAutoRouter.IsAutoModel(modelId))
+                    {
+                        var route = await _autoRouter.RouteAsync(
+                            userMessage,
+                            images is { Count: > 0 },
+                            isAdmin,
+                            permissions ?? [],
+                            cts.Token);
+                        effectiveModelId = route.TargetModelId;
+                        if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(route.Effort))
+                            effectiveEffort = route.Effort;
+                        effectivePrompt = route.CleanPrompt;
+                        await SendJsonLocked(ws, sendLock, new
+                        {
+                            type = "route_info",
+                            engine = route.EngineLabel,
+                            target_model = route.TargetModelId,
+                            reason = route.Reason,
+                            is_agy = route.IsAgy
+                        }, cts.Token);
+                    }
+
+                    // Shared 64-bit HMB Memory Auto-Recall across all channels
                     var systemPrompt = _personality.GetSystemPrompt(username);
+                    if (_hmb != null && _config.GetValue("HavenStack:HmbAutoRecall", true))
+                    {
+                        var recallBlock = await _hmb.BuildRecallPromptBlockAsync(effectivePrompt, 4, cts.Token);
+                        if (!string.IsNullOrWhiteSpace(recallBlock))
+                            systemPrompt = $"{systemPrompt}\n\n{recallBlock}";
+                    }
+
                     var messages = new List<ChatMessage> { new("system", systemPrompt) };
                     // Don't pass images on history replay — only the current message
                     lock (history)
                     {
-                        foreach (var h in history)
-                            messages.Add(h);
+                        for (int i = 0; i < history.Count; i++)
+                        {
+                            var h = history[i];
+                            if (i == history.Count - 1 && effectivePrompt != userMessage)
+                                messages.Add(new ChatMessage(h.Role, effectivePrompt, h.Images));
+                            else
+                                messages.Add(h);
+                        }
                     }
 
                     var responseText = "";
                     try
                     {
-                        if (BackendManager.IsAgyModel(modelId))
+                        if (BackendManager.IsAgyModel(effectiveModelId))
                         {
                             if (_agy?.IsActive != true)
                                 throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
@@ -230,7 +315,7 @@ public class ChatHandler
                                 throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
 
                             int agyToolIter = 0;
-                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, messages, effort, cts.Token).WithCancellation(cts.Token))
+                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, cts.Token).WithCancellation(cts.Token))
                             {
                                 if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                                 {
@@ -253,7 +338,7 @@ public class ChatHandler
                         }
                         else if (agentMode)
                         {
-                            var (backend, modelName) = await _backends.Resolve(modelId);
+                            var (backend, modelName) = await _backends.Resolve(effectiveModelId);
                             var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, diffusion: _diffusion, hmb: _hmb);
                             await foreach (var evt in runner.Run(messages).WithCancellation(cts.Token))
                             {
@@ -280,7 +365,7 @@ public class ChatHandler
                         }
                         else
                         {
-                            await foreach (var token in _backends.StreamChat(modelId, messages).WithCancellation(cts.Token))
+                            await foreach (var token in _backends.StreamChat(effectiveModelId, messages).WithCancellation(cts.Token))
                             {
                                 responseText += token;
                                 await SendJsonLocked(ws, sendLock, new { type = "token", content = token }, cts.Token);
@@ -292,6 +377,10 @@ public class ChatHandler
 
                         if (!string.IsNullOrEmpty(responseText))
                         {
+                            // Autonomically commit any [REMEMBER: ...] tags to shared 64-bit HMB vault
+                            if (_hmb != null && _config.GetValue("HavenStack:HmbAutoRecall", true))
+                                _ = Task.Run(() => _hmb.CommitRememberTagsAsync(responseText));
+
                             await _db.AddMessage(conversationId, "assistant", responseText);
                             lock (history) { history.Add(new ChatMessage("assistant", responseText)); }
                         }

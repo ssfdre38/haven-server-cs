@@ -219,6 +219,8 @@ public class Program
         builder.Services.AddSingleton<GoogleOAuthService>();
         builder.Services.AddSingleton<AgyCliSubsystem>();
         builder.Services.AddSingleton<BackendManager>();
+        builder.Services.AddSingleton<SmartAutoRouter>();
+        builder.Services.AddSingleton<VoiceService>();
         builder.Services.AddSingleton<HardwareProfiler>();
         builder.Services.AddSingleton<HavenDiffusionService>();
         builder.Services.AddSingleton<HavenHmbService>();
@@ -239,11 +241,14 @@ public class Program
         builder.Services.AddSingleton<ChatHandler>();
         builder.Services.AddHostedService<AshServer.Chat.Discord.DiscordBot>();
         builder.Services.AddHostedService<AshServer.Chat.Telegram.TelegramBot>();
-        // SlackBot & WhatsAppBot registered as singletons so webhook controllers can inject them
+        // SlackBot, WhatsAppBot, QR Bridge Supervisor & Proactive Reminder Scheduler
         builder.Services.AddSingleton<AshServer.Chat.Slack.SlackBot>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<AshServer.Chat.Slack.SlackBot>());
+        builder.Services.AddSingleton<AshServer.Chat.WhatsApp.WhatsAppBridgeSupervisor>();
         builder.Services.AddSingleton<AshServer.Chat.WhatsApp.WhatsAppBot>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<AshServer.Chat.WhatsApp.WhatsAppBot>());
+        builder.Services.AddSingleton<ReminderSchedulerService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<ReminderSchedulerService>());
         builder.Services.AddHttpClient();
 
         // ── HTTP API rate limiting ───────────────────────────────────────────

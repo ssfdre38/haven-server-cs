@@ -189,6 +189,19 @@ public class Database
                 expires_at  TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS reminders (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id          INTEGER NOT NULL DEFAULT 0,
+                channel_provider TEXT    NOT NULL DEFAULT 'web',
+                channel_target   TEXT    NOT NULL DEFAULT '',
+                message          TEXT    NOT NULL,
+                due_at_utc       TEXT    NOT NULL,
+                interval_seconds INTEGER NOT NULL DEFAULT 0,
+                status           TEXT    NOT NULL DEFAULT 'pending',
+                created_at       TEXT    DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at_utc);
+
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 content,
                 conversation_id UNINDEXED,
@@ -1126,4 +1139,128 @@ public class Database
         upd.ExecuteNonQuery();
         return (uid, prov);
     });
+
+    // ── Proactive Reminders ────────────────────────────────────────────────
+
+    public sealed record ReminderRow(
+        int Id,
+        int UserId,
+        string ChannelProvider,
+        string ChannelTarget,
+        string Message,
+        DateTimeOffset DueAtUtc,
+        int IntervalSeconds,
+        string Status,
+        string CreatedAt
+    );
+
+    public Task<ReminderRow> CreateReminder(
+        int userId,
+        string channelProvider,
+        string channelTarget,
+        string message,
+        DateTimeOffset dueAtUtc,
+        int intervalSeconds = 0) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO reminders (user_id, channel_provider, channel_target, message, due_at_utc, interval_seconds, status)
+            VALUES ($uid, $prov, $tgt, $msg, $due, $iv, 'pending');
+            SELECT id, user_id, channel_provider, channel_target, message, due_at_utc, interval_seconds, status, created_at
+            FROM reminders WHERE id = last_insert_rowid();
+            """;
+        cmd.Parameters.AddWithValue("$uid", userId);
+        cmd.Parameters.AddWithValue("$prov", channelProvider);
+        cmd.Parameters.AddWithValue("$tgt", channelTarget);
+        cmd.Parameters.AddWithValue("$msg", message);
+        cmd.Parameters.AddWithValue("$due", dueAtUtc.ToUniversalTime().ToString("o"));
+        cmd.Parameters.AddWithValue("$iv", Math.Max(0, intervalSeconds));
+        using var r = cmd.ExecuteReader();
+        r.Read();
+        return ReadReminderRow(r);
+    });
+
+    public Task<List<ReminderRow>> GetPendingReminders(int? userId = null, string? channelTarget = null, int limit = 50) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        var where = new List<string> { "status = 'pending'" };
+        if (userId.HasValue && userId.Value > 0)
+        {
+            where.Add("user_id = $uid");
+            cmd.Parameters.AddWithValue("$uid", userId.Value);
+        }
+        if (!string.IsNullOrWhiteSpace(channelTarget))
+        {
+            where.Add("channel_target = $tgt");
+            cmd.Parameters.AddWithValue("$tgt", channelTarget);
+        }
+        cmd.CommandText = $"SELECT id, user_id, channel_provider, channel_target, message, due_at_utc, interval_seconds, status, created_at FROM reminders WHERE {string.Join(" AND ", where)} ORDER BY due_at_utc ASC LIMIT $lim";
+        cmd.Parameters.AddWithValue("$lim", limit);
+        using var r = cmd.ExecuteReader();
+        var list = new List<ReminderRow>();
+        while (r.Read()) list.Add(ReadReminderRow(r));
+        return list;
+    });
+
+    public Task<List<ReminderRow>> GetDueReminders(DateTimeOffset nowUtc) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, user_id, channel_provider, channel_target, message, due_at_utc, interval_seconds, status, created_at FROM reminders WHERE status = 'pending' AND due_at_utc <= $now ORDER BY due_at_utc ASC LIMIT 25";
+        cmd.Parameters.AddWithValue("$now", nowUtc.ToUniversalTime().ToString("o"));
+        using var r = cmd.ExecuteReader();
+        var list = new List<ReminderRow>();
+        while (r.Read()) list.Add(ReadReminderRow(r));
+        return list;
+    });
+
+    public Task MarkReminderSent(int id) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE reminders SET status = 'sent' WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    });
+
+    public Task RescheduleReminder(int id, DateTimeOffset nextDueUtc) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE reminders SET due_at_utc = $due WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$due", nextDueUtc.ToUniversalTime().ToString("o"));
+        cmd.ExecuteNonQuery();
+    });
+
+    public Task<bool> CancelReminder(int id, int? userId = null) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        if (userId.HasValue && userId.Value > 0)
+        {
+            cmd.CommandText = "UPDATE reminders SET status = 'cancelled' WHERE id = $id AND (user_id = $uid OR user_id = 0) AND status = 'pending'";
+            cmd.Parameters.AddWithValue("$uid", userId.Value);
+        }
+        else
+        {
+            cmd.CommandText = "UPDATE reminders SET status = 'cancelled' WHERE id = $id AND status = 'pending'";
+        }
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteNonQuery() > 0;
+    });
+
+    private static ReminderRow ReadReminderRow(SqliteDataReader r) => new(
+        Id: r.GetInt32(0),
+        UserId: r.GetInt32(1),
+        ChannelProvider: r.GetString(2),
+        ChannelTarget: r.GetString(3),
+        Message: r.GetString(4),
+        DueAtUtc: DateTimeOffset.TryParse(r.GetString(5), out var dt) ? dt : DateTimeOffset.UtcNow,
+        IntervalSeconds: r.GetInt32(6),
+        Status: r.GetString(7),
+        CreatedAt: r.GetString(8)
+    );
 }

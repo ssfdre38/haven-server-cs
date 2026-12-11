@@ -10,6 +10,7 @@ using AshServer.Auth;
 using AshServer.Chat.Discord;
 using AshServer.Data;
 using AshServer.Middleware;
+using AshServer.Service;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -26,7 +27,10 @@ public sealed record WhatsAppIncomingMessage(
     string Source, // "cloud_api" | "bridge"
     string? MediaId = null,
     string? MediaMimeType = null,
-    string? ImageBase64 = null
+    string? ImageBase64 = null,
+    string? AudioMediaId = null,
+    string? AudioBase64 = null,
+    string? AudioMimeType = null
 );
 
 public sealed record WhatsAppReplyResult(
@@ -36,6 +40,8 @@ public sealed record WhatsAppReplyResult(
     string? ImageBase64 = null,
     string? ImageMimeType = null,
     string? ImageCaption = null,
+    string? AudioBase64 = null,
+    string? AudioMimeType = null,
     string? Reason = null
 );
 
@@ -62,6 +68,8 @@ public sealed class WhatsAppBot : IHostedService
     private readonly IdentityResolver _identityResolver;
     private readonly BackendManager _backends;
     private readonly HavenDiffusionService? _diffusion;
+    private readonly VoiceService? _voice;
+    private readonly WhatsAppBridgeSupervisor? _bridgeSupervisor;
 
     // chatKey -> DB conversationId
     private readonly ConcurrentDictionary<string, string> _conversations = new(StringComparer.Ordinal);
@@ -109,7 +117,9 @@ public sealed class WhatsAppBot : IHostedService
         IHttpClientFactory httpFactory,
         IdentityResolver identityResolver,
         BackendManager backends,
-        HavenDiffusionService? diffusion = null)
+        HavenDiffusionService? diffusion = null,
+        VoiceService? voice = null,
+        WhatsAppBridgeSupervisor? bridgeSupervisor = null)
     {
         _config = config;
         _log = log;
@@ -122,6 +132,8 @@ public sealed class WhatsAppBot : IHostedService
         _identityResolver = identityResolver;
         _backends = backends;
         _diffusion = diffusion;
+        _voice = voice;
+        _bridgeSupervisor = bridgeSupervisor;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -328,7 +340,7 @@ public sealed class WhatsAppBot : IHostedService
                 return new WhatsAppReplyResult(false, true, Reason: "groups_disabled");
 
             var triggered = false;
-            foreach (var prefix in new[] { GroupTriggerPrefix, "@haven", "/ask", "/imagine", "/new", "/reset", "/model", "/help", "/link" })
+            foreach (var prefix in new[] { GroupTriggerPrefix, "@haven", "/ask", "/imagine", "/remind", "/reminders", "/new", "/reset", "/model", "/help", "/link" })
             {
                 if (!string.IsNullOrWhiteSpace(prefix) && text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
@@ -346,7 +358,8 @@ public sealed class WhatsAppBot : IHostedService
                 return new WhatsAppReplyResult(false, true, Reason: "group_no_trigger");
         }
 
-        if (string.IsNullOrWhiteSpace(text) && string.IsNullOrWhiteSpace(msg.MediaId) && string.IsNullOrWhiteSpace(msg.ImageBase64))
+        bool hasAudioInput = !string.IsNullOrWhiteSpace(msg.AudioBase64) || !string.IsNullOrWhiteSpace(msg.AudioMediaId);
+        if (string.IsNullOrWhiteSpace(text) && string.IsNullOrWhiteSpace(msg.MediaId) && string.IsNullOrWhiteSpace(msg.ImageBase64) && !hasAudioInput)
             return new WhatsAppReplyResult(false, true, Reason: "empty");
 
         Interlocked.Increment(ref _messagesReceived);
@@ -389,11 +402,13 @@ public sealed class WhatsAppBot : IHostedService
             {
                 var help =
                     "*Haven AI — WhatsApp Commands*\n" +
-                    "• Send any message or photo to chat\n" +
+                    "• Send any text, photo, or voice note to chat\n" +
                     "• `/new` — start a fresh conversation\n" +
-                    "• `/model` — list available models\n" +
-                    "• `/model <id>` — switch model (e.g. `/model agy:gemini-4-neon`)\n" +
+                    "• `/model` — list available models (`auto` = local-first + frontier)\n" +
+                    "• `/model <id>` — switch model (e.g. `/model auto` or `/model agy:gemini-4-neon`)\n" +
                     "• `/imagine <prompt>` — generate an image via Haven Diffusion\n" +
+                    "• `/remind in 30m <text>` / `/remind at 08:00 <text>` / `/remind every 6h <text>`\n" +
+                    "• `/reminders` — list or cancel active reminders\n" +
                     "• `/link <code>` — link your WhatsApp number to your Haven account";
                 return await EmitTextReplyAsync(msg, help, sendReply, ct);
             }
@@ -482,6 +497,67 @@ public sealed class WhatsAppBot : IHostedService
                 return await EmitTextReplyAsync(msg, $"✅ Switched this chat to model `{arg}`.", sendReply, ct);
             }
 
+            // Reminder commands (/remind, /reminders)
+            if (text.Equals("/reminders", StringComparison.OrdinalIgnoreCase))
+            {
+                var pending = await _db.GetPendingReminders(effectiveUserId > 0 ? effectiveUserId : null, phone);
+                if (pending.Count == 0)
+                    return await EmitTextReplyAsync(msg, "⏰ You have no pending reminders.\nCreate one with `/remind in 30m check training`.", sendReply, ct);
+                var lines = pending.Select(r =>
+                    $"• *#{r.Id}* — {r.Message} _(due {r.DueAtUtc.ToLocalTime():MMM d, h:mm tt}{(r.IntervalSeconds > 0 ? ", recurring" : "")})_");
+                return await EmitTextReplyAsync(msg, "*⏰ Active Reminders*\n" + string.Join("\n", lines) + "\n\nCancel with `/remind cancel <id>`.", sendReply, ct);
+            }
+
+            if (text.StartsWith("/remind", StringComparison.OrdinalIgnoreCase))
+            {
+                var arg = text.Length > 7 ? text[7..].Trim() : "";
+                if (arg.StartsWith("cancel ", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(arg[7..].Trim().TrimStart('#'), out var cancelId))
+                {
+                    var removed = await _db.CancelReminder(cancelId, effectiveUserId > 0 ? effectiveUserId : null);
+                    return await EmitTextReplyAsync(msg, removed ? $"✅ Cancelled reminder #{cancelId}." : $"❌ Reminder #{cancelId} not found.", sendReply, ct);
+                }
+
+                var spec = ReminderSchedulerService.ParseReminderCommand(text);
+                if (spec is null)
+                    return await EmitTextReplyAsync(msg, "Usage:\n• `/remind in 30m check Diffusion-Forge`\n• `/remind at 08:30 morning status`\n• `/remind every 6h check server vitals`", sendReply, ct);
+
+                var created = await _db.CreateReminder(effectiveUserId, "whatsapp", phone, spec.Message, spec.DueAtUtc, spec.IntervalSeconds);
+                return await EmitTextReplyAsync(msg, $"⏰ Reminder *#{created.Id}* set {spec.HumanSummary}:\n_{created.Message}_", sendReply, ct);
+            }
+
+            // Inbound WhatsApp voice note -> transcribe locally via VoiceService
+            if (hasAudioInput && string.IsNullOrWhiteSpace(text))
+            {
+                if (_voice is null)
+                    return await EmitTextReplyAsync(msg, "🎙️ Voice service is not initialized on this server.", sendReply, ct);
+
+                byte[]? audioBytes = null;
+                string audioMime = msg.AudioMimeType ?? "audio/ogg";
+                if (!string.IsNullOrWhiteSpace(msg.AudioBase64))
+                {
+                    var rawB64 = msg.AudioBase64;
+                    var comma = rawB64.IndexOf("base64,", StringComparison.OrdinalIgnoreCase);
+                    if (comma >= 0) rawB64 = rawB64[(comma + 7)..];
+                    audioBytes = Convert.FromBase64String(rawB64);
+                }
+                else if (!string.IsNullOrWhiteSpace(msg.AudioMediaId) && msg.Source == "cloud_api" && IsCloudApiConfigured)
+                {
+                    var dl = await DownloadCloudApiMediaBytesAsync(msg.AudioMediaId, ct);
+                    audioBytes = dl.Bytes;
+                    if (!string.IsNullOrWhiteSpace(dl.MimeType)) audioMime = dl.MimeType;
+                }
+
+                if (audioBytes == null || audioBytes.Length == 0)
+                    return await EmitTextReplyAsync(msg, "⚠️ Could not download voice note audio.", sendReply, ct);
+
+                var stt = await _voice.TranscribeAsync(audioBytes, audioMime, ct);
+                if (!stt.Ok || string.IsNullOrWhiteSpace(stt.Text))
+                    return await EmitTextReplyAsync(msg, $"🎙️ Could not transcribe voice note locally: {stt.Error ?? "no local STT model configured"}.", sendReply, ct);
+
+                text = stt.Text;
+            }
+
             // Image generation command via Haven Diffusion
             if (text.StartsWith("/imagine ", StringComparison.OrdinalIgnoreCase))
             {
@@ -529,6 +605,33 @@ public sealed class WhatsAppBot : IHostedService
                 images: images);
 
             if (string.IsNullOrWhiteSpace(response)) response = "…";
+
+            // If user sent a voice note and local TTS is available, synthesize an OGG/Opus voice reply too!
+            if (hasAudioInput && _voice is { HasLocalTts: true })
+            {
+                var tts = await _voice.SynthesizeAsync(response, preferOpusOgg: true, ct);
+                if (tts.Ok && tts.AudioBytes is { Length: > 0 })
+                {
+                    var audioB64 = Convert.ToBase64String(tts.AudioBytes);
+                    if (sendReply)
+                    {
+                        if (msg.Source == "cloud_api" && IsCloudApiConfigured)
+                        {
+                            foreach (var chunk in SplitMessage(response, 4000))
+                                await SendCloudApiTextAsync(msg.SenderPhone, chunk, ct);
+                            await SendCloudApiAudioAsync(msg.SenderPhone, tts.AudioBytes, tts.MimeType, ct);
+                        }
+                        else if (msg.Source == "bridge" && !string.IsNullOrWhiteSpace(BridgeUrl))
+                        {
+                            foreach (var chunk in SplitMessage(response, 4000))
+                                await SendBridgeReplyAsync(msg.ChatId, msg.SenderPhone, chunk, msg.MessageId, null, null, ct);
+                        }
+                    }
+                    Interlocked.Increment(ref _messagesReplied);
+                    return new WhatsAppReplyResult(true, false, ReplyText: response, AudioBase64: audioB64, AudioMimeType: tts.MimeType);
+                }
+            }
+
             return await EmitTextReplyAsync(msg, response, sendReply, ct);
         }
         catch (OperationCanceledException)
@@ -628,25 +731,57 @@ public sealed class WhatsAppBot : IHostedService
         return new WhatsAppReplyResult(true, false, ReplyText: text);
     }
 
-    public async Task<(bool Ok, string Detail)> SendTestMessageAsync(string toPhone, string text, CancellationToken ct = default)
+    public Task<(bool Ok, string Detail)> SendTestMessageAsync(string toPhone, string text, CancellationToken ct = default) =>
+        SendProactiveAsync(toPhone, text, null, null, ct);
+
+    /// <summary>
+    /// Dispatches a proactive WhatsApp message (reminders, alerts, tests) through whichever
+    /// transport is currently active: Managed QR Bridge stdin -> Meta Cloud API -> External BridgeUrl.
+    /// </summary>
+    public async Task<(bool Ok, string Detail)> SendProactiveAsync(
+        string toPhone,
+        string text,
+        string? imageBase64 = null,
+        string? audioBase64 = null,
+        CancellationToken ct = default)
     {
         var phone = NormalizePhone(toPhone);
         if (string.IsNullOrEmpty(phone))
             return (false, "Phone number is required (E.164 digits, e.g. 15551234567).");
 
+        // 1. Managed QR Bridge (stdin channel — zero extra ports!)
+        if (AcceptsBridge && _bridgeSupervisor is { IsConnected: true })
+        {
+            var sent = await _bridgeSupervisor.TrySendProactiveAsync(phone, text, imageBase64, audioBase64, "audio/ogg; codecs=opus", ct);
+            if (sent) return (true, $"Sent to +{phone} via Managed QR Bridge.");
+        }
+
+        // 2. Official Meta Cloud API
         if (AcceptsCloudApi && IsCloudApiConfigured)
         {
-            var ok = await SendCloudApiTextAsync(phone, text, ct);
-            return ok ? (true, $"Sent test message to +{phone} via Meta Cloud API.") : (false, _lastError ?? "Meta Cloud API send failed.");
+            bool ok;
+            if (!string.IsNullOrWhiteSpace(imageBase64))
+            {
+                var rawB64 = imageBase64.Contains("base64,", StringComparison.OrdinalIgnoreCase)
+                    ? imageBase64[(imageBase64.IndexOf("base64,", StringComparison.OrdinalIgnoreCase) + 7)..]
+                    : imageBase64;
+                ok = await SendCloudApiImageAsync(phone, Convert.FromBase64String(rawB64), "image/png", text, ct);
+            }
+            else
+            {
+                ok = await SendCloudApiTextAsync(phone, text, ct);
+            }
+            return ok ? (true, $"Sent to +{phone} via Meta Cloud API.") : (false, _lastError ?? "Meta Cloud API send failed.");
         }
 
+        // 3. External BridgeUrl (WAHA / Evolution / custom)
         if (AcceptsBridge && !string.IsNullOrWhiteSpace(BridgeUrl))
         {
-            var ok = await SendBridgeReplyAsync($"{phone}@c.us", phone, text, null, null, null, ct);
-            return ok ? (true, $"Sent test message to +{phone} via Bridge ({BridgeUrl}).") : (false, _lastError ?? "Bridge send failed.");
+            var ok = await SendBridgeReplyAsync($"{phone}@c.us", phone, text, null, imageBase64, string.IsNullOrWhiteSpace(imageBase64) ? null : "image/png", ct);
+            return ok ? (true, $"Sent to +{phone} via Bridge ({BridgeUrl}).") : (false, _lastError ?? "Bridge send failed.");
         }
 
-        return (false, "WhatsApp is not enabled or neither Cloud API nor Bridge URL is configured.");
+        return (false, "WhatsApp is not enabled or no connected Cloud API / QR Bridge transport is available.");
     }
 
     // ── Official Meta WhatsApp Cloud API Transport ──────────────────────────
@@ -741,7 +876,45 @@ public sealed class WhatsAppBot : IHostedService
         catch { }
     }
 
-    private async Task<string?> DownloadCloudApiMediaAsDataUriAsync(string mediaId, string? fallbackMime, CancellationToken ct)
+    private async Task<bool> SendCloudApiAudioAsync(string toPhone, byte[] audioBytes, string mimeType, CancellationToken ct)
+    {
+        var cleanMime = mimeType.Split(';')[0].Trim();
+        var uploadUrl = $"https://graph.facebook.com/{ApiVersion}/{PhoneNumberId}/media";
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("whatsapp"), "messaging_product");
+        form.Add(new StringContent(cleanMime), "type");
+        var fileContent = new ByteArrayContent(audioBytes);
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue(cleanMime);
+        form.Add(fileContent, "file", cleanMime.Contains("ogg") ? "haven_voice.ogg" : "haven_voice.wav");
+
+        using var uploadReq = new HttpRequestMessage(HttpMethod.Post, uploadUrl) { Content = form };
+        uploadReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AccessToken);
+        using var uploadResp = await _http.SendAsync(uploadReq, ct);
+        if (!uploadResp.IsSuccessStatusCode) return false;
+
+        using var doc = JsonDocument.Parse(await uploadResp.Content.ReadAsStringAsync(ct));
+        var mediaId = doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+        if (string.IsNullOrWhiteSpace(mediaId)) return false;
+
+        var msgUrl = $"https://graph.facebook.com/{ApiVersion}/{PhoneNumberId}/messages";
+        var payload = new
+        {
+            messaging_product = "whatsapp",
+            recipient_type = "individual",
+            to = toPhone,
+            type = "audio",
+            audio = new { id = mediaId }
+        };
+        using var msgReq = new HttpRequestMessage(HttpMethod.Post, msgUrl)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+        };
+        msgReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AccessToken);
+        using var msgResp = await _http.SendAsync(msgReq, ct);
+        return msgResp.IsSuccessStatusCode;
+    }
+
+    private async Task<(byte[]? Bytes, string? MimeType)> DownloadCloudApiMediaBytesAsync(string mediaId, CancellationToken ct)
     {
         try
         {
@@ -749,28 +922,33 @@ public sealed class WhatsAppBot : IHostedService
             using var metaReq = new HttpRequestMessage(HttpMethod.Get, metaUrl);
             metaReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AccessToken);
             using var metaResp = await _http.SendAsync(metaReq, ct);
-            if (!metaResp.IsSuccessStatusCode) return null;
+            if (!metaResp.IsSuccessStatusCode) return (null, null);
 
             using var metaDoc = JsonDocument.Parse(await metaResp.Content.ReadAsStringAsync(ct));
             var dlUrl = metaDoc.RootElement.TryGetProperty("url", out var uEl) ? uEl.GetString() : null;
-            var mime = metaDoc.RootElement.TryGetProperty("mime_type", out var mEl) ? mEl.GetString() : fallbackMime;
-            if (string.IsNullOrWhiteSpace(dlUrl)) return null;
+            var mime = metaDoc.RootElement.TryGetProperty("mime_type", out var mEl) ? mEl.GetString() : null;
+            if (string.IsNullOrWhiteSpace(dlUrl)) return (null, mime);
 
             using var dlReq = new HttpRequestMessage(HttpMethod.Get, dlUrl);
             dlReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AccessToken);
             using var dlResp = await _http.SendAsync(dlReq, ct);
-            if (!dlResp.IsSuccessStatusCode) return null;
+            if (!dlResp.IsSuccessStatusCode) return (null, mime);
 
             var bytes = await dlResp.Content.ReadAsByteArrayAsync(ct);
-            if (bytes.Length == 0 || bytes.Length > MaxInboundImageBytes) return null;
-
-            return $"data:{(string.IsNullOrWhiteSpace(mime) ? "image/jpeg" : mime)};base64,{Convert.ToBase64String(bytes)}";
+            return (bytes.Length > 0 && bytes.Length <= MaxInboundImageBytes) ? (bytes, mime) : (null, mime);
         }
         catch (Exception ex)
         {
             _log.LogWarning(ex, "[whatsapp] Failed to download media {MediaId}", mediaId);
-            return null;
+            return (null, null);
         }
+    }
+
+    private async Task<string?> DownloadCloudApiMediaAsDataUriAsync(string mediaId, string? fallbackMime, CancellationToken ct)
+    {
+        var (bytes, mime) = await DownloadCloudApiMediaBytesAsync(mediaId, ct);
+        if (bytes == null || bytes.Length == 0) return null;
+        return $"data:{(string.IsNullOrWhiteSpace(mime ?? fallbackMime) ? "image/jpeg" : (mime ?? fallbackMime))};base64,{Convert.ToBase64String(bytes)}";
     }
 
     // ── Self-Hosted QR Bridge Transport (Haven Bridge / WAHA / Evolution) ───

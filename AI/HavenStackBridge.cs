@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -342,6 +343,87 @@ public class HavenHmbService
         {
             return $"64-bit HMB vault unreachable at {BaseUrl}: {ex.Message}";
         }
+    }
+
+    private static readonly Regex RememberTagRegex = new(
+        @"\[REMEMBER:\s*([^|\]]+)\|\s*([^|\]]+)\|\s*([^\]]+)\]",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Fast, non-blocking HMB recall across Web UI, Android, WhatsApp, Discord, Slack, and Telegram.
+    /// Caps lookup at 900ms so chat never stalls if haven-cpp is offline.
+    /// </summary>
+    public async Task<string?> BuildRecallPromptBlockAsync(string query, int maxMatches = 4, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return null;
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linked.CancelAfter(TimeSpan.FromMilliseconds(900));
+
+            var cleanQuery = query.Length > 200 ? query[..200] : query;
+            var (status, raw) = await SearchRawAsync(cleanQuery, linked.Token);
+            if (status < 200 || status >= 300) return null;
+
+            using var doc = JsonDocument.Parse(raw);
+            if (!doc.RootElement.TryGetProperty("matches", out var matches) ||
+                matches.ValueKind != JsonValueKind.Array ||
+                matches.GetArrayLength() == 0)
+                return null;
+
+            var sb = new StringBuilder();
+            sb.AppendLine("[Shared 64-Bit HMB Companion Memory Recall]:");
+            int count = 0;
+            foreach (var m in matches.EnumerateArray())
+            {
+                if (++count > maxMatches) break;
+                var cat = m.TryGetProperty("category", out var c) ? c.GetString() : "EPISODIC";
+                var concept = m.TryGetProperty("concept", out var cn) ? cn.GetString() : "Anchor";
+                var text = m.TryGetProperty("content", out var ctEl) ? ctEl.GetString() : "";
+                if (!string.IsNullOrWhiteSpace(text))
+                    sb.AppendLine($"• [{cat}] {concept}: {text}");
+            }
+            if (count == 0) return null;
+            sb.AppendLine("[End Shared Memory Context — You may save important new long-term facts with [REMEMBER: CATEGORY | Title | Content]]");
+            return sb.ToString().TrimEnd();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Extracts and commits any [REMEMBER: Category | Title | Content] tags from an assistant reply
+    /// into the shared 64-bit HMB vault so every channel remembers them.
+    /// </summary>
+    public async Task<(string CleanedText, int CommittedCount)> CommitRememberTagsAsync(string? reply, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(reply)) return (reply ?? "", 0);
+        var matches = RememberTagRegex.Matches(reply);
+        if (matches.Count == 0) return (reply, 0);
+
+        int saved = 0;
+        foreach (Match m in matches)
+        {
+            var cat = m.Groups[1].Value.Trim().ToUpperInvariant();
+            var title = m.Groups[2].Value.Trim();
+            var body = m.Groups[3].Value.Trim();
+            if (string.IsNullOrWhiteSpace(body)) continue;
+            if (cat is not ("CORE_IDENTITY" or "EPISODIC" or "SEMANTIC" or "EMOTIONAL"))
+                cat = "EPISODIC";
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(TimeSpan.FromSeconds(3));
+                var (status, _) = await SaveRawAsync(title, body, cat, cts.Token);
+                if (status is >= 200 and < 300) saved++;
+            }
+            catch { }
+        }
+
+        var cleaned = RememberTagRegex.Replace(reply, "").Trim();
+        return (cleaned, saved);
     }
 
     public async Task<string> SaveForAgentAsync(

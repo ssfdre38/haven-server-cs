@@ -28,6 +28,7 @@ public class DiscordMessageRouter
     private readonly HavenDiffusionService? _diffusion;
     private readonly HavenHmbService?       _hmb;
     private readonly AgyCliSubsystem?       _agy;
+    private readonly SmartAutoRouter?       _autoRouter;
 
     // In-memory conversation history cache: conversationId → messages
     private readonly ConcurrentDictionary<string, List<ChatMessage>> _cache = new();
@@ -35,7 +36,7 @@ public class DiscordMessageRouter
     public DiscordMessageRouter(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp,
         RagService? rag = null, HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null,
-        AgyCliSubsystem? agy = null)
+        AgyCliSubsystem? agy = null, SmartAutoRouter? autoRouter = null)
     {
         _db          = db;
         _backends    = backends;
@@ -47,6 +48,7 @@ public class DiscordMessageRouter
         _diffusion   = diffusion;
         _hmb         = hmb;
         _agy         = agy;
+        _autoRouter  = autoRouter;
     }
 
     /// <summary>
@@ -98,22 +100,41 @@ public class DiscordMessageRouter
                 history.RemoveRange(0, history.Count - MaxHistoryMessages);
         }
 
-        // Build message list for the AI
+        var requestedModelId = !string.IsNullOrWhiteSpace(modelOverride) ? modelOverride.Trim() : (_config["DefaultModel"] ?? "");
+        var modelId          = requestedModelId;
+        string? autoEffort   = null;
+        var effectiveMessage = message;
+
+        if (_autoRouter != null && SmartAutoRouter.IsAutoModel(requestedModelId))
+        {
+            var route = await _autoRouter.RouteAsync(message, images is { Count: > 0 }, isAdmin, permissions, ct);
+            modelId = route.TargetModelId;
+            autoEffort = route.Effort;
+            effectiveMessage = route.CleanPrompt;
+        }
+
+        // Build message list for the AI with automatic shared 64-bit HMB memory recall
         var systemPrompt = _personality.GetSystemPrompt(username);
-        var aiMessages   = new List<ChatMessage> { new("system", systemPrompt) };
+        if (_hmb != null && _config.GetValue("HavenStack:HmbAutoRecall", true))
+        {
+            var recallBlock = await _hmb.BuildRecallPromptBlockAsync(effectiveMessage, 4, ct);
+            if (!string.IsNullOrWhiteSpace(recallBlock))
+                systemPrompt = $"{systemPrompt}\n\n{recallBlock}";
+        }
+
+        var aiMessages = new List<ChatMessage> { new("system", systemPrompt) };
         lock (history)
         {
             for (int i = 0; i < history.Count; i++)
             {
                 var h = history[i];
-                if (i == history.Count - 1 && images is { Count: > 0 })
-                    aiMessages.Add(new ChatMessage(h.Role, h.Content, images));
+                if (i == history.Count - 1)
+                    aiMessages.Add(new ChatMessage(h.Role, effectiveMessage, images is { Count: > 0 } ? images : null));
                 else
                     aiMessages.Add(h);
             }
         }
 
-        var modelId      = !string.IsNullOrWhiteSpace(modelOverride) ? modelOverride.Trim() : (_config["DefaultModel"] ?? "");
         var responseText = "";
         var useAgent     = agentEnabled && HasPerm(AshServer.Auth.Permissions.AgentMode);
 
@@ -126,7 +147,7 @@ public class DiscordMessageRouter
                 if (_agy.AdminOnly && !isAdmin && !HasPerm(AshServer.Auth.Permissions.AgyAccess))
                     throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
 
-                await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, aiMessages, null, ct).WithCancellation(ct))
+                await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, aiMessages, autoEffort, ct).WithCancellation(ct))
                 {
                     if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                         responseText += evt.Text;
@@ -159,6 +180,14 @@ public class DiscordMessageRouter
             }
         }
         catch (OperationCanceledException) { throw; }
+
+        // Commit any [REMEMBER: ...] anchors into shared 64-bit HMB vault and clean tags for chat output
+        if (!string.IsNullOrEmpty(responseText) && _hmb != null && _config.GetValue("HavenStack:HmbAutoRecall", true))
+        {
+            var (cleaned, _) = await _hmb.CommitRememberTagsAsync(responseText, ct);
+            if (!string.IsNullOrWhiteSpace(cleaned))
+                responseText = cleaned;
+        }
 
         // Persist + cache the assistant reply
         if (!string.IsNullOrEmpty(responseText))

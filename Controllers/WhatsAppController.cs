@@ -17,11 +17,13 @@ namespace AshServer.Controllers;
 public sealed class WhatsAppController : ControllerBase
 {
     private readonly WhatsAppBot _bot;
+    private readonly WhatsAppBridgeSupervisor _bridge;
     private readonly ILogger<WhatsAppController> _log;
 
-    public WhatsAppController(WhatsAppBot bot, ILogger<WhatsAppController> log)
+    public WhatsAppController(WhatsAppBot bot, WhatsAppBridgeSupervisor bridge, ILogger<WhatsAppController> log)
     {
         _bot = bot;
+        _bridge = bridge;
         _log = log;
     }
 
@@ -120,6 +122,8 @@ public sealed class WhatsAppController : ControllerBase
                 image_base64 = res.ImageBase64,
                 image_mime = res.ImageMimeType,
                 image_caption = res.ImageCaption,
+                audio_base64 = res.AudioBase64,
+                audio_mime = res.AudioMimeType,
                 reason = res.Reason
             });
         }
@@ -135,7 +139,46 @@ public sealed class WhatsAppController : ControllerBase
     public IActionResult GetAdminStatus()
     {
         if (!IsAdmin) return Forbid();
-        return Ok(_bot.GetStatusSnapshot());
+        return Ok(new { bot = _bot.GetStatusSnapshot(), managed_bridge = _bridge.GetSnapshot() });
+    }
+
+    // ── Managed Personal WhatsApp QR Bridge (In-Admin Pairing) ──────────────
+
+    [Authorize]
+    [HttpGet("api/admin/whatsapp/bridge/status")]
+    public IActionResult GetManagedBridgeStatus()
+    {
+        if (!IsAdmin) return Forbid();
+        return Ok(_bridge.GetSnapshot());
+    }
+
+    [Authorize]
+    [HttpPost("api/admin/whatsapp/bridge/start")]
+    public async Task<IActionResult> StartManagedBridge(CancellationToken ct)
+    {
+        if (!IsAdmin) return Forbid();
+        var (ok, message) = await _bridge.StartAsync(_bot, ct);
+        if (!ok) return BadRequest(new { ok = false, error = message, bridge = _bridge.GetSnapshot() });
+        return Ok(new { ok = true, message, bridge = _bridge.GetSnapshot() });
+    }
+
+    [Authorize]
+    [HttpPost("api/admin/whatsapp/bridge/stop")]
+    public IActionResult StopManagedBridge()
+    {
+        if (!IsAdmin) return Forbid();
+        var (ok, message) = _bridge.Stop();
+        return Ok(new { ok, message, bridge = _bridge.GetSnapshot() });
+    }
+
+    [Authorize]
+    [HttpPost("api/admin/whatsapp/bridge/logout")]
+    public IActionResult LogoutManagedBridge()
+    {
+        if (!IsAdmin) return Forbid();
+        var (ok, message) = _bridge.LogoutAndResetAuth();
+        if (!ok) return BadRequest(new { ok = false, error = message, bridge = _bridge.GetSnapshot() });
+        return Ok(new { ok = true, message, bridge = _bridge.GetSnapshot() });
     }
 
     [Authorize]
@@ -212,6 +255,8 @@ public sealed class WhatsAppController : ControllerBase
                         string text = "";
                         string? mediaId = null;
                         string? mediaMime = null;
+                        string? audioMediaId = null;
+                        string? audioMime = null;
 
                         if (type == "text" && m.TryGetProperty("text", out var tObj) && tObj.TryGetProperty("body", out var bEl))
                         {
@@ -222,6 +267,11 @@ public sealed class WhatsAppController : ControllerBase
                             mediaId = imgObj.TryGetProperty("id", out var midEl) ? midEl.GetString() : null;
                             mediaMime = imgObj.TryGetProperty("mime_type", out var mmEl) ? mmEl.GetString() : "image/jpeg";
                             text = imgObj.TryGetProperty("caption", out var capEl) ? capEl.GetString() ?? "" : "";
+                        }
+                        else if (type == "audio" && m.TryGetProperty("audio", out var audObj))
+                        {
+                            audioMediaId = audObj.TryGetProperty("id", out var aidEl) ? aidEl.GetString() : null;
+                            audioMime = audObj.TryGetProperty("mime_type", out var amEl) ? amEl.GetString() : "audio/ogg";
                         }
                         else if (type == "button" && m.TryGetProperty("button", out var btnObj) && btnObj.TryGetProperty("text", out var btEl))
                         {
@@ -248,7 +298,9 @@ public sealed class WhatsAppController : ControllerBase
                             IsGroup: false,
                             Source: "cloud_api",
                             MediaId: mediaId,
-                            MediaMimeType: mediaMime));
+                            MediaMimeType: mediaMime,
+                            AudioMediaId: audioMediaId,
+                            AudioMimeType: audioMime));
                     }
                 }
             }
@@ -350,8 +402,11 @@ public sealed class WhatsAppController : ControllerBase
             var nativeName = Str(root, "sender_name", "senderName", "name");
             var nativeText = Str(root, "text", "body", "message");
             var nativeImg = Str(root, "image_base64", "imageBase64", "image");
+            var nativeAudio = Str(root, "audio_base64", "audioBase64", "audio");
+            var nativeAudioMime = Str(root, "audio_mime", "audioMime");
 
-            if (string.IsNullOrWhiteSpace(nativeFrom) || (string.IsNullOrWhiteSpace(nativeText) && string.IsNullOrWhiteSpace(nativeImg)))
+            if (string.IsNullOrWhiteSpace(nativeFrom) ||
+                (string.IsNullOrWhiteSpace(nativeText) && string.IsNullOrWhiteSpace(nativeImg) && string.IsNullOrWhiteSpace(nativeAudio)))
                 return (null, syncReply);
 
             return (new WhatsAppIncomingMessage(
@@ -362,7 +417,9 @@ public sealed class WhatsAppController : ControllerBase
                 Text: nativeText,
                 IsGroup: nativeGroup,
                 Source: "bridge",
-                ImageBase64: string.IsNullOrWhiteSpace(nativeImg) ? null : nativeImg), syncReply);
+                ImageBase64: string.IsNullOrWhiteSpace(nativeImg) ? null : nativeImg,
+                AudioBase64: string.IsNullOrWhiteSpace(nativeAudio) ? null : nativeAudio,
+                AudioMimeType: string.IsNullOrWhiteSpace(nativeAudioMime) ? null : nativeAudioMime), syncReply);
         }
         catch
         {
