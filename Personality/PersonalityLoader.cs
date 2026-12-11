@@ -5,52 +5,129 @@ namespace AshServer.Personality;
 public class PersonalityLoader
 {
     private readonly string _personalityDir;
+    private readonly object _lock = new();
     private SoulConfig? _soul;
+    private string? _fallbackSoulTxt;
+
+    public const string DefaultName = "Haven";
+    public const string DefaultAvatar = "✦";
+    public const string DefaultTagline = "Your local sovereign AI companion — running 100% on your hardware.";
 
     public PersonalityLoader(string personalityDir)
     {
         _personalityDir = personalityDir;
     }
 
-    public string? AiName => _soul?.Name ?? "Ash";
+    public string AiName
+    {
+        get { lock (_lock) return string.IsNullOrWhiteSpace(_soul?.Name) ? DefaultName : _soul!.Name!.Trim(); }
+    }
+
+    public string AiAvatar
+    {
+        get { lock (_lock) return string.IsNullOrWhiteSpace(_soul?.Avatar) ? DefaultAvatar : _soul!.Avatar!.Trim(); }
+    }
+
+    public string AiTagline
+    {
+        get { lock (_lock) return string.IsNullOrWhiteSpace(_soul?.Tagline) ? DefaultTagline : _soul!.Tagline!.Trim(); }
+    }
+
+    public SoulConfig GetProfile()
+    {
+        lock (_lock)
+        {
+            return new SoulConfig
+            {
+                Name = string.IsNullOrWhiteSpace(_soul?.Name) ? DefaultName : _soul!.Name!.Trim(),
+                Avatar = string.IsNullOrWhiteSpace(_soul?.Avatar) ? DefaultAvatar : _soul!.Avatar!.Trim(),
+                Tagline = string.IsNullOrWhiteSpace(_soul?.Tagline) ? DefaultTagline : _soul!.Tagline!.Trim(),
+                Personality = _soul?.Personality ?? "",
+                Traits = _soul?.Traits != null ? new List<string>(_soul.Traits) : new List<string>(),
+                SystemPrompt = _soul?.SystemPrompt ?? _fallbackSoulTxt ?? ""
+            };
+        }
+    }
 
     public void Load()
     {
-        var soulPath = Path.Combine(_personalityDir, "soul.json");
-        if (File.Exists(soulPath))
+        lock (_lock)
         {
-            try
+            var soulPath = Path.Combine(_personalityDir, "soul.json");
+            if (File.Exists(soulPath))
             {
-                var json = File.ReadAllText(soulPath);
-                _soul = JsonSerializer.Deserialize<SoulConfig>(json, new JsonSerializerOptions
+                try
                 {
-                    PropertyNameCaseInsensitive = true
-                });
+                    var json = File.ReadAllText(soulPath);
+                    _soul = JsonSerializer.Deserialize<SoulConfig>(json, new JsonSerializerOptions
+                    {
+                        PropertyNameCaseInsensitive = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[personality] Failed to load soul.json: {ex.Message}");
+                }
             }
-            catch (Exception ex)
+
+            var txtPath = Path.Combine(_personalityDir, "soul.txt");
+            if (File.Exists(txtPath))
             {
-                Console.Error.WriteLine($"[personality] Failed to load soul.json: {ex.Message}");
+                try { _fallbackSoulTxt = File.ReadAllText(txtPath).Trim(); } catch { }
             }
+        }
+    }
+
+    public void Save(SoulConfig updated)
+    {
+        lock (_lock)
+        {
+            Directory.CreateDirectory(_personalityDir);
+            var clean = new SoulConfig
+            {
+                Name = string.IsNullOrWhiteSpace(updated.Name) ? DefaultName : updated.Name.Trim(),
+                Avatar = string.IsNullOrWhiteSpace(updated.Avatar) ? DefaultAvatar : updated.Avatar.Trim(),
+                Tagline = string.IsNullOrWhiteSpace(updated.Tagline) ? DefaultTagline : updated.Tagline.Trim(),
+                Personality = (updated.Personality ?? "").Trim(),
+                Traits = (updated.Traits ?? new List<string>())
+                    .Select(t => t.Trim())
+                    .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList(),
+                SystemPrompt = (updated.SystemPrompt ?? "").Trim()
+            };
+
+            var soulPath = Path.Combine(_personalityDir, "soul.json");
+            var json = JsonSerializer.Serialize(clean, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(soulPath, json);
+            _soul = clean;
         }
     }
 
     public string GetSystemPrompt(string? username = null)
     {
-        if (_soul == null) return DefaultSystemPrompt(username);
+        SoulConfig? soul;
+        string? fallbackTxt;
+        lock (_lock)
+        {
+            soul = _soul;
+            fallbackTxt = _fallbackSoulTxt;
+        }
+
+        if (soul == null) return DefaultSystemPrompt(username, fallbackTxt);
 
         var parts = new List<string>();
+        var name = string.IsNullOrWhiteSpace(soul.Name) ? DefaultName : soul.Name.Trim();
+        parts.Add($"You are {name}.");
 
-        if (!string.IsNullOrEmpty(_soul.Name))
-            parts.Add($"You are {_soul.Name}.");
+        if (!string.IsNullOrWhiteSpace(soul.Personality))
+            parts.Add(soul.Personality.Trim());
 
-        if (!string.IsNullOrEmpty(_soul.Personality))
-            parts.Add(_soul.Personality);
+        if (soul.Traits?.Count > 0)
+            parts.Add("Your key traits: " + string.Join(", ", soul.Traits) + ".");
 
-        if (_soul.Traits?.Count > 0)
-            parts.Add("Your key traits: " + string.Join(", ", _soul.Traits) + ".");
-
-        if (!string.IsNullOrEmpty(_soul.SystemPrompt))
-            parts.Add(_soul.SystemPrompt);
+        if (!string.IsNullOrWhiteSpace(soul.SystemPrompt))
+            parts.Add(soul.SystemPrompt.Trim());
 
         // Per-user context
         if (username != null)
@@ -64,16 +141,23 @@ public class PersonalityLoader
             }
         }
 
-        return parts.Count > 0 ? string.Join("\n\n", parts) : DefaultSystemPrompt(username);
+        return parts.Count > 0 ? string.Join("\n\n", parts) : DefaultSystemPrompt(username, fallbackTxt);
     }
 
-    private static string DefaultSystemPrompt(string? username) =>
-        $"You are Ash, a helpful AI assistant.{(username != null ? $" You are speaking with {username}." : "")}";
+    private static string DefaultSystemPrompt(string? username, string? fallbackTxt)
+    {
+        var basePrompt = !string.IsNullOrWhiteSpace(fallbackTxt)
+            ? fallbackTxt
+            : $"You are {DefaultName}, a helpful local AI companion.";
+        return username != null ? $"{basePrompt}\n\nYou are speaking with {username}." : basePrompt;
+    }
 }
 
 public class SoulConfig
 {
     public string? Name { get; set; }
+    public string? Avatar { get; set; }
+    public string? Tagline { get; set; }
     public string? Personality { get; set; }
     public List<string>? Traits { get; set; }
     public string? SystemPrompt { get; set; }

@@ -89,8 +89,8 @@ Download from the [latest release](https://github.com/ssfdre38/haven-server-cs/r
 
 | Platform | Package / Installer | Includes |
 |----------|---------------------|----------|
-| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.2-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
-| **Windows (x64) Portable** | `HavenSuite-v2.0.2-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
+| **Windows (x64) Installer** | `HavenSuite-Setup-v2.0.3-win-x64.exe` | Full GUI wizard (`haven-server-cs` + built-in 1-Click Model Hub, `haven-cpp`, `haven-diffusion`, UCRT DLLs, bind IP & model folder config, Start Menu/Desktop launchers) |
+| **Windows (x64) Portable** | `HavenSuite-v2.0.3-win-x64-portable.zip` | Extract anywhere and run `Start_Haven_Suite.bat` |
 | **Linux / macOS (All-In-One)** | `installer/install-haven-suite.sh` | Builds and installs all 3 engines into `/opt/haven-suite` with `haven-suite` CLI |
 
 **Built-In 1-Click Sovereign Model Hub (zero manual downloads):**
@@ -101,8 +101,8 @@ Open **http://127.0.0.1:18799** and click **`📦 Model Hub`** (or **`Model Hub`
 
 **Windows (build the All-In-One installer locally with Inno Setup 6):**
 ```powershell
-.\installer\build-suite-installer.ps1 -Version 2.0.2
-# Outputs to build\dist\HavenSuite-Setup-v2.0.2-win-x64.exe + portable .zip + SHA256SUMS.txt
+.\installer\build-suite-installer.ps1 -Version 2.0.3
+# Outputs to build\dist\HavenSuite-Setup-v2.0.3-win-x64.exe + portable .zip + SHA256SUMS.txt
 ```
 
 **Linux / macOS (All-In-One installer):**

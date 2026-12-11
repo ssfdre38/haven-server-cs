@@ -43,7 +43,7 @@ public class McpClient : IAsyncDisposable
             {
                 protocolVersion = "2024-11-05",
                 capabilities    = new { },
-                clientInfo      = new { name = "ash-server", version = "1.0" }
+                clientInfo      = new { name = "haven-server-cs", version = "2.0.3" }
             }, ct);
             await DiscoverToolsAsync(ct);
             Connected = true;
@@ -88,7 +88,7 @@ public class McpClient : IAsyncDisposable
             {
                 protocolVersion = "2024-11-05",
                 capabilities    = new { },
-                clientInfo      = new { name = "ash-server", version = "1.0" }
+                clientInfo      = new { name = "haven-server-cs", version = "2.0.3" }
             }, ct);
 
             await SendNotificationAsync("notifications/initialized");

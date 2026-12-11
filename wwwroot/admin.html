@@ -195,8 +195,8 @@ select.form-input{cursor:pointer}
   <aside class="sidebar">
     <div class="sidebar-head">
       <div class="logo">
-        <div class="logo-icon"><img src="/static/icon.png" alt="Ash" style="width:100%;height:100%;object-fit:contain;"></div>
-        <span class="logo-name">Ash Admin</span>
+        <div class="logo-icon"><img src="/static/icon.png" alt="Haven" style="width:100%;height:100%;object-fit:contain;"></div>
+        <span class="logo-name">Haven Admin</span>
         <span class="logo-badge">v2</span>
       </div>
     </div>
@@ -386,7 +386,7 @@ select.form-input{cursor:pointer}
               <tr><td>Device Hostname</td><td id="mesh-device" class="mono txt-muted">—</td></tr>
             </table>
             <p style="font-size:12px; color:var(--text-muted); margin:0;">
-              ✓ You can safely access your Ash Server from any device on your Tailscale mesh network using the secure IP above.
+              ✓ You can safely access your Haven Server CS instance from any device on your Tailscale mesh network using the secure IP above.
             </p>
           </div>
 
@@ -409,9 +409,9 @@ select.form-input{cursor:pointer}
         <div class="card" style="margin-top:20px;">
           <div class="card-title">Mobile App Connection</div>
           <p class="txt-muted" style="font-size:13px; margin-bottom:14px;">
-            Connect the PocketAsh mobile application to this server to chat, check models, and manage sessions on the go.
+            Connect Haven Android or Pocket Ash mobile apps to this server to chat, check models, and manage sessions on the go.
           </p>
-          <button class="btn btn-primary" onclick="showMobilePairingModal()">Connect PocketAsh</button>
+          <button class="btn btn-primary" onclick="showMobilePairingModal()">Connect Mobile App</button>
         </div>
       </div>
 
@@ -571,7 +571,7 @@ select.form-input{cursor:pointer}
             <button class="btn btn-sm btn-primary" onclick="toggleLinkForm()">+ Link Account</button>
           </div>
           <p class="txt-muted" style="font-size:12px;margin-bottom:12px">
-            Link external chat accounts (Discord, Slack, etc.) to ash-server users so chat permissions follow their assigned roles.
+            Link external chat accounts (Discord, Slack, etc.) to Haven Server CS users so chat permissions follow their assigned roles.
           </p>
           <div id="link-add-form" style="display:none;background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:16px;margin-bottom:16px">
             <div style="font-weight:600;font-size:14px;margin-bottom:12px">Link External Account</div>
@@ -719,7 +719,7 @@ select.form-input{cursor:pointer}
           <div class="form-row">
             <div class="form-group">
               <label class="form-label">GCP Project ID (<code>x-goog-user-project</code>)</label>
-              <input type="text" id="goauth-project-id" class="form-input" placeholder="ash-server-oauth">
+              <input type="text" id="goauth-project-id" class="form-input" placeholder="haven-server-oauth">
             </div>
             <div class="form-group">
               <label class="form-label">OAuth Scopes</label>
@@ -728,7 +728,7 @@ select.form-input{cursor:pointer}
           </div>
           <div class="form-group">
             <label class="form-label">Paste <code>client_secret.json</code> <span class="txt-muted">(optional — Desktop or Web app JSON from Google Auth Platform)</span></label>
-            <textarea id="goauth-client-json" class="form-input" rows="3" placeholder='{"installed":{"client_id":"...","project_id":"ash-server-oauth","client_secret":"..."}}' style="font-family:'JetBrains Mono',monospace;font-size:12px;"></textarea>
+            <textarea id="goauth-client-json" class="form-input" rows="3" placeholder='{"installed":{"client_id":"...","project_id":"haven-server-oauth","client_secret":"..."}}' style="font-family:'JetBrains Mono',monospace;font-size:12px;"></textarea>
           </div>
           <div class="row-gap" style="flex-wrap:wrap;margin-bottom:12px;">
             <button class="btn btn-sm btn-primary" onclick="saveGoogleOAuthConfig()">Save Config</button>
@@ -751,7 +751,7 @@ select.form-input{cursor:pointer}
       <!-- Compute Grid -->
       <div class="tab-content" id="grid">
         <p class="txt-muted" style="font-size:12px;margin-bottom:16px">
-          Manage your compute cluster. Link multiple <code>ash-server</code> instances together over your private network (Tailscale) to spread LLM inference workload.
+          Manage your compute cluster. Link multiple <code>haven-server-cs</code> instances together over your private network (Tailscale) to spread LLM inference workload.
         </p>
 
         <!-- Segmented Role Selector -->
@@ -1057,11 +1057,11 @@ select.form-input{cursor:pointer}
         <div id="mobile-pair-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6); z-index:10000; align-items:center; justify-content:center; backdrop-filter:blur(4px);">
           <div class="card" style="width:100%; max-width:480px; margin:20px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:24px; box-shadow:var(--shadow); animation:toastIn 0.2s ease;">
             <div style="font-weight:600; font-size:15px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between;">
-              <span>Connect PocketAsh</span>
+              <span>Connect Mobile Companion</span>
               <button onclick="closeMobilePairingModal()" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:16px;">✕</button>
             </div>
             <p class="txt-muted" style="font-size:12px; margin-bottom:16px;">
-              Scan the QR code with PocketAsh or enter the pairing details manually in the app to establish a secure connection.
+              Scan the QR code with Haven Android / Pocket Ash or enter the pairing details manually in the app to establish a secure connection.
             </p>
             
             <div style="display:flex; flex-direction:column; align-items:center; gap:16px; margin-bottom:20px; background:var(--bg); padding:16px; border-radius:8px; border:1px solid var(--border);">
@@ -1103,7 +1103,7 @@ select.form-input{cursor:pointer}
             <button class="btn btn-sm btn-primary" onclick="toggleChannelForm()">+ Add Channel</button>
           </div>
           <p class="txt-muted" style="font-size:12px;margin-bottom:12px">
-            Configure which external chat channels (Discord, Slack, etc.) can interact with Ash, and what permissions unlinked users get.
+            Configure which external chat channels (Discord, Slack, etc.) can interact with your AI companion, and what permissions unlinked users get.
           </p>
 
           <!-- Add/Edit form -->
@@ -1130,7 +1130,7 @@ select.form-input{cursor:pointer}
               </div>
               <div class="form-group">
                 <label class="form-label">Label <span class="txt-muted">(optional)</span></label>
-                <input type="text" id="channel-label" class="form-input" placeholder="e.g. #ash-chat">
+                <input type="text" id="channel-label" class="form-input" placeholder="e.g. #haven-chat">
               </div>
             </div>
             <div class="form-row">
@@ -1199,6 +1199,20 @@ select.form-input{cursor:pointer}
 
       <!-- Configuration -->
       <div class="tab-content" id="config">
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-title">🎭 AI Companion Identity &amp; Personality <button class="btn btn-primary btn-sm" onclick="saveAdminCompanion()">Save Companion</button></div>
+          <p class="txt-muted" style="font-size:12px;margin-bottom:12px;">Customize your AI companion's name, avatar, personality, and system prompt live — takes effect immediately across Web Chat with no restart.</p>
+          <div class="form-row">
+            <div class="form-group"><label class="form-label">Companion Name</label><input type="text" id="adm-c-name" class="form-input" placeholder="Haven"></div>
+            <div class="form-group"><label class="form-label">Avatar Emoji / Symbol</label><input type="text" id="adm-c-avatar" class="form-input" placeholder="✦"></div>
+          </div>
+          <div class="form-row">
+            <div class="form-group"><label class="form-label">Greeting Tagline</label><input type="text" id="adm-c-tagline" class="form-input" placeholder="Your local sovereign AI companion…"></div>
+            <div class="form-group"><label class="form-label">Traits (comma-separated)</label><input type="text" id="adm-c-traits" class="form-input" placeholder="helpful, clear, sovereign"></div>
+          </div>
+          <div class="form-group"><label class="form-label">Personality &amp; Voice</label><textarea id="adm-c-personality" class="form-input" rows="2" placeholder="Describe the companion personality users want…"></textarea></div>
+          <div class="form-group"><label class="form-label">System Prompt</label><textarea id="adm-c-sysprompt" class="form-input" rows="3" placeholder="Additional behavioral instructions…"></textarea></div>
+        </div>
         <div class="card">
           <div class="card-title">Available Models <button class="btn btn-sm" onclick="loadOllamaModels()">Refresh</button></div>
           <div id="ollama-models-list"><div class="empty"><div class="empty-icon">🤖</div><p>Click Refresh to load models from all enabled backends.</p></div></div>
@@ -1247,7 +1261,7 @@ select.form-input{cursor:pointer}
             <div class="config-block">
               <div class="config-block-title">Storage</div>
               <div class="form-row cols-3">
-                <div class="form-group"><label class="form-label">Database Path</label><input type="text" id="cfg-db-path" class="form-input mono" placeholder="ash_server.db"></div>
+                <div class="form-group"><label class="form-label">Database Path</label><input type="text" id="cfg-db-path" class="form-input mono" placeholder="haven_server.db"></div>
                 <div class="form-group"><label class="form-label">Uploads Directory</label><input type="text" id="cfg-uploads-dir" class="form-input mono" placeholder="uploads"></div>
                 <div class="form-group"><label class="form-label">Max Upload (MB)</label><input type="number" id="cfg-uploads-maxsize" class="form-input" placeholder="10" min="1" max="1000"></div>
               </div>
@@ -1339,7 +1353,7 @@ select.form-input{cursor:pointer}
               <div style="font-size:24px; background:rgba(52, 211, 153, 0.1); border:1px solid rgba(52, 211, 153, 0.2); width:54px; height:54px; border-radius:14px; display:flex; align-items:center; justify-content:center; color:var(--success);">✓</div>
               <div>
                 <h3 style="font-size:15px; font-weight:600; margin-bottom:4px;">You're All Set!</h3>
-                <p style="font-size:13px; color:var(--text-muted);">Ash Server is running the latest version.</p>
+                <p style="font-size:13px; color:var(--text-muted);">Haven Server CS is running the latest version.</p>
               </div>
             </div>
             
@@ -1357,7 +1371,7 @@ select.form-input{cursor:pointer}
               <div style="font-size:24px; background:var(--accent-dim); border:1px solid var(--accent-glow); width:54px; height:54px; border-radius:14px; display:flex; align-items:center; justify-content:center; color:var(--accent);">🎁</div>
               <div>
                 <h3 style="font-size:15px; font-weight:600; margin-bottom:4px;">New Update Available!</h3>
-                <p style="font-size:13px; color:var(--text-muted);">A newer version of Ash Server is available for installation.</p>
+                <p style="font-size:13px; color:var(--text-muted);">A newer version of Haven Server CS is available for installation.</p>
               </div>
             </div>
             
@@ -1472,6 +1486,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     if (tab === 'grid') loadGridNodes();
     if (tab === 'database') loadDatabaseStatus();
     if (tab === 'model-hub') loadAdminModelHub();
+    if (tab === 'config') loadAdminCompanion();
   });
 });
 
@@ -2134,7 +2149,7 @@ async function loadConfigToMenu() {
     document.getElementById('cfg-allow-registration').value = String(config.server?.allow_registration ?? true);
     document.getElementById('cfg-fallback-model').value      = config.ai?.model ?? config.ollama?.model ?? '';
     document.getElementById('cfg-fallback-temp').value       = config.ai?.temperature ?? config.ollama?.temperature ?? 0.7;
-    document.getElementById('cfg-db-path').value            = config.database?.path ?? 'ash_server.db';
+    document.getElementById('cfg-db-path').value            = config.database?.path ?? 'haven_server.db';
     document.getElementById('cfg-uploads-dir').value        = config.uploads?.directory ?? 'uploads';
     document.getElementById('cfg-uploads-maxsize').value    = config.uploads?.max_size_mb ?? 10;
     document.getElementById('cfg-auth-secret').value        = '';
@@ -2262,7 +2277,7 @@ async function loadDatabaseStatus() {
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     
-    pathEl.textContent = data.path || 'ash_server.db';
+    pathEl.textContent = data.path || 'haven_server.db';
     sizeEl.textContent = data.size ? `${(data.size / 1024).toFixed(1)} KB` : '0 KB';
     
     const backups = data.backups || [];
@@ -2854,7 +2869,7 @@ async function loadAudit() {
       return;
     }
     el.innerHTML = `<table class="data-table">
-      <thead><tr><th>Time</th><th>Provider</th><th>Channel</th><th>External User</th><th>Ash User</th><th>Action</th><th>Detail</th></tr></thead>
+      <thead><tr><th>Time</th><th>Provider</th><th>Channel</th><th>External User</th><th>Haven User</th><th>Action</th><th>Detail</th></tr></thead>
       <tbody>${entries.map(e => `<tr>
         <td class="txt-muted" style="font-size:11px;white-space:nowrap">${formatDateTime(e.timestamp)}</td>
         <td><span class="badge">${escHtml(e.provider)}</span></td>
@@ -2998,7 +3013,7 @@ async function checkUpdates(forceManual = false) {
       document.getElementById('utd-current-version').textContent = data.current_version;
       document.getElementById('utd-latest-version').textContent = data.latest_version;
       uptodate.style.display = 'block';
-      if (forceManual) toast('Ash Server is up to date.');
+      if (forceManual) toast('Haven Server CS is up to date.');
     }
   } catch (err) {
     loading.style.display = 'none';
@@ -3448,7 +3463,7 @@ async function addGridWorker() {
     const data = await res.json();
     
     const masterUrl = window.location.origin;
-    const command = `ash-server --worker --master ${masterUrl} --token ${data.token}`;
+    const command = `haven-server-cs --worker --master ${masterUrl} --token ${data.token}`;
     
     alert(`Pairing Token Generated!\n\nToken: ${data.token}\n\nTo link a worker node, run this command on the worker machine:\n\n${command}\n\n(Or paste the token into the 'Worker Mode' form below on that machine's admin panel).`);
     loadGridNodes();
@@ -3721,6 +3736,41 @@ async function adminHubDelete(modelId, modelName) {
     await loadAdminModelHub();
     loadStats();
   } catch (err) { toast('Delete failed: ' + err.message, 'error'); }
+}
+
+async function loadAdminCompanion() {
+  try {
+    const resp = await fetch('/api/companion');
+    if (!resp.ok) return;
+    const c = await resp.json();
+    document.getElementById('adm-c-name').value = c.name || 'Haven';
+    document.getElementById('adm-c-avatar').value = c.avatar || '✦';
+    document.getElementById('adm-c-tagline').value = c.tagline || '';
+    document.getElementById('adm-c-traits').value = (c.traits || []).join(', ');
+    document.getElementById('adm-c-personality').value = c.personality || '';
+    document.getElementById('adm-c-sysprompt').value = c.system_prompt || '';
+  } catch (err) { console.error('loadAdminCompanion:', err); }
+}
+
+async function saveAdminCompanion() {
+  try {
+    const resp = await fetch('/api/companion', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        name: document.getElementById('adm-c-name').value.trim() || 'Haven',
+        avatar: document.getElementById('adm-c-avatar').value.trim() || '✦',
+        tagline: document.getElementById('adm-c-tagline').value.trim(),
+        traits: document.getElementById('adm-c-traits').value.trim(),
+        personality: document.getElementById('adm-c-personality').value.trim(),
+        system_prompt: document.getElementById('adm-c-sysprompt').value.trim()
+      })
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+    toast(`Companion updated to ${d.companion?.name || 'Haven'}!`, 'success');
+    loadStats();
+  } catch (err) { toast('Save failed: ' + err.message, 'error'); }
 }
 </script>
 </body>

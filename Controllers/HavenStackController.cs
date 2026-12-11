@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using AshServer.AI;
 using AshServer.Chat;
+using AshServer.Personality;
 
 namespace AshServer.Controllers;
 
@@ -17,6 +18,7 @@ namespace AshServer.Controllers;
 ///   - haven-cpp (Bare-metal C++20 LLM + Vision + 64-bit HMB Vault)
 ///   - haven-diffusion (Bare-metal C++20 Diffusion + Multi-LoRA + ESRGAN)
 ///   - Built-in Sovereign Model Hub (1-Click Barrer Software / Hugging Face downloader)
+///   - Dynamic AI Companion Personality customization (/api/companion)
 /// </summary>
 [ApiController]
 [Route("api")]
@@ -27,6 +29,7 @@ public class HavenStackController : ControllerBase
     private readonly HavenDiffusionService _diffusion;
     private readonly HavenHmbService _hmb;
     private readonly HavenModelHubService _modelHub;
+    private readonly PersonalityLoader _personality;
     private readonly PromptGuard _promptGuard;
 
     private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
@@ -37,6 +40,7 @@ public class HavenStackController : ControllerBase
         HavenDiffusionService diffusion,
         HavenHmbService hmb,
         HavenModelHubService modelHub,
+        PersonalityLoader personality,
         PromptGuard promptGuard)
     {
         _profiler = profiler;
@@ -44,6 +48,7 @@ public class HavenStackController : ControllerBase
         _diffusion = diffusion;
         _hmb = hmb;
         _modelHub = modelHub;
+        _personality = personality;
         _promptGuard = promptGuard;
     }
 
@@ -70,7 +75,7 @@ public class HavenStackController : ControllerBase
             control_plane = new
             {
                 name = "haven-server-cs",
-                version = "2.0.2",
+                version = "2.0.3",
                 runtime = ".NET 10"
             },
             llm = new
@@ -358,5 +363,86 @@ public class HavenStackController : ControllerBase
 
         var (ok, message) = _modelHub.DeleteInstalledModel(model);
         return ok ? Ok(new { ok = true, message }) : StatusCode(400, new { ok = false, error = message });
+    }
+
+    // ── Dynamic AI Companion Identity & Personality ───────────────────────────
+
+    [AllowAnonymous]
+    [HttpGet("companion")]
+    public IActionResult GetCompanion()
+    {
+        var p = _personality.GetProfile();
+        return Ok(new
+        {
+            name = p.Name,
+            avatar = p.Avatar,
+            tagline = p.Tagline,
+            personality = p.Personality,
+            traits = p.Traits ?? new List<string>(),
+            system_prompt = p.SystemPrompt
+        });
+    }
+
+    [Authorize]
+    [HttpPut("companion")]
+    public IActionResult UpdateCompanion([FromBody] JsonElement body)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges are required to update companion personality." });
+
+        static string? Str(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+                if (el.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String)
+                    return v.GetString();
+            return null;
+        }
+
+        var current = _personality.GetProfile();
+        var traits = current.Traits ?? new List<string>();
+        if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("traits", out var traitsEl))
+        {
+            if (traitsEl.ValueKind == JsonValueKind.Array)
+            {
+                traits = traitsEl.EnumerateArray()
+                    .Where(x => x.ValueKind == JsonValueKind.String)
+                    .Select(x => x.GetString() ?? "")
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .ToList();
+            }
+            else if (traitsEl.ValueKind == JsonValueKind.String)
+            {
+                traits = (traitsEl.GetString() ?? "")
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .ToList();
+            }
+        }
+
+        var updated = new SoulConfig
+        {
+            Name = Str(body, "name") ?? current.Name,
+            Avatar = Str(body, "avatar") ?? current.Avatar,
+            Tagline = Str(body, "tagline") ?? current.Tagline,
+            Personality = Str(body, "personality") ?? current.Personality,
+            Traits = traits,
+            SystemPrompt = Str(body, "system_prompt", "systemPrompt") ?? current.SystemPrompt
+        };
+
+        _personality.Save(updated);
+        var saved = _personality.GetProfile();
+        return Ok(new
+        {
+            ok = true,
+            companion = new
+            {
+                name = saved.Name,
+                avatar = saved.Avatar,
+                tagline = saved.Tagline,
+                personality = saved.Personality,
+                traits = saved.Traits ?? new List<string>(),
+                system_prompt = saved.SystemPrompt
+            }
+        });
     }
 }

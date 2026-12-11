@@ -16,20 +16,20 @@ public record UpdateCheckResult(
 
 public class UpdateManager
 {
-    public static readonly string CurrentVersion = "1.2.0";
+    public static readonly string CurrentVersion = "2.0.3";
     private static readonly HttpClient Http = new();
 
     static UpdateManager()
     {
         // GitHub API requires a User-Agent header
-        Http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("AshServer-Updater", "1.0.0"));
+        Http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("HavenServer-Updater", "2.0.3"));
     }
 
     public async Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken ct = default)
     {
         try
         {
-            var url = "https://api.github.com/repos/ssfdre38/ash-server/releases/latest";
+            var url = "https://api.github.com/repos/ssfdre38/haven-server-cs/releases/latest";
             var resp = await Http.GetAsync(url, ct);
             if (!resp.IsSuccessStatusCode)
                 return new UpdateCheckResult(false, CurrentVersion, CurrentVersion, "Failed to check updates (GitHub API error)", "");
@@ -120,7 +120,7 @@ public class UpdateManager
         {
             // Binary might not be extension-matched in custom zips, look for any match
             newExeSource = Directory.GetFiles(extractDir)
-                .FirstOrDefault(f => string.Equals(Path.GetFileNameWithoutExtension(f), "ash-server", StringComparison.OrdinalIgnoreCase)) ?? newExeSource;
+                .FirstOrDefault(f => string.Equals(Path.GetFileNameWithoutExtension(f), "haven-server-cs", StringComparison.OrdinalIgnoreCase)) ?? newExeSource;
         }
 
         File.Copy(newExeSource, currentExePath, true);
@@ -176,7 +176,7 @@ public class UpdateManager
             if (isService)
             {
                 // Service Mode: Stop and start the service
-                cmdArgs = "/c timeout /t 2 & sc stop ash-server & sc start ash-server";
+                cmdArgs = "/c timeout /t 2 & sc stop haven-server-cs & sc start haven-server-cs";
             }
             else
             {
@@ -197,7 +197,7 @@ public class UpdateManager
 
             if (isSystemd)
             {
-                shellCmd = "sleep 2 && sudo systemctl restart ash-server";
+                shellCmd = "sleep 2 && sudo systemctl restart haven-server-cs";
             }
             else
             {
@@ -218,7 +218,7 @@ public class UpdateManager
 
             if (isLaunchd)
             {
-                shellCmd = "sleep 2 && launchctl stop ash-server && launchctl start ash-server";
+                shellCmd = "sleep 2 && launchctl stop haven-server-cs && launchctl start haven-server-cs";
             }
             else
             {

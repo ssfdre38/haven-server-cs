@@ -195,11 +195,11 @@ public class ConversationsController : ControllerBase
     {
         var sb = new System.Text.StringBuilder();
         sb.AppendLine($"# {conv.Title}");
-        sb.AppendLine($"> Exported from Ash Server — {conv.CreatedAt}");
+        sb.AppendLine($"> Exported from Haven Server CS — {conv.CreatedAt}");
         sb.AppendLine();
         foreach (var m in messages)
         {
-            sb.AppendLine(m.Role == "user" ? "**You:**" : "**Ash:**");
+            sb.AppendLine(m.Role == "user" ? "**You:**" : "**Assistant:**");
             sb.AppendLine();
             sb.AppendLine(m.Content);
             sb.AppendLine();
@@ -215,7 +215,7 @@ public class ConversationsController : ControllerBase
         sb.AppendLine();
         foreach (var m in messages)
         {
-            sb.AppendLine($"{(m.Role == "user" ? "You" : "Ash")}: {m.Content}");
+            sb.AppendLine($"{(m.Role == "user" ? "You" : "Assistant")}: {m.Content}");
             sb.AppendLine();
         }
         return sb.ToString();
@@ -691,7 +691,7 @@ public class AdminController : ControllerBase
         var recentSignups = await _db.CountRecentUsers(7);
 
         var personalityDir    = _config["PersonalityDir"] ?? "personality";
-        var aiName            = _personality.AiName ?? "Ash";
+        var aiName            = _personality.AiName;
 
         // Pull the active model from the backend (same fallback logic as chat)
         var allModels    = await _backends.ListAllModels();
@@ -909,7 +909,7 @@ public class AdminController : ControllerBase
             await _oauth.CompleteAuthorizationAsync(code, state, ct);
             _backends.Invalidate();
             return Content(AshServer.AI.GoogleOAuthService.BuildResultHtml(
-                true, "Google OAuth connected cleanly to Ash Server. You can close this window."), "text/html");
+                true, "Google OAuth connected cleanly to Haven Server CS. You can close this window."), "text/html");
         }
         catch (Exception ex)
         {

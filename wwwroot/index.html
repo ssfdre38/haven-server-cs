@@ -347,8 +347,8 @@
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-header">
       <div class="sidebar-logo">
-        <div class="sidebar-logo-icon"><img src="/static/icon.png" alt="Ash" style="width:100%;height:100%;object-fit:contain;"></div>
-        <span class="sidebar-logo-text">Ash</span>
+        <div class="sidebar-logo-icon"><img src="/static/icon.png" alt="Haven" style="width:100%;height:100%;object-fit:contain;"></div>
+        <span class="sidebar-logo-text">Haven</span>
         <span class="sidebar-logo-badge" id="version-badge">v2</span>
       </div>
       <div class="model-select-wrap">
@@ -392,7 +392,7 @@
       </button>
       <div class="status-dot" id="status-dot"></div>
       <div>
-        <div class="header-title" id="chat-title">Ash</div>
+        <div class="header-title" id="chat-title">Haven</div>
         <div class="header-subtitle" id="chat-model-label">Select a model</div>
       </div>
       <div class="header-actions">
@@ -423,9 +423,9 @@
     <div class="messages-area" id="messages-area">
       <div class="messages-inner" id="messages-inner">
         <div class="welcome" id="welcome-screen">
-          <div class="welcome-icon">🌸</div>
-          <div class="welcome-title">Hey, I'm Ash</div>
-          <div class="welcome-sub">Your local AI assistant. Ask me anything — I'm running entirely on your machine.</div>
+          <div class="welcome-icon" id="welcome-icon">✦</div>
+          <div class="welcome-title" id="welcome-title">Hey, I'm Haven</div>
+          <div class="welcome-sub" id="welcome-sub">Your local sovereign AI companion — running 100% on your hardware.</div>
           <div id="no-models-banner" style="display:none;max-width:520px;margin:4px auto 8px;padding:12px 16px;border-radius:12px;background:linear-gradient(135deg,rgba(139,92,246,0.18),rgba(6,182,212,0.14));border:1px solid rgba(6,182,212,0.45);text-align:center;">
             <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">🚀 No LLM model loaded yet — Ready to get started?</div>
             <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Download Gemma 4.5 Turbo, Ava 4.5 26B MoE, Haven Chat v5.0 &amp; DreamShaper 8 LCM in 1 click.</div>
@@ -433,9 +433,9 @@
           </div>
           <div class="welcome-chips">
             <div class="chip" onclick="openModelHub()" style="border-color:rgba(6,182,212,0.5);color:#67e8f9;">📦 Download Sovereign Models</div>
+            <div class="chip" onclick="openCompanionCustomizer()" style="border-color:rgba(167,139,250,0.5);color:#c4b5fd;">🎭 Customize Companion</div>
             <div class="chip" onclick="quickPrompt('/imagine minimal glowing cyan hexagon emblem on dark obsidian background')">🎨 /imagine artwork</div>
             <div class="chip" onclick="quickPrompt('Explain how transformers work')">Explain transformers</div>
-            <div class="chip" onclick="quickPrompt('Write a Python function to sort a list of dicts')">Python code</div>
           </div>
         </div>
       </div>
@@ -450,7 +450,7 @@
           <button class="attach-btn" id="attach-btn" onclick="document.getElementById('file-input').click()" title="Attach file">
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M12.5 6.5l-6 6a3.5 3.5 0 01-4.95-4.95l6-6a2 2 0 012.83 2.83l-6 6a.5.5 0 01-.71-.71l5.3-5.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <textarea class="input-field" id="input-field" placeholder="Message Ash…" rows="1" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+          <textarea class="input-field" id="input-field" placeholder="Message Haven…" rows="1" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
           <button class="send-btn" id="send-btn" onclick="sendMessage()" disabled>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 14L14 8 2 2v4.5l8 1.5-8 1.5V14z" fill="currentColor"/></svg>
           </button>
@@ -587,6 +587,7 @@
     </div>
     <div class="modal-tabs">
       <button class="modal-tab active" id="tab-profile" onclick="switchTab('profile')">Profile</button>
+      <button class="modal-tab" id="tab-companion" onclick="switchTab('companion')">🎭 Companion</button>
       <button class="modal-tab" id="tab-security" onclick="switchTab('security')">Security</button>
     </div>
 
@@ -618,9 +619,36 @@
       <div class="settings-section" style="margin-top:16px; border-top:1px solid var(--border); padding-top:16px;">
         <div class="settings-label">Mobile Companion</div>
         <div style="font-size:12.5px; color:var(--text-muted); margin-bottom:8px;">
-          Connect the PocketAsh mobile app to chat on your device.
+          Connect Haven Android or Pocket Ash on your phone to chat over your private network.
         </div>
-        <button class="save-btn" style="background:var(--accent); color:#fff; border:none;" onclick="showMobilePairingModal()">Connect PocketAsh</button>
+        <button class="save-btn" style="background:var(--accent); color:#fff; border:none;" onclick="showMobilePairingModal()">Connect Mobile App</button>
+      </div>
+    </div>
+
+    <!-- Companion Personality tab -->
+    <div class="modal-body" id="settings-companion" style="display:none">
+      <div class="settings-section">
+        <div class="settings-label">Quick Presets</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+          <button type="button" class="icon-btn" onclick="applyCompanionPreset('haven')">✦ Haven (Assistant)</button>
+          <button type="button" class="icon-btn" onclick="applyCompanionPreset('forge')">⚡ Forge (Coder)</button>
+          <button type="button" class="icon-btn" onclick="applyCompanionPreset('nova')">🌌 Nova (Creative)</button>
+          <button type="button" class="icon-btn" onclick="applyCompanionPreset('warm')">🌿 Sage (Companion)</button>
+        </div>
+      </div>
+      <div class="settings-section">
+        <div style="display:grid;grid-template-columns:1fr 90px;gap:8px;">
+          <div class="form-group"><label class="form-label">Companion Name</label><input class="form-input" id="c-name" type="text" placeholder="e.g. Haven, Nova, Jarvis…"></div>
+          <div class="form-group"><label class="form-label">Avatar</label><input class="form-input" id="c-avatar" type="text" placeholder="✦" style="text-align:center;"></div>
+        </div>
+        <div class="form-group"><label class="form-label">Greeting Tagline</label><input class="form-input" id="c-tagline" type="text" placeholder="Your local sovereign AI companion…"></div>
+        <div class="form-group"><label class="form-label">Personality &amp; Voice</label><textarea class="form-input" id="c-personality" rows="2" placeholder="Describe their vibe, tone, and personality…"></textarea></div>
+        <div class="form-group"><label class="form-label">Traits (comma-separated)</label><input class="form-input" id="c-traits" type="text" placeholder="thoughtful, concise, witty, sovereign"></div>
+        <div class="form-group"><label class="form-label">Custom System Prompt</label><textarea class="form-input" id="c-sysprompt" rows="3" placeholder="Additional behavioral instructions…"></textarea></div>
+      </div>
+      <div class="modal-footer" style="padding:0">
+        <button class="save-btn" id="save-companion-btn" onclick="saveCompanion()">Save Companion Identity</button>
+        <div class="settings-msg" id="companion-msg"></div>
       </div>
     </div>
 
@@ -643,12 +671,12 @@
 <div class="modal-overlay" id="mobile-pair-modal" style="display:none; z-index:10000;" onclick="closeMobilePairingOnBg(event)">
   <div class="modal" style="max-width:440px; text-align:center;">
     <div class="modal-header">
-      <span class="modal-title">Connect PocketAsh</span>
+      <span class="modal-title">Connect Mobile Companion</span>
       <button class="modal-close" onclick="closeMobilePairingModal()">×</button>
     </div>
     <div class="modal-body" style="display:flex; flex-direction:column; gap:16px;">
       <p style="font-size:13px; color:var(--text-muted); text-align:left; margin:0;">
-        Scan the QR code with PocketAsh or enter the pairing details manually in the app to establish a secure connection.
+        Scan the QR code with Haven Android / Pocket Ash or enter the pairing details manually to establish a secure connection.
       </p>
       
       <div style="display:flex; flex-direction:column; align-items:center; gap:16px; background:var(--bg); padding:16px; border-radius:8px; border:1px solid var(--border);">
@@ -767,6 +795,7 @@ function doLogout() {
 // ── Boot ───────────────────────────────────────────────────────────────────
 async function initApp() {
   // Check server auth config
+  loadCompanionProfile();
   let requireAuth = true, allowRegistration = true, hasUsers = true;
   try {
     const cfg = await fetch('/api/auth/config');
@@ -1117,9 +1146,9 @@ function appendMessage(role, content, streaming, images, timestamp) {
   const row = document.createElement('div');
   row.className = `msg-row ${role}`;
 
-  const avatarInit = role === 'assistant' ? '🌸' : (currentUser?.username?.[0]?.toUpperCase() || 'U');
+  const avatarInit = role === 'assistant' ? escHtml(companionProfile.avatar || '✦') : (currentUser?.username?.[0]?.toUpperCase() || 'U');
   const avatarClass = role === 'assistant' ? 'ash' : 'user-av';
-  const name = role === 'assistant' ? 'Ash' : (currentUser?.username || 'You');
+  const name = role === 'assistant' ? (companionProfile.name || 'Haven') : (currentUser?.username || 'You');
   const ts = parseSqliteDate(timestamp) || new Date();
   const time = ts.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
 
@@ -1165,7 +1194,7 @@ function handleTyping(show) {
     const inner = document.getElementById('messages-inner');
     typingRow = document.createElement('div');
     typingRow.className = 'typing-row';
-    typingRow.innerHTML = `<div class="msg-avatar ash">🌸</div><div class="typing-bubble"><span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span></div>`;
+    typingRow.innerHTML = `<div class="msg-avatar ash">${escHtml(companionProfile.avatar || '✦')}</div><div class="typing-bubble"><span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span></div>`;
     inner.appendChild(typingRow);
     scrollBottom();
   } else if (!show) {
@@ -1430,9 +1459,145 @@ function closeSettingsOnBg(e) { if (e.target === document.getElementById('settin
 
 function switchTab(tab) {
   document.getElementById('settings-profile').style.display = tab === 'profile' ? '' : 'none';
+  document.getElementById('settings-companion').style.display = tab === 'companion' ? '' : 'none';
   document.getElementById('settings-security').style.display = tab === 'security' ? '' : 'none';
   document.getElementById('tab-profile').className = 'modal-tab' + (tab === 'profile' ? ' active' : '');
+  document.getElementById('tab-companion').className = 'modal-tab' + (tab === 'companion' ? ' active' : '');
   document.getElementById('tab-security').className = 'modal-tab' + (tab === 'security' ? ' active' : '');
+  if (tab === 'companion') populateCompanionForm();
+}
+
+// ── Dynamic AI Companion Identity & Persona ───────────────────────────────
+let companionProfile = {
+  name: 'Haven',
+  avatar: '✦',
+  tagline: 'Your local sovereign AI companion — running 100% on your hardware.',
+  personality: '',
+  traits: [],
+  system_prompt: ''
+};
+
+async function loadCompanionProfile() {
+  try {
+    const res = await fetch('/api/companion');
+    if (!res.ok) return;
+    const d = await res.json();
+    companionProfile = {
+      name: d.name || 'Haven',
+      avatar: d.avatar || '✦',
+      tagline: d.tagline || 'Your local sovereign AI companion — running 100% on your hardware.',
+      personality: d.personality || '',
+      traits: Array.isArray(d.traits) ? d.traits : [],
+      system_prompt: d.system_prompt || ''
+    };
+    applyCompanionToUI();
+  } catch {}
+}
+
+function applyCompanionToUI() {
+  const n = companionProfile.name || 'Haven';
+  const av = companionProfile.avatar || '✦';
+  const tag = companionProfile.tagline || 'Your local sovereign AI companion — running 100% on your hardware.';
+  document.title = `${n} — Haven AI Suite`;
+  const titleEl = document.getElementById('chat-title');
+  if (titleEl) titleEl.textContent = n;
+  const wIcon = document.getElementById('welcome-icon');
+  if (wIcon) wIcon.textContent = av;
+  const wTitle = document.getElementById('welcome-title');
+  if (wTitle) wTitle.textContent = `Hey, I'm ${n}`;
+  const wSub = document.getElementById('welcome-sub');
+  if (wSub) wSub.textContent = tag;
+  const inputEl = document.getElementById('input-field');
+  if (inputEl) inputEl.placeholder = `Message ${n}…`;
+}
+
+function openCompanionCustomizer() {
+  if (typeof openSettings === 'function') openSettings();
+  else document.getElementById('settings-modal').style.display = 'flex';
+  switchTab('companion');
+}
+
+function populateCompanionForm() {
+  document.getElementById('c-name').value = companionProfile.name || 'Haven';
+  document.getElementById('c-avatar').value = companionProfile.avatar || '✦';
+  document.getElementById('c-tagline').value = companionProfile.tagline || '';
+  document.getElementById('c-personality').value = companionProfile.personality || '';
+  document.getElementById('c-traits').value = (companionProfile.traits || []).join(', ');
+  document.getElementById('c-sysprompt').value = companionProfile.system_prompt || '';
+  const msg = document.getElementById('companion-msg');
+  if (msg) msg.textContent = '';
+}
+
+function applyCompanionPreset(key) {
+  const presets = {
+    haven: {
+      name: 'Haven', avatar: '✦',
+      tagline: 'Your local sovereign AI companion — running 100% on your hardware.',
+      personality: 'Clear, grounded, helpful, and direct.',
+      traits: 'helpful, clear, sovereign, sharp',
+      system_prompt: 'Be accurate, concise, and practical. Format code and answers cleanly in Markdown.'
+    },
+    forge: {
+      name: 'Forge', avatar: '⚡',
+      tagline: 'Local systems & code co-engineer.',
+      personality: 'Pragmatic, deeply technical, zero fluff, loves bare-metal performance and clean code.',
+      traits: 'pragmatic, rigorous, concise, systems-minded',
+      system_prompt: 'Give production-grade code, surface edge cases early, and keep explanations crisp.'
+    },
+    nova: {
+      name: 'Nova', avatar: '🌌',
+      tagline: 'Creative brainstorming, worldbuilding & visual arts partner.',
+      personality: 'Imaginative, expressive, curious, and collaborative.',
+      traits: 'creative, expressive, visual, imaginative',
+      system_prompt: 'Help craft rich stories, concepts, and detailed /imagine visual art prompts.'
+    },
+    warm: {
+      name: 'Sage', avatar: '🌿',
+      tagline: 'Your thoughtful, friendly daily companion.',
+      personality: 'Warm, empathetic, conversational, and attentive with persistent long-term memory.',
+      traits: 'warm, supportive, thoughtful, authentic',
+      system_prompt: 'Be genuinely warm, natural, and conversational without sounding stiff or robotic.'
+    }
+  };
+  const p = presets[key];
+  if (!p) return;
+  document.getElementById('c-name').value = p.name;
+  document.getElementById('c-avatar').value = p.avatar;
+  document.getElementById('c-tagline').value = p.tagline;
+  document.getElementById('c-personality').value = p.personality;
+  document.getElementById('c-traits').value = p.traits;
+  document.getElementById('c-sysprompt').value = p.system_prompt;
+}
+
+async function saveCompanion() {
+  const msg = document.getElementById('companion-msg');
+  const btn = document.getElementById('save-companion-btn');
+  btn.disabled = true; msg.textContent = '';
+  try {
+    const res = await fetch('/api/companion', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({
+        name: document.getElementById('c-name').value.trim() || 'Haven',
+        avatar: document.getElementById('c-avatar').value.trim() || '✦',
+        tagline: document.getElementById('c-tagline').value.trim(),
+        personality: document.getElementById('c-personality').value.trim(),
+        traits: document.getElementById('c-traits').value.trim(),
+        system_prompt: document.getElementById('c-sysprompt').value.trim()
+      })
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+    companionProfile = d.companion || companionProfile;
+    applyCompanionToUI();
+    msg.textContent = `Saved! Meet ${companionProfile.name}.`;
+    msg.className = 'settings-msg ok';
+    toast(`Companion updated to ${companionProfile.name}!`, 'success');
+  } catch (e) {
+    msg.textContent = e.message;
+    msg.className = 'settings-msg err';
+  }
+  btn.disabled = false;
 }
 
 async function saveEmail() {
