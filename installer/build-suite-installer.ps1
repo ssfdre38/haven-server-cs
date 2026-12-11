@@ -91,8 +91,17 @@ foreach ($dll in @("libc++.dll", "libunwind.dll", "libomp.dll")) {
     Write-Host "  + $dll ($((Get-Item $srcDll).Length) bytes)"
 }
 
-# 5. Stage unified launchers, icon, and license documents
+# 5. Stage unified launchers, WhatsApp QR bridge script, icon, and license documents
 Copy-Item (Join-Path $RepoRoot "scripts\haven-stack.ps1") (Join-Path $StageDir "scripts\") -Force
+$waSrc = Join-Path $RepoRoot "scripts\whatsapp-bridge"
+if (Test-Path $waSrc) {
+    $waDst = Join-Path $StageDir "scripts\whatsapp-bridge"
+    New-Item -ItemType Directory -Force -Path $waDst | Out-Null
+    foreach ($wf in @("index.js", "package.json", "README.md")) {
+        $wp = Join-Path $waSrc $wf
+        if (Test-Path $wp) { Copy-Item $wp $waDst -Force }
+    }
+}
 Copy-Item (Join-Path $PSScriptRoot "Start_Haven_Suite.bat") $StageDir -Force
 Copy-Item (Join-Path $PSScriptRoot "Stop_Haven_Suite.bat") $StageDir -Force
 Copy-Item (Join-Path $PSScriptRoot "haven-suite.ico") $StageDir -Force
@@ -104,6 +113,7 @@ Copy-Item (Join-Path $RepoRoot "RESELL_COMMERCIAL_LICENSE.md") $StageDir -Force
 # 5.5 Hard security hygiene gate before packaging
 $forbidden = Get-ChildItem -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
     $_.FullName -match 'wwwroot\\uploads' -or
+    $_.FullName -match 'whatsapp-bridge\\(auth_state|node_modules)' -or
     $_.Name -match '\.(db|db-wal|db-shm|hmb)$' -or
     $_.Name -match '^(config|appsettings|appsettings\.Development|google_oauth.*|.*client_secret.*)\.json$'
 }

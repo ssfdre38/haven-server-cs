@@ -23,6 +23,9 @@ public class Program
         // Suppress default URL bindings from launchSettings/environment variables to prevent Kestrel override warnings at startup
         Environment.SetEnvironmentVariable("ASPNETCORE_URLS", null);
 
+        // Clean up any leftover .old binaries and temp_update staging folder from a prior OTA restart
+        UpdateManager.CleanupPreviousUpdateArtifacts();
+
         // ── Service management commands ─────────────────────────────────────
         if (args.Length > 0)
         {
@@ -454,7 +457,7 @@ public class Program
         }
 
         Console.WriteLine($"""
-            ⬡ Haven Server CS v2.0.0 starting on http://{(isMeshOnly && detectedMeshIp != null ? detectedMeshIp.ToString() : host)}:{port}
+            ⬡ Haven Server CS v{UpdateManager.CurrentVersion} starting on http://{(isMeshOnly && detectedMeshIp != null ? detectedMeshIp.ToString() : host)}:{port}
                Database  : {dbPath}
                LLM Engine: {profiler.ActiveLlmEngine} ({profiler.ActiveLlmUrl})
                Diffusion : {profiler.ActiveDiffusionEngine} ({profiler.ActiveDiffusionUrl})

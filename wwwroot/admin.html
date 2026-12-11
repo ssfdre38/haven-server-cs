@@ -264,6 +264,7 @@ select.form-input{cursor:pointer}
       <button class="nav-item" data-tab="updates" data-title="Update Center" data-sub="Check and install system updates">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
         Update Center
+        <span id="nav-update-badge" class="badge badge-accent" style="display:none; margin-left:auto; font-size:9.5px; padding:1px 6px;">New</span>
       </button>
     </nav>
     <div class="sidebar-foot">
@@ -1622,11 +1623,23 @@ select.form-input{cursor:pointer}
       <div class="tab-content" id="updates">
         <div class="card" style="position:relative; overflow:hidden;">
           <div style="position:absolute; top:0; right:0; width:150px; height:150px; background:radial-gradient(circle, var(--accent-glow) 0%, transparent 70%); pointer-events:none;"></div>
-          <div class="card-title">Update Center</div>
+          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span>🔄 OTA Update Center</span>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-muted); font-weight:400;">
+                <span>Channel:</span>
+                <select id="update-channel-select" class="form-input" style="padding:3px 8px; font-size:12px; height:auto; width:auto; margin:0;" onchange="checkUpdates(true)">
+                  <option value="stable">Stable</option>
+                  <option value="prerelease">Pre-release</option>
+                </select>
+              </label>
+              <button class="btn btn-sm" onclick="checkUpdates(true)">↻ Check Now</button>
+            </div>
+          </div>
           
           <div id="update-loading" style="display:flex; flex-direction:column; align-items:center; justify-content:center; padding:40px 20px;">
             <div class="spinner" style="width:36px; height:36px; border:3px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; margin-bottom:16px;"></div>
-            <div style="font-weight:500; color:var(--text-muted);">Checking for updates...</div>
+            <div style="font-weight:500; color:var(--text-muted);">Checking GitHub Releases &amp; SHA-256 manifests...</div>
           </div>
           
           <div id="update-uptodate" style="display:none; padding:10px 0;">
@@ -1634,17 +1647,20 @@ select.form-input{cursor:pointer}
               <div style="font-size:24px; background:rgba(52, 211, 153, 0.1); border:1px solid rgba(52, 211, 153, 0.2); width:54px; height:54px; border-radius:14px; display:flex; align-items:center; justify-content:center; color:var(--success);">✓</div>
               <div>
                 <h3 style="font-size:15px; font-weight:600; margin-bottom:4px;">You're All Set!</h3>
-                <p style="font-size:13px; color:var(--text-muted);">Haven Server CS is running the latest version.</p>
+                <p style="font-size:13px; color:var(--text-muted);">Haven Server CS is running the latest verified release.</p>
               </div>
             </div>
             
-            <table class="kv-table" style="max-width:400px; margin-bottom:20px;">
-              <tr><td>Current Version</td><td><span class="badge badge-accent">v<span id="utd-current-version">1.1.1</span></span></td></tr>
-              <tr><td>Latest Version</td><td><span class="badge badge-success">v<span id="utd-latest-version">1.1.1</span></span></td></tr>
-              <tr><td>Status</td><td class="txt-success" style="font-weight:500;">Up to date</td></tr>
+            <table class="kv-table" style="max-width:560px; margin-bottom:20px;">
+              <tr><td>Current Version</td><td><span class="badge badge-accent">v<span id="utd-current-version">—</span></span></td></tr>
+              <tr><td>Latest Release</td><td><span class="badge badge-success">v<span id="utd-latest-version">—</span></span></td></tr>
+              <tr><td>Runtime &amp; Mode</td><td id="utd-runtime-mode" class="mono txt-muted">—</td></tr>
+              <tr><td>Status</td><td class="txt-success" style="font-weight:500;">Up to date · SHA-256 OTA Ready</td></tr>
             </table>
             
-            <button class="btn" onclick="checkUpdates(true)">Check Again</button>
+            <div id="utd-links" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+              <button class="btn" onclick="checkUpdates(true)">Check Again</button>
+            </div>
           </div>
 
           <div id="update-available" style="display:none; padding:10px 0;">
@@ -1652,23 +1668,31 @@ select.form-input{cursor:pointer}
               <div style="font-size:24px; background:var(--accent-dim); border:1px solid var(--accent-glow); width:54px; height:54px; border-radius:14px; display:flex; align-items:center; justify-content:center; color:var(--accent);">🎁</div>
               <div>
                 <h3 style="font-size:15px; font-weight:600; margin-bottom:4px;">New Update Available!</h3>
-                <p style="font-size:13px; color:var(--text-muted);">A newer version of Haven Server CS is available for installation.</p>
+                <p style="font-size:13px; color:var(--text-muted);">Verified with SHA-256 integrity checks and automatic rollback protection.</p>
               </div>
             </div>
             
-            <table class="kv-table" style="max-width:400px; margin-bottom:20px;">
-              <tr><td>Current Version</td><td><span class="badge badge-muted">v<span id="avail-current-version">1.1.1</span></span></td></tr>
-              <tr><td>New Version</td><td><span class="badge badge-accent">v<span id="avail-latest-version">1.1.1</span></span></td></tr>
-              <tr><td>Platform Match</td><td><span class="badge badge-success" id="avail-platform-match">Yes</span></td></tr>
+            <table class="kv-table" style="max-width:620px; margin-bottom:16px;">
+              <tr><td>Current Version</td><td><span class="badge badge-muted">v<span id="avail-current-version">—</span></span></td></tr>
+              <tr><td>New Version</td><td><span class="badge badge-accent">v<span id="avail-latest-version">—</span></span> <span id="avail-published" class="txt-muted" style="font-size:11.5px; margin-left:8px;"></span></td></tr>
+              <tr><td>Runtime &amp; Mode</td><td id="avail-runtime-mode" class="mono txt-muted">—</td></tr>
+              <tr><td>Server OTA Package</td><td><span class="badge badge-success" id="avail-platform-match">Checking...</span> <span id="avail-sha-badge" class="mono txt-muted" style="font-size:11px; margin-left:6px;"></span></td></tr>
+              <tr id="avail-suite-row" style="display:none;"><td>Full Haven Suite OTA</td><td><span class="badge badge-accent" id="avail-suite-info">—</span> <span id="avail-suite-sha" class="mono txt-muted" style="font-size:11px; margin-left:6px;"></span></td></tr>
             </table>
+
+            <div id="avail-disabled-notice" style="display:none; margin-bottom:16px; padding:10px 12px; border-radius:8px; border:1px solid rgba(251,191,36,0.35); background:rgba(251,191,36,0.08); font-size:12.5px; color:var(--warning);"></div>
 
             <div style="margin-bottom:20px;">
               <div style="font-size:11px; font-weight:600; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:8px;">Release Notes</div>
               <div id="update-notes" class="json-editor" style="min-height:120px; max-height:240px; overflow-y:auto; font-family:inherit; font-size:13px; color:var(--text); background:var(--surface2); border:1px solid var(--border); padding:12px; border-radius:var(--radius-sm); white-space:pre-wrap; line-height:1.5;"></div>
             </div>
 
-            <div style="display:flex; gap:12px;">
-              <button class="btn btn-primary" id="btn-apply-update" onclick="applyUpdate()">Install Update Now</button>
+            <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+              <button class="btn btn-primary" id="btn-apply-update" onclick="applyUpdate('server')">⚡ Install Server OTA</button>
+              <button class="btn btn-primary" id="btn-apply-suite" style="display:none;" onclick="applyUpdate('suite')">🚀 Install Full Haven Suite OTA</button>
+              <a class="btn" id="btn-release-page" href="#" target="_blank" style="display:none; text-decoration:none;">GitHub Release ↗</a>
+              <a class="btn" id="btn-suite-installer" href="#" target="_blank" style="display:none; text-decoration:none;">Windows Setup .exe ↗</a>
+              <a class="btn" id="btn-linux-pkg" href="#" target="_blank" style="display:none; text-decoration:none;">Linux .deb ↗</a>
               <button class="btn" onclick="checkUpdates(true)">Check Again</button>
             </div>
           </div>
@@ -1677,18 +1701,27 @@ select.form-input{cursor:pointer}
             <div style="display:flex; align-items:center; gap:16px; margin-bottom:20px;">
               <div style="font-size:24px; background:rgba(248, 113, 113, 0.1); border:1px solid rgba(248, 113, 113, 0.2); width:54px; height:54px; border-radius:14px; display:flex; align-items:center; justify-content:center; color:var(--error);">✕</div>
               <div>
-                <h3 style="font-size:15px; font-weight:600; margin-bottom:4px;">Update Check Failed</h3>
+                <h3 style="font-size:15px; font-weight:600; margin-bottom:4px;">Update Error</h3>
                 <p style="font-size:13px; color:var(--error);" id="update-error-msg">Failed to connect to GitHub releases.</p>
               </div>
             </div>
             <button class="btn btn-primary" onclick="checkUpdates(true)">Try Again</button>
           </div>
 
-          <div id="update-installing" style="display:none; text-align:center; padding:40px 20px;">
-            <div class="spinner" style="width:48px; height:48px; border:3px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; margin:0 auto 20px;"></div>
-            <h3 style="font-size:15px; font-weight:600; margin-bottom:8px;" id="installing-title">Installing Update...</h3>
-            <p style="font-size:13px; color:var(--text-muted); margin-bottom:16px;" id="installing-desc">Downloading package, extracting files, and restarting server. This takes 10-15 seconds.</p>
-            <div style="font-family:'JetBrains Mono',monospace; font-size:12px; color:var(--accent); background:var(--bg); border:1px solid var(--border); padding:10px; border-radius:6px; max-width:400px; margin:0 auto; text-align:left;" id="installing-log">
+          <div id="update-installing" style="display:none; text-align:center; padding:32px 20px;">
+            <div class="spinner" style="width:44px; height:44px; border:3px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; margin:0 auto 18px;"></div>
+            <h3 style="font-size:15px; font-weight:600; margin-bottom:6px;" id="installing-title">Installing Verified OTA Update...</h3>
+            <p style="font-size:13px; color:var(--text-muted); margin-bottom:14px;" id="installing-desc">Downloading package, verifying SHA-256 digest, swapping files, and restarting cleanly.</p>
+            <div style="max-width:480px; margin:0 auto 14px;">
+              <div style="height:8px; background:var(--surface2); border:1px solid var(--border); border-radius:999px; overflow:hidden;">
+                <div id="installing-bar" style="height:100%; width:2%; background:var(--accent); transition:width 0.25s ease;"></div>
+              </div>
+              <div style="display:flex; justify-content:space-between; font-size:11.5px; color:var(--text-muted); margin-top:6px;">
+                <span id="installing-stage">Initializing...</span>
+                <span id="installing-pct" class="mono">0%</span>
+              </div>
+            </div>
+            <div style="font-family:'JetBrains Mono',monospace; font-size:11.5px; color:var(--accent); background:var(--bg); border:1px solid var(--border); padding:10px 12px; border-radius:6px; max-width:520px; max-height:180px; overflow-y:auto; margin:0 auto; text-align:left; line-height:1.55;" id="installing-log">
               Preparing environment...
             </div>
           </div>
@@ -3545,7 +3578,20 @@ async function sendWhatsAppTest() {
 
 /* ── Update Center ──────────────────────────────────────────────────────── */
 
-let updateDownloadUrl = "";
+let latestUpdateInfo = null;
+let otaPollTimer = null;
+
+function fmtMb(bytes) {
+  if (!bytes || bytes <= 0) return '';
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fmtInstallMode(data) {
+  const modeMap = { suite: 'Haven AI Suite', standalone: 'Standalone Server', 'dev-host': 'dotnet Dev Host' };
+  const mode = modeMap[data.install_mode] || data.install_mode || 'Standalone';
+  const svc = data.is_service ? ' · System Service' : '';
+  return `${data.rid || 'unknown'} · ${mode}${svc}`;
+}
 
 async function checkUpdates(forceManual = false) {
   const loading = document.getElementById('update-loading');
@@ -3553,6 +3599,7 @@ async function checkUpdates(forceManual = false) {
   const available = document.getElementById('update-available');
   const errorDiv = document.getElementById('update-error');
   const installing = document.getElementById('update-installing');
+  const channel = document.getElementById('update-channel-select')?.value || 'stable';
 
   loading.style.display = 'flex';
   uptodate.style.display = 'none';
@@ -3561,33 +3608,103 @@ async function checkUpdates(forceManual = false) {
   installing.style.display = 'none';
 
   try {
-    const res = await fetch('/api/admin/updates/check', { headers: { Authorization: `Bearer ${token}` } });
+    const qs = new URLSearchParams({ channel });
+    if (forceManual) qs.set('force', 'true');
+    const res = await fetch(`/api/admin/updates/check?${qs}`, { headers: { Authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    
+    latestUpdateInfo = data;
+
+    // If an OTA update is already running on the server, attach directly to live telemetry
+    if (data.ota_status && ['downloading', 'verifying', 'extracting', 'swapping', 'restarting'].includes(data.ota_status.state)) {
+      loading.style.display = 'none';
+      installing.style.display = 'block';
+      renderOtaProgress(data.ota_status);
+      startOtaStatusPolling(data.ota_status.target_version || data.latest_version);
+      return;
+    }
+
+    const navBadge = document.getElementById('nav-update-badge');
+    if (navBadge) navBadge.style.display = data.has_update ? 'inline-block' : 'none';
+
     loading.style.display = 'none';
+    if (data.check_failed) {
+      document.getElementById('update-error-msg').textContent = data.release_notes || 'Failed to check updates.';
+      errorDiv.style.display = 'block';
+      return;
+    }
+
     if (data.has_update) {
-      updateDownloadUrl = data.download_url;
       document.getElementById('avail-current-version').textContent = data.current_version;
       document.getElementById('avail-latest-version').textContent = data.latest_version;
-      
+      document.getElementById('avail-published').textContent = data.published_at ? `Published ${new Date(data.published_at).toLocaleDateString()}` : '';
+      document.getElementById('avail-runtime-mode').textContent = fmtInstallMode(data);
+
       const matchSpan = document.getElementById('avail-platform-match');
+      const shaBadge = document.getElementById('avail-sha-badge');
+      const applyBtn = document.getElementById('btn-apply-update');
       if (data.download_url) {
-        matchSpan.textContent = 'Yes';
+        const sz = fmtMb(data.asset_size_bytes);
+        matchSpan.textContent = `${data.asset_name || data.rid}${sz ? ' · ' + sz : ''}`;
         matchSpan.className = 'badge badge-success';
-        document.getElementById('btn-apply-update').disabled = false;
+        shaBadge.textContent = data.sha256 ? `SHA-256: ${data.sha256.slice(0, 12)}…` : '';
       } else {
-        matchSpan.textContent = 'No matching zip for your OS/Arch';
+        matchSpan.textContent = `No zip matched for ${data.rid || 'this platform'}`;
         matchSpan.className = 'badge badge-warn';
-        document.getElementById('btn-apply-update').disabled = true;
+        shaBadge.textContent = '';
       }
-      
+      applyBtn.disabled = !data.can_apply_ota || !data.download_url;
+
+      // Full Haven Suite OTA option (updates haven-server-cs + bin/ haven-cpp & haven-diffusion)
+      const suiteRow = document.getElementById('avail-suite-row');
+      const suiteBtn = document.getElementById('btn-apply-suite');
+      if (data.suite_download_url) {
+        suiteRow.style.display = '';
+        const sSz = fmtMb(data.suite_asset_size_bytes);
+        document.getElementById('avail-suite-info').textContent = `${data.suite_asset_name}${sSz ? ' · ' + sSz : ''}`;
+        document.getElementById('avail-suite-sha').textContent = data.suite_sha256 ? `SHA-256: ${data.suite_sha256.slice(0, 12)}…` : '';
+        suiteBtn.style.display = (data.install_mode === 'suite' && data.can_apply_ota) ? '' : 'none';
+      } else {
+        suiteRow.style.display = 'none';
+        suiteBtn.style.display = 'none';
+      }
+
+      // Disabled OTA reason banner (e.g. dotnet dev host)
+      const notice = document.getElementById('avail-disabled-notice');
+      if (!data.can_apply_ota && data.ota_disabled_reason) {
+        notice.textContent = data.ota_disabled_reason;
+        notice.style.display = 'block';
+      } else {
+        notice.style.display = 'none';
+      }
+
+      // Direct download links
+      const relLink = document.getElementById('btn-release-page');
+      const exeLink = document.getElementById('btn-suite-installer');
+      const debLink = document.getElementById('btn-linux-pkg');
+      if (data.release_url) { relLink.href = data.release_url; relLink.style.display = ''; } else { relLink.style.display = 'none'; }
+      if (data.suite_installer_url) { exeLink.href = data.suite_installer_url; exeLink.style.display = ''; } else { exeLink.style.display = 'none'; }
+      if (data.linux_package_url) { debLink.href = data.linux_package_url; debLink.style.display = ''; } else { debLink.style.display = 'none'; }
+
       document.getElementById('update-notes').textContent = data.release_notes || 'No release notes available.';
       available.style.display = 'block';
       if (forceManual) toast('New update available: v' + data.latest_version, 'success');
     } else {
       document.getElementById('utd-current-version').textContent = data.current_version;
       document.getElementById('utd-latest-version').textContent = data.latest_version;
+      document.getElementById('utd-runtime-mode').textContent = fmtInstallMode(data);
+
+      const links = document.getElementById('utd-links');
+      if (links) {
+        links.innerHTML = '<button class="btn" onclick="checkUpdates(true)">Check Again</button>';
+        if (data.release_url) {
+          links.innerHTML += `<a class="btn" href="${escHtml(data.release_url)}" target="_blank" style="text-decoration:none;">View Release Notes ↗</a>`;
+        }
+        if (data.suite_installer_url) {
+          links.innerHTML += `<a class="btn" href="${escHtml(data.suite_installer_url)}" target="_blank" style="text-decoration:none;">Haven Suite Installer ↗</a>`;
+        }
+      }
+
       uptodate.style.display = 'block';
       if (forceManual) toast('Haven Server CS is up to date.');
     }
@@ -3598,77 +3715,132 @@ async function checkUpdates(forceManual = false) {
   }
 }
 
-async function applyUpdate() {
-  if (!updateDownloadUrl) return;
-  if (!confirm('Are you sure you want to install this update now? The server will restart automatically.')) return;
-  
-  const loading = document.getElementById('update-loading');
-  const uptodate = document.getElementById('update-uptodate');
-  const available = document.getElementById('update-available');
-  const errorDiv = document.getElementById('update-error');
-  const installing = document.getElementById('update-installing');
+function renderOtaProgress(status) {
+  const bar = document.getElementById('installing-bar');
+  const stage = document.getElementById('installing-stage');
+  const pct = document.getElementById('installing-pct');
   const log = document.getElementById('installing-log');
-  
-  available.style.display = 'none';
-  installing.style.display = 'block';
-  
-  log.textContent = 'Downloading zip archive...';
-  
+  const title = document.getElementById('installing-title');
+
+  const p = Math.max(0, Math.min(100, status.percent || 0));
+  if (bar) bar.style.width = `${Math.max(2, p)}%`;
+  if (stage) stage.textContent = status.stage || status.state || 'Working...';
+  if (pct) pct.textContent = `${p}%`;
+  if (title) {
+    title.textContent = status.state === 'restarting'
+      ? 'Restarting & Reconnecting to Server...'
+      : `Installing v${status.target_version || ''} (${status.package_type === 'suite' ? 'Full Haven Suite' : 'Server'})...`;
+  }
+  if (log && Array.isArray(status.logs) && status.logs.length > 0) {
+    log.innerHTML = status.logs.map(line => escHtml(line)).join('<br>');
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+async function applyUpdate(packageType = 'server') {
+  if (!latestUpdateInfo) return;
+  const isSuite = packageType === 'suite' && !!latestUpdateInfo.suite_download_url;
+  const url = isSuite ? latestUpdateInfo.suite_download_url : latestUpdateInfo.download_url;
+  const sha = isSuite ? latestUpdateInfo.suite_sha256 : latestUpdateInfo.sha256;
+  const targetVer = latestUpdateInfo.latest_version || '';
+  if (!url) return;
+
+  const label = isSuite
+    ? `Full Haven Suite v${targetVer} (Server + haven-cpp + haven-diffusion)`
+    : `Haven Server CS v${targetVer}`;
+  if (!confirm(`Install ${label} now?\n\nSHA-256 will be verified before any files are swapped, and the server will restart automatically.`)) return;
+
+  document.getElementById('update-available').style.display = 'none';
+  document.getElementById('update-error').style.display = 'none';
+  document.getElementById('update-installing').style.display = 'block';
+  renderOtaProgress({ state: 'downloading', stage: 'Initiating verified OTA update...', percent: 2, target_version: targetVer, package_type: isSuite ? 'suite' : 'server', logs: ['[ota] Sending update request...'] });
+
   try {
     const res = await fetch('/api/admin/updates/apply', {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ download_url: updateDownloadUrl })
+      body: JSON.stringify({
+        download_url: url,
+        package_type: isSuite ? 'suite' : 'server',
+        expected_sha256: sha || '',
+        target_version: targetVer
+      })
     });
-    
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed to initiate update.');
-    }
-    
-    log.innerHTML += '<br>Download completed. Extracting files...';
-    setTimeout(() => {
-      log.innerHTML += '<br>Swapping system executable...';
-    }, 1500);
-    setTimeout(() => {
-      log.innerHTML += '<br>Scheduling deferred restart daemon...';
-    }, 3000);
-    setTimeout(() => {
-      log.innerHTML += '<br>Server shutting down. Reconnecting...';
-      document.getElementById('installing-title').textContent = 'Reconnecting to Server...';
-      pollServerAlive();
-    }, 4500);
-    
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to initiate update.');
+
+    if (data.status) renderOtaProgress(data.status);
+    startOtaStatusPolling(targetVer);
   } catch (err) {
-    installing.style.display = 'none';
+    document.getElementById('update-installing').style.display = 'none';
     document.getElementById('update-error-msg').textContent = err.message || 'Failed to apply update.';
-    errorDiv.style.display = 'block';
+    document.getElementById('update-error').style.display = 'block';
     toast('Update failed: ' + err.message, 'error');
   }
 }
 
-function pollServerAlive() {
+function startOtaStatusPolling(targetVersion) {
+  if (otaPollTimer) clearInterval(otaPollTimer);
+  let missedPolls = 0;
+
+  otaPollTimer = setInterval(async () => {
+    try {
+      const res = await fetch('/api/admin/updates/status', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) throw new Error('status unavailable');
+      const status = await res.json();
+      missedPolls = 0;
+      renderOtaProgress(status);
+
+      if (status.state === 'failed') {
+        clearInterval(otaPollTimer);
+        otaPollTimer = null;
+        document.getElementById('update-installing').style.display = 'none';
+        document.getElementById('update-error-msg').textContent = status.error || 'OTA update failed.';
+        document.getElementById('update-error').style.display = 'block';
+        toast('Update failed: ' + (status.error || 'See error details'), 'error');
+      } else if (status.state === 'restarting') {
+        clearInterval(otaPollTimer);
+        otaPollTimer = null;
+        setTimeout(() => pollServerAlive(targetVersion), 1200);
+      }
+    } catch {
+      missedPolls++;
+      // Server disconnected mid-swap/restart -> switch to reconnect watcher
+      if (missedPolls >= 2) {
+        clearInterval(otaPollTimer);
+        otaPollTimer = null;
+        document.getElementById('installing-title').textContent = 'Server Restarting — Reconnecting...';
+        pollServerAlive(targetVersion);
+      }
+    }
+  }, 600);
+}
+
+function pollServerAlive(targetVersion = '') {
   const log = document.getElementById('installing-log');
+  const stage = document.getElementById('installing-stage');
   let attempts = 0;
-  const maxAttempts = 30;
+  const maxAttempts = 45;
   
   const interval = setInterval(async () => {
     attempts++;
-    log.innerHTML = `Attempting to reconnect (Attempt ${attempts}/${maxAttempts})...`;
+    if (stage) stage.textContent = `Waiting for updated server (${attempts}/${maxAttempts})...`;
     try {
-      const res = await fetch('/api/auth/config', { method: 'GET' });
+      const res = await fetch('/api/auth/config', { method: 'GET', cache: 'no-store' });
       if (res.ok) {
+        const cfg = await res.json();
         clearInterval(interval);
-        log.innerHTML = '<span style="color:var(--success)">✓ Server reconnected successfully!</span>';
-        toast('Server successfully updated and restarted!', 'success');
-        setTimeout(() => {
-          window.location.reload();
-        }, 1500);
+        const bootedVer = cfg.version ? `v${cfg.version}` : (targetVersion ? `v${targetVersion}` : 'updated version');
+        if (stage) stage.textContent = `Connected to ${bootedVer}!`;
+        if (log) log.innerHTML += `<br><span style="color:var(--success)">✓ Reconnected — Haven Server CS ${escHtml(bootedVer)} is online!</span>`;
+        toast(`Server updated and restarted (${bootedVer})!`, 'success');
+        setTimeout(() => { window.location.reload(); }, 1500);
       }
     } catch {
       if (attempts >= maxAttempts) {
         clearInterval(interval);
-        log.innerHTML = '<span style="color:var(--error)">✕ Reconnection timeout. Please refresh manually.</span>';
+        if (stage) stage.textContent = 'Reconnection timeout';
+        if (log) log.innerHTML += '<br><span style="color:var(--error)">✕ Reconnection timed out. Please refresh the page manually.</span>';
       }
     }
   }, 1000);
@@ -3859,6 +4031,10 @@ async function checkPublicExposure() {
       const banner = document.getElementById('public-exposure-banner');
       if (banner) {
         banner.style.display = data.public_exposure_detected ? 'block' : 'none';
+      }
+      const navBadge = document.getElementById('nav-update-badge');
+      if (navBadge) {
+        navBadge.style.display = data.has_update ? 'inline-block' : 'none';
       }
     }
   } catch {}

@@ -32,7 +32,8 @@ public class AuthController : ControllerBase
     {
         require_auth = _config.GetValue("RequireAuth", true),
         allow_registration = _config.GetValue("AllowRegistration", true),
-        has_users = (await _db.CountUsers()) > 0
+        has_users = (await _db.CountUsers()) > 0,
+        version = UpdateManager.CurrentVersion
     });
 
     [HttpPost("register")]
@@ -1403,18 +1404,45 @@ public class AdminController : ControllerBase
     }
 
     [HttpGet("updates/check")]
-    public async Task<IActionResult> CheckForUpdates()
+    public async Task<IActionResult> CheckForUpdates([FromQuery] string? channel = null, [FromQuery] bool force = false, CancellationToken ct = default)
     {
         if (!IsAdmin) return Forbid();
-        var result = await _updateManager.CheckForUpdatesAsync();
-        return Ok(new {
+        var result = await _updateManager.CheckForUpdatesAsync(channel, force, ct);
+        return Ok(new
+        {
             has_update = result.HasUpdate,
             current_version = result.CurrentVersion,
             latest_version = result.LatestVersion,
             release_notes = result.ReleaseNotes,
             download_url = result.DownloadUrl,
+            rid = result.Rid,
+            install_mode = result.InstallMode,
+            is_service = result.IsService,
+            can_apply_ota = result.CanApplyOta,
+            ota_disabled_reason = result.OtaDisabledReason,
+            channel = result.Channel,
+            release_url = result.ReleaseUrl,
+            published_at = result.PublishedAt,
+            asset_name = result.AssetName,
+            asset_size_bytes = result.AssetSizeBytes,
+            sha256 = result.Sha256,
+            suite_download_url = result.SuiteDownloadUrl,
+            suite_asset_name = result.SuiteAssetName,
+            suite_asset_size_bytes = result.SuiteAssetSizeBytes,
+            suite_sha256 = result.SuiteSha256,
+            suite_installer_url = result.SuiteInstallerUrl,
+            linux_package_url = result.LinuxPackageUrl,
+            check_failed = result.CheckFailed,
+            ota_status = _updateManager.GetProgressSnapshot(),
             public_exposure_detected = Program.PublicExposureDetected
         });
+    }
+
+    [HttpGet("updates/status")]
+    public IActionResult GetUpdateStatus()
+    {
+        if (!IsAdmin) return Forbid();
+        return Ok(_updateManager.GetProgressSnapshot());
     }
 
     [HttpGet("network/mesh")]
@@ -1521,27 +1549,25 @@ public class AdminController : ControllerBase
     }
 
     [HttpPost("updates/apply")]
-    public async Task<IActionResult> ApplyUpdate([FromBody] Dictionary<string, string> body)
+    public IActionResult ApplyUpdate([FromBody] JsonElement body)
     {
         if (!IsAdmin) return Forbid();
-        if (!body.TryGetValue("download_url", out var downloadUrl) || string.IsNullOrWhiteSpace(downloadUrl))
-            return BadRequest(new { error = "download_url is required" });
+        if (body.ValueKind != JsonValueKind.Object)
+            return BadRequest(new { error = "JSON body is required" });
 
-        // Run in background task to respond 200 OK before server restart sequence stops the process.
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(1000);
-                await _updateManager.ApplyUpdateAsync(downloadUrl);
-            }
-            catch (Exception ex)
-            {
-                _log.LogError(ex, "Failed to apply update from {Url}", downloadUrl);
-            }
-        });
+        static string? Str(JsonElement el, string key) =>
+            el.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-        return Ok(new { ok = true, message = "Update started. The server will restart shortly." });
+        var downloadUrl = Str(body, "download_url");
+        var packageType = Str(body, "package_type") ?? "server";
+        var expectedSha = Str(body, "expected_sha256");
+        var targetVer = Str(body, "target_version");
+
+        var (accepted, statusCode, message) = _updateManager.TryStartUpdate(downloadUrl, packageType, expectedSha, targetVer);
+        if (!accepted)
+            return StatusCode(statusCode, new { ok = false, error = message, status = _updateManager.GetProgressSnapshot() });
+
+        return Ok(new { ok = true, message, status = _updateManager.GetProgressSnapshot() });
     }
 }
 

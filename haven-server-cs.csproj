@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>haven_server_cs</RootNamespace>
     <AssemblyName>haven-server-cs</AssemblyName>
+    <Version>2.0.6</Version>
     <!-- Single-file publish defaults (overridable per publish profile) -->
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
