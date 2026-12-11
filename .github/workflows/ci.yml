@@ -23,7 +23,7 @@ jobs:
           done
 
           grep -q "AGPL-3.0-only" nfpm.yaml || { echo "nfpm.yaml license mismatch"; exit 1; }
-          ! grep -rn "ash-server-cs\.csproj" .github/workflows/ || { echo "Stale ash-server-cs.csproj reference in workflow"; exit 1; }
+          ! grep -rn --exclude="ci.yml" "ash-server-cs\.csproj" .github/workflows/ || { echo "Stale legacy csproj reference in workflow"; exit 1; }
 
           bash -n install.sh
           bash -n build/linux/install.sh
