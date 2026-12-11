@@ -10,7 +10,7 @@
 ; ============================================================
 
 !define PRODUCT_NAME      "Haven Server CS"
-!define PRODUCT_VERSION   "2.0.5"
+!define PRODUCT_VERSION   "2.0.6"
 !define SERVICE_NAME      "haven-server-cs"
 !define INSTALL_DIR       "$PROGRAMFILES64\Haven Server CS"
 !define UNINSTALL_REG     "Software\Microsoft\Windows\CurrentVersion\Uninstall\HavenServerCS"

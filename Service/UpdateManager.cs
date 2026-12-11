@@ -38,7 +38,7 @@ public class UpdateManager
         var asmVer = typeof(UpdateManager).Assembly.GetName().Version;
         if (asmVer is not null && (asmVer.Major > 1 || asmVer.Minor > 0 || asmVer.Build > 0))
             return $"{asmVer.Major}.{asmVer.Minor}.{Math.Max(0, asmVer.Build)}";
-        return "2.0.5";
+        return "2.0.6";
     }
 
     public async Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken ct = default)

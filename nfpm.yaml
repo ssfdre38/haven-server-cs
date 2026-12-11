@@ -2,7 +2,7 @@
 name: "haven-server-cs"
 arch: "amd64"
 platform: "linux"
-version: "2.0.5"
+version: "2.0.6"
 section: "utils"
 priority: "extra"
 maintainer: "Daniel Elliott <ssfdre38@msn.com>"

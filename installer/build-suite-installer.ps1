@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.0",
+    [string]$Version = "2.0.6",
     [string]$HavenCppDir = "C:\Users\admin\source\haven-cpp",
     [string]$HavenDiffDir = "C:\Users\admin\source\haven-diffusion-cpp",
     [switch]$SkipPublish
@@ -33,9 +33,11 @@ if (-not $SkipPublish -or -not (Test-Path (Join-Path $StageDir "haven-server-cs.
     if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $StageDir, $BinDir, $OutDir, (Join-Path $StageDir "scripts"), (Join-Path $StageDir "data") | Out-Null
     Info "Publishing self-contained single-file haven-server-cs.exe..."
+    $numericVer = ($Version -replace '^v', '') -replace '-.*$', ''
     dotnet publish (Join-Path $RepoRoot "haven-server-cs.csproj") `
         -c Release -r win-x64 --self-contained true `
         -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
+        -p:AssemblyVersion=$numericVer -p:FileVersion=$numericVer -p:InformationalVersion="v$numericVer" `
         -o $StageDir
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 }

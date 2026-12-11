@@ -3,7 +3,7 @@
 # Usage: bash build/publish-all.sh [version]
 set -euo pipefail
 
-VERSION="${1:-2.0.5}"
+VERSION="${1:-2.0.6}"
 NUMERIC="${VERSION#v}"
 TAG="v${NUMERIC}"
 OUTDIR="build/dist"
