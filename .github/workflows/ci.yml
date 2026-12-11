@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+jobs:
+  verify-and-build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify License Shield, Packaging & Shell Scripts
+        run: |
+          for doc in LICENSE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md installer/INSTALLER_LICENSE.txt nfpm.yaml haven-server-cs.csproj; do
+            test -f "$doc" || { echo "Missing required file: $doc"; exit 1; }
+          done
+
+          grep -q "AGPL-3.0-only" nfpm.yaml || { echo "nfpm.yaml license mismatch"; exit 1; }
+          ! grep -rn "ash-server-cs\.csproj" .github/workflows/ || { echo "Stale ash-server-cs.csproj reference in workflow"; exit 1; }
+
+          bash -n install.sh
+          bash -n build/linux/install.sh
+          sh -n build/linux/postinstall.sh
+          sh -n build/linux/preremove.sh
+          bash -n build/macos/install.sh
+          bash -n build/publish-all.sh
+          bash -n installer/install-haven-suite.sh
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+
+      - name: Restore & Build (Release)
+        run: |
+          dotnet restore haven-server-cs.csproj
+          dotnet build haven-server-cs.csproj -c Release --no-restore
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+
+      - name: Restore & Build (Release)
+        run: |
+          dotnet restore haven-server-cs.csproj
+          dotnet build haven-server-cs.csproj -c Release --no-restore

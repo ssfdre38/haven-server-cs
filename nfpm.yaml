@@ -2,13 +2,13 @@
 name: "haven-server-cs"
 arch: "amd64"
 platform: "linux"
-version: "2.0.0"
+version: "2.0.5"
 section: "utils"
 priority: "extra"
 maintainer: "Daniel Elliott <ssfdre38@msn.com>"
-description: "Haven Sovereign AI Control Plane — C# .NET 10 orchestrator for haven-cpp, haven-diffusion, HMB, RBAC, OAuth, Discord, and MCP."
+description: "Haven Sovereign AI Control Plane — C# .NET 10 orchestrator for haven-cpp, haven-diffusion, AGY CLI, HMB, RBAC, OAuth, Discord, and MCP."
 homepage: "https://github.com/ssfdre38/haven-server-cs"
-license: "MIT"
+license: "AGPL-3.0-only"
 provides:
   - haven-server-cs
   - ash-server
@@ -21,12 +21,24 @@ contents:
     dst: "/opt/haven-server-cs/haven-server-cs"
     file_info:
       mode: 0755
+  - src: "build/dist/linux-x64/*.so"
+    dst: "/opt/haven-server-cs/"
+    file_info:
+      mode: 0755
+  - src: "build/dist/linux-x64/haven-server-cs.staticwebassets.endpoints.json"
+    dst: "/opt/haven-server-cs/haven-server-cs.staticwebassets.endpoints.json"
   - src: "build/dist/linux-x64/wwwroot"
     dst: "/opt/haven-server-cs/wwwroot"
   - src: "build/dist/linux-x64/personality"
     dst: "/opt/haven-server-cs/personality"
   - src: "build/dist/linux-x64/appsettings.json.example"
     dst: "/opt/haven-server-cs/appsettings.json.example"
+  - src: "LICENSE"
+    dst: "/opt/haven-server-cs/LICENSE"
+  - src: "COMMERCIAL_LICENSE.md"
+    dst: "/opt/haven-server-cs/COMMERCIAL_LICENSE.md"
+  - src: "RESELL_COMMERCIAL_LICENSE.md"
+    dst: "/opt/haven-server-cs/RESELL_COMMERCIAL_LICENSE.md"
   - src: "/opt/haven-server-cs/haven-server-cs"
     dst: "/usr/bin/haven-server-cs"
     type: "symlink"

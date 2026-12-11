@@ -1,33 +1,52 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Ash Server — Linux Installer
+# Haven Server CS — Linux Installer
 # =============================================================================
 # Usage:
 #   sudo bash build/linux/install.sh [binary_path]
+#   sudo bash build/linux/install.sh --uninstall
 #
-# If binary_path is omitted it looks for ash-server in the same directory
-# as this script (i.e. the extracted zip layout).
+# If binary_path is omitted it looks for haven-server-cs in the extracted zip
+# directory alongside this script.
 #
 # What this script does:
-#   1. Creates a dedicated system user  ash-server
-#   2. Installs the binary to          /opt/ash-server/
-#   3. Copies default config/assets
-#   4. Runs  ash-server install-service  (writes systemd unit)
+#   1. Creates a dedicated system user  haven-server-cs
+#   2. Installs the binary & assets to  /opt/haven-server-cs/
+#   3. Symlinks                         /usr/local/bin/haven-server-cs
+#   4. Runs  haven-server-cs install-service  (writes systemd unit)
 #   5. Enables and starts the service
 # =============================================================================
 set -euo pipefail
 
-INSTALL_DIR="/opt/ash-server"
-SERVICE_USER="ash-server"
-SERVICE_NAME="ash-server"
+INSTALL_DIR="/opt/haven-server-cs"
+BIN_LINK="/usr/local/bin/haven-server-cs"
+SERVICE_USER="haven-server-cs"
+SERVICE_NAME="haven-server-cs"
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; NC='\033[0m'
-info()  { echo -e "${CYAN}[ash-server]${NC} $*"; }
-ok()    { echo -e "${GREEN}[ash-server]${NC} $*"; }
+RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; YELLOW='\033[1;33m'; NC='\033[0m'
+info()  { echo -e "${CYAN}[haven-server-cs]${NC} $*"; }
+ok()    { echo -e "${GREEN}[haven-server-cs]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[haven-server-cs]${NC} $*"; }
 die()   { echo -e "${RED}[error]${NC} $*" >&2; exit 1; }
 
 # ── Root check ────────────────────────────────────────────────────────────────
 [[ $EUID -eq 0 ]] || die "Run as root: sudo bash $0"
+
+# ── Uninstall mode ────────────────────────────────────────────────────────────
+if [[ "${1:-}" == "--uninstall" ]]; then
+    info "Uninstalling Haven Server CS…"
+    systemctl stop    "$SERVICE_NAME" 2>/dev/null || true
+    systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+    if [[ -x "$INSTALL_DIR/haven-server-cs" ]]; then
+        "$INSTALL_DIR/haven-server-cs" uninstall-service 2>/dev/null || true
+    fi
+    rm -f "$BIN_LINK"
+    echo ""
+    echo "Files preserved at $INSTALL_DIR (database, config)."
+    echo "Remove manually:  sudo rm -rf $INSTALL_DIR"
+    ok "Service removed."
+    exit 0
+fi
 
 # ── Locate binary ─────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,10 +59,11 @@ elif [[ -d "$SCRIPT_DIR/../wwwroot" ]]; then
     SRC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 fi
 
-BINARY="${1:-$SRC_DIR/ash-server}"
-[[ -f "$BINARY" ]] || die "Binary not found: $BINARY\nUsage: sudo bash $0 /path/to/ash-server"
+BINARY="${1:-$SRC_DIR/haven-server-cs}"
+[[ -f "$BINARY" ]] || die "Binary not found: $BINARY\nUsage: sudo bash $0 /path/to/haven-server-cs"
+BIN_DIR="$(cd "$(dirname "$BINARY")" && pwd)"
 
-info "Installing Ash Server from: $BINARY"
+info "Installing Haven Server CS from: $BINARY"
 
 # ── Check for SQLite3 ─────────────────────────────────────────────────────────
 if ! command -v sqlite3 &>/dev/null; then
@@ -61,7 +81,6 @@ if ! command -v sqlite3 &>/dev/null; then
     fi
 fi
 
-
 # ── Create system user ────────────────────────────────────────────────────────
 if ! id "$SERVICE_USER" &>/dev/null; then
     info "Creating system user '$SERVICE_USER'…"
@@ -72,8 +91,18 @@ fi
 info "Installing to $INSTALL_DIR…"
 mkdir -p "$INSTALL_DIR"
 
-# Binary
-install -m 755 "$BINARY" "$INSTALL_DIR/ash-server"
+# Binary + native shared libs (e.g., libe_sqlite3.so) + staticwebassets manifest
+install -m 755 "$BINARY" "$INSTALL_DIR/haven-server-cs"
+for sofile in "$BIN_DIR"/*.so "$SRC_DIR"/*.so; do
+    if [[ -f "$sofile" ]]; then
+        install -m 755 "$sofile" "$INSTALL_DIR/$(basename "$sofile")"
+    fi
+done
+for manifest in "$BIN_DIR"/*.staticwebassets.endpoints.json "$SRC_DIR"/*.staticwebassets.endpoints.json; do
+    if [[ -f "$manifest" ]]; then
+        install -m 644 "$manifest" "$INSTALL_DIR/$(basename "$manifest")"
+    fi
+done
 
 # appsettings.json.example (only if not already present — don't overwrite user config)
 if [[ -f "$SRC_DIR/appsettings.json.example" && ! -f "$INSTALL_DIR/appsettings.json.example" ]]; then
@@ -91,18 +120,25 @@ if [[ -d "$SRC_DIR/personality" ]]; then
     cp -rn --no-preserve=ownership "$SRC_DIR/personality/." "$INSTALL_DIR/personality/"
 fi
 
+# Symlink so 'haven-server-cs' works anywhere in the terminal
+ln -sf "$INSTALL_DIR/haven-server-cs" "$BIN_LINK"
+
 # Fix ownership
 chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 
 # ── Register and start service ────────────────────────────────────────────────
-info "Registering systemd service…"
-"$INSTALL_DIR/ash-server" install-service
+if command -v systemctl &>/dev/null && [[ -d /run/systemd/system ]]; then
+    info "Registering systemd service…"
+    "$INSTALL_DIR/haven-server-cs" install-service
 
-info "Enabling and starting $SERVICE_NAME…"
-systemctl enable "$SERVICE_NAME"
-systemctl start  "$SERVICE_NAME"
+    info "Enabling and starting $SERVICE_NAME…"
+    systemctl enable "$SERVICE_NAME"
+    systemctl restart "$SERVICE_NAME"
+else
+    warn "systemd not active; skipping service registration. Start manually with: $INSTALL_DIR/haven-server-cs"
+fi
 
-ok "Ash Server installed and running."
+ok "Haven Server CS installed and running."
 echo ""
 echo "  Web UI:   http://localhost:18799"
 echo "  Admin:    http://localhost:18799/admin.html"
@@ -113,7 +149,7 @@ echo "  Remove:   sudo bash $0 --uninstall"
 echo ""
 
 # ── Check for Tailscale Mesh VPN ──────────────────────────────────────────────
-if ! command -v tailscale &>/dev/null; then
+if [[ -t 0 ]] && ! command -v tailscale &>/dev/null; then
     echo ""
     warn "For secure remote access without port-forwarding, we highly recommend Tailscale."
     read -p "Would you like to install Tailscale securely now? (y/n): " -r response
@@ -122,17 +158,4 @@ if ! command -v tailscale &>/dev/null; then
         curl -fsSL https://tailscale.com/install.sh | sh
         ok "Tailscale installed! Run 'sudo tailscale up' to join your secure tailnet."
     fi
-fi
-
-
-# ── Uninstall mode ────────────────────────────────────────────────────────────
-if [[ "${1:-}" == "--uninstall" ]]; then
-    info "Uninstalling Ash Server…"
-    systemctl stop    "$SERVICE_NAME" 2>/dev/null || true
-    systemctl disable "$SERVICE_NAME" 2>/dev/null || true
-    "$INSTALL_DIR/ash-server" uninstall-service 2>/dev/null || true
-    echo ""
-    echo "Files preserved at $INSTALL_DIR (database, config)."
-    echo "Remove manually:  sudo rm -rf $INSTALL_DIR"
-    ok "Service removed."
 fi

@@ -3,9 +3,11 @@
 # Usage: bash build/publish-all.sh [version]
 set -euo pipefail
 
-VERSION="${1:-1.0.0}"
+VERSION="${1:-2.0.5}"
+NUMERIC="${VERSION#v}"
+TAG="v${NUMERIC}"
 OUTDIR="build/dist"
-PROJ="ash-server-cs.csproj"
+PROJ="haven-server-cs.csproj"
 
 TARGETS=(
     "win-x64"
@@ -26,13 +28,13 @@ for rid in "${TARGETS[@]}"; do
         --self-contained true \
         -p:PublishSingleFile=true \
         -p:EnableCompressionInSingleFile=true \
-        -p:AssemblyVersion="$VERSION" \
-        -p:FileVersion="$VERSION" \
-        -p:InformationalVersion="$VERSION" \
+        -p:AssemblyVersion="$NUMERIC" \
+        -p:FileVersion="$NUMERIC" \
+        -p:InformationalVersion="$TAG" \
         -o "$out"
 
     # Ensure executable bit + include install scripts + normalise Plugins casing
-    [[ -f "$out/ash-server" ]] && chmod +x "$out/ash-server"
+    [[ -f "$out/haven-server-cs" ]] && chmod +x "$out/haven-server-cs"
     mkdir -p "$out/build/linux"
     cp "$(dirname "$0")/linux/install.sh" "$out/build/linux/install.sh"
     chmod +x "$out/build/linux/install.sh"
@@ -46,11 +48,10 @@ for rid in "${TARGETS[@]}"; do
     fi
 
     # Zip the output
-    zipname="ash-server-${VERSION}-${rid}.zip"
+    zipname="haven-server-cs-${TAG}-${rid}.zip"
     zippath="$OUTDIR/$zipname"
     rm -f "$zippath"
-    (cd "$out" && zip -r "../../$zipname" .)
-    mv "$OUTDIR/$zipname" "$zippath" 2>/dev/null || true
+    (cd "$out" && zip -r "../$zipname" .)
     echo "  -> $zippath"
 done
 

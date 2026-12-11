@@ -3,12 +3,12 @@
 # Run from the repo root:  .\build\publish-all.ps1
 # Optional: pass -Version to stamp the assembly version.
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "2.0.5",
     [string]$OutDir  = "build\dist"
 )
 
 $ErrorActionPreference = "Stop"
-$proj = "ash-server-cs.csproj"
+$proj = "haven-server-cs.csproj"
 
 $targets = @(
     @{ rid = "win-x64";     ext = ".exe" },
@@ -39,7 +39,7 @@ foreach ($t in $targets) {
     }
 
     # Zip the output
-    $zipName = "ash-server-$Version-$($t.rid).zip"
+    $zipName = "haven-server-cs-v$Version-$($t.rid).zip"
     $zipPath = Join-Path $OutDir $zipName
     if (Test-Path $zipPath) { Remove-Item $zipPath }
     Compress-Archive -Path "$out\*" -DestinationPath $zipPath

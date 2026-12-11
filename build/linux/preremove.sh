@@ -2,18 +2,17 @@
 # preremove.sh - Runs before the Debian/RPM package is removed
 set -e
 
-SERVICE_NAME="ash-server"
-INSTALL_DIR="/opt/ash-server"
+SERVICE_NAME="haven-server-cs"
+INSTALL_DIR="/opt/haven-server-cs"
 
-# Stop and disable the systemd service if running
-systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
 
-# Invoke the self-contained C# service installer to unregister the systemd service
-if [ -f "$INSTALL_DIR/ash-server" ]; then
-    cd "$INSTALL_DIR"
-    ./ash-server uninstall-service >/dev/null 2>&1 || true
+    if [ -x "$INSTALL_DIR/haven-server-cs" ]; then
+        cd "$INSTALL_DIR"
+        ./haven-server-cs uninstall-service >/dev/null 2>&1 || true
+    fi
+
+    systemctl daemon-reload >/dev/null 2>&1 || true
 fi
-
-# Reload systemd configuration
-systemctl daemon-reload

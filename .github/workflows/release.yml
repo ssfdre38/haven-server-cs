@@ -4,32 +4,75 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build & attach assets to (e.g. v2.0.5). Leave blank for a dry-run build.'
+        required: false
+        default: ''
 
 permissions:
-  contents: write   # needed to create releases and upload assets
+  contents: write   # needed to create/update GitHub Releases and attach assets
 
 jobs:
-  # ── Build self-contained binaries for every target ─────────────────────────
+  # ── Resolve version & release target once ──────────────────────────────────
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      numeric: ${{ steps.meta.outputs.numeric }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            input_tag="${{ inputs.tag }}"
+            if [[ -n "$input_tag" ]]; then
+              tag="$input_tag"
+              publish="true"
+            else
+              tag="v2.0.5-ci"
+              publish="false"
+            fi
+          else
+            tag="${{ github.ref_name }}"
+            publish="true"
+          fi
+
+          version="${tag#v}"
+          numeric="${version%%-*}"
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "numeric=$numeric" >> "$GITHUB_OUTPUT"
+          echo "publish_release=$publish" >> "$GITHUB_OUTPUT"
+          echo "Resolved: tag=$tag version=$version numeric=$numeric publish=$publish"
+
+  # ── Build self-contained single-file binaries for every target ─────────────
   build:
+    needs: resolve
     strategy:
       fail-fast: false
       matrix:
         include:
           - rid: win-x64
             os: windows-latest
-            binary: ash-server.exe
+            binary: haven-server-cs.exe
           - rid: linux-x64
             os: ubuntu-latest
-            binary: ash-server
+            binary: haven-server-cs
           - rid: linux-arm64
             os: ubuntu-latest
-            binary: ash-server
+            binary: haven-server-cs
           - rid: osx-x64
             os: macos-latest
-            binary: ash-server
+            binary: haven-server-cs
           - rid: osx-arm64
             os: macos-latest
-            binary: ash-server
+            binary: haven-server-cs
 
     runs-on: ${{ matrix.os }}
 
@@ -37,70 +80,81 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.x'
 
       - name: Restore
-        run: dotnet restore ash-server-cs.csproj
+        run: dotnet restore haven-server-cs.csproj
 
       - name: Publish (${{ matrix.rid }})
+        shell: bash
         run: |
-          version="${{ github.ref_name }}"
-          numeric="${version#v}"
-          dotnet publish ash-server-cs.csproj \
+          tag="${{ needs.resolve.outputs.tag }}"
+          numeric="${{ needs.resolve.outputs.numeric }}"
+          dotnet publish haven-server-cs.csproj \
             -c Release \
             -r ${{ matrix.rid }} \
             --self-contained true \
             -p:PublishSingleFile=true \
             -p:EnableCompressionInSingleFile=true \
-            -p:AssemblyVersion=${numeric} \
-            -p:FileVersion=${numeric} \
-            -p:InformationalVersion=${version} \
-            -o build/dist/${{ matrix.rid }}
+            -p:AssemblyVersion="${numeric}" \
+            -p:FileVersion="${numeric}" \
+            -p:InformationalVersion="${tag}" \
+            -o "build/dist/${{ matrix.rid }}"
+
+      - name: Stage & Verify (${{ matrix.rid }})
         shell: bash
-
-      - name: Verify binary
         run: |
-          ls -lh build/dist/${{ matrix.rid }}/
-        shell: bash
+          staging="build/dist/${{ matrix.rid }}"
+          test -f "$staging/${{ matrix.binary }}" || { echo "Missing expected binary: $staging/${{ matrix.binary }}"; exit 1; }
 
-      - name: Package (zip)
-        run: |
-          version="${{ github.ref_name }}"
-          rid="${{ matrix.rid }}"
-          zipname="ash-server-${version}-${rid}.zip"
-          staging="build/dist/${rid}"
+          # Remove debug symbols & IIS shims from release archives
+          rm -f "$staging"/*.pdb "$staging"/web.config "$staging"/aspnetcorev2_inprocess.dll
 
-          # Ensure the Unix binary has the executable bit set before zipping
-          if [[ -f "$staging/ash-server" ]]; then
-            chmod +x "$staging/ash-server"
+          # Include Barrer Software license documents
+          cp LICENSE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md "$staging/"
+
+          # Ensure Unix binaries & shared libraries are executable
+          if [[ -f "$staging/haven-server-cs" ]]; then
+            chmod +x "$staging/haven-server-cs"
           fi
+          chmod +x "$staging"/*.so "$staging"/*.dylib 2>/dev/null || true
 
-          # Include install scripts so the zip layout matches the README quick-start
+          # Include platform install scripts
           mkdir -p "$staging/build/linux"
           cp build/linux/install.sh "$staging/build/linux/install.sh"
           chmod +x "$staging/build/linux/install.sh"
-          if [[ -d "build/macos" ]]; then
+          if [[ -f "build/macos/install.sh" ]]; then
             mkdir -p "$staging/build/macos"
-            cp build/macos/install.sh "$staging/build/macos/install.sh" 2>/dev/null || true
-            chmod +x "$staging/build/macos/install.sh" 2>/dev/null || true
+            cp build/macos/install.sh "$staging/build/macos/install.sh"
+            chmod +x "$staging/build/macos/install.sh"
           fi
 
-          # Normalise Plugins → plugins so Linux case-sensitive filesystems work OOTB
+          # Normalise Plugins -> plugins for case-sensitive filesystems
           if [[ -d "$staging/Plugins" && ! -d "$staging/plugins" ]]; then
             mv "$staging/Plugins" "$staging/plugins"
           fi
 
+          ls -lh "$staging/"
+
+      - name: Package (zip)
+        shell: bash
+        run: |
+          tag="${{ needs.resolve.outputs.tag }}"
+          rid="${{ matrix.rid }}"
+          zipname="haven-server-cs-${tag}-${rid}.zip"
+          staging="build/dist/${rid}"
+
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            powershell -Command "Compress-Archive -Path '$staging/*' -DestinationPath 'build/dist/${zipname}'"
+            pwsh -NoProfile -Command "Compress-Archive -Path '$staging/*' -DestinationPath 'build/dist/$zipname' -Force"
           else
             (cd "$staging" && zip -r "../$zipname" .)
           fi
+
           echo "ASSET_PATH=build/dist/$zipname" >> "$GITHUB_ENV"
           echo "ASSET_NAME=$zipname" >> "$GITHUB_ENV"
-        shell: bash
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -109,155 +163,123 @@ jobs:
           path: ${{ env.ASSET_PATH }}
           retention-days: 1
 
-  # ── Build Windows NSIS installer (depends on win-x64 build) ───────────────
-  windows-installer:
-    needs: build
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download win-x64 artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: win-x64
-          path: build/dist/
-
-      - name: Extract win-x64 zip
-        run: |
-          $zip = Get-ChildItem "build\dist\*.zip" | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $zip) { Write-Error "No zip found in build\dist\"; exit 1 }
-          Expand-Archive -Path $zip -DestinationPath "build\dist\win-x64" -Force
-        shell: powershell
-
-      - name: Update version in NSIS script
-        run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          (Get-Content build\windows\installer.nsi) `
-            -replace '!define PRODUCT_VERSION.*', "!define PRODUCT_VERSION `"$version`"" |
-            Set-Content build\windows\installer.nsi
-        shell: powershell
-
-      - name: Download and Stage Windows Offline Dependencies
-        run: |
-          New-Item -ItemType Directory -Force -Path build\windows\dependencies
-          
-          # Download SQLite3 Tools and extract sqlite3.exe
-          $sqliteUrl = "https://www.sqlite.org/2026/sqlite-tools-win-x64-3530100.zip"
-          $sqliteZip = "build\windows\dependencies\sqlite-tools.zip"
-          Invoke-WebRequest -Uri $sqliteUrl -OutFile $sqliteZip
-          Expand-Archive -Path $sqliteZip -DestinationPath "build\windows\dependencies\sqlite-temp" -Force
-          Get-ChildItem -Path "build\windows\dependencies\sqlite-temp" -Filter "sqlite3.exe" -Recurse | Copy-Item -Destination "build\windows\dependencies\sqlite3.exe" -Force
-          Remove-Item -Recurse -Force -Path "build\windows\dependencies\sqlite-temp", $sqliteZip
-
-          # Download Tailscale MSI Setup
-          $tailscaleUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
-          Invoke-WebRequest -Uri $tailscaleUrl -OutFile "build\windows\dependencies\tailscale-setup.msi"
-        shell: powershell
-
-      - name: Build NSIS installer
-        run: |
-          choco install nsis --no-progress -y
-          & "C:\Program Files (x86)\NSIS\makensis.exe" build\windows\installer.nsi
-        shell: powershell
-
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-installer
-          path: build/dist/ash-server-*-windows-x64-setup.exe
-          retention-days: 1
-
-  # ── Create GitHub Release and attach all assets ────────────────────────────
+  # ── Build Linux .deb / .rpm packages & attach all assets to GitHub Release ─
   release:
-    needs: [build, windows-installer]
+    needs: [resolve, build]
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download all artifacts
+      - name: Download all platform zips
         uses: actions/download-artifact@v4
         with:
           path: release-assets/
           merge-multiple: true
 
-      - name: List assets
-        run: ls -lh release-assets/
-
-      - name: Extract linux-x64 artifact for nfpm packaging
+      - name: Extract Linux artifacts for nfpm packaging
+        shell: bash
         run: |
-          mkdir -p build/dist/linux-x64
-          zipfile=$(find release-assets/ -name "*linux-x64.zip" | head -n 1)
-          if [ -n "$zipfile" ]; then
-            unzip -o "$zipfile" -d build/dist/linux-x64
+          for rid in linux-x64 linux-arm64; do
+            mkdir -p "build/dist/${rid}"
+            zipfile=$(find release-assets/ -maxdepth 1 -name "haven-server-cs-*-${rid}.zip" | head -n 1)
+            if [[ -z "$zipfile" ]]; then
+              echo "Error: ${rid} zip not found!"
+              exit 1
+            fi
+            unzip -oq "$zipfile" -d "build/dist/${rid}"
+            ls -lh "build/dist/${rid}/"
+          done
+
+      - name: Build Debian (.deb) and RPM (.rpm) packages (amd64 & arm64)
+        shell: bash
+        run: |
+          curl -sfL https://github.com/goreleaser/nfpm/releases/download/v2.41.2/nfpm_2.41.2_Linux_x86_64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin nfpm
+
+          version="${{ needs.resolve.outputs.version }}"
+
+          # amd64 packages
+          cp nfpm.yaml nfpm-amd64.yaml
+          sed -i "s/^version: .*/version: \"${version}\"/" nfpm-amd64.yaml
+          nfpm package --config nfpm-amd64.yaml --packager deb --target release-assets/
+          nfpm package --config nfpm-amd64.yaml --packager rpm --target release-assets/
+
+          # arm64 packages
+          cp nfpm-amd64.yaml nfpm-arm64.yaml
+          sed -i 's/^arch: "amd64"/arch: "arm64"/' nfpm-arm64.yaml
+          sed -i 's|build/dist/linux-x64|build/dist/linux-arm64|g' nfpm-arm64.yaml
+          nfpm package --config nfpm-arm64.yaml --packager deb --target release-assets/
+          nfpm package --config nfpm-arm64.yaml --packager rpm --target release-assets/
+
+          echo "=== Verifying amd64 .deb layout ==="
+          dpkg-deb --contents release-assets/haven-server-cs_*_amd64.deb
+
+      - name: Generate SHA-256 Checksums
+        shell: bash
+        run: |
+          (cd release-assets && sha256sum haven-server-cs* > SHA256SUMS-server.txt)
+          cat release-assets/SHA256SUMS-server.txt
+          ls -lh release-assets/
+
+      - name: Publish or Attach Release Assets
+        if: needs.resolve.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — attaching cross-platform assets without overwriting release notes..."
+            gh release upload "$TAG" release-assets/* --clobber
           else
-            echo "Error: linux-x64 zip not found!"
-            exit 1
+            cat > release_notes.md <<EOF
+          ## Haven Server CS ${TAG}
+
+          ### Standalone Downloads
+
+          | Platform | Package |
+          |----------|---------|
+          | Windows (x64) zip | \`haven-server-cs-${TAG}-win-x64.zip\` |
+          | Linux (x64) zip | \`haven-server-cs-${TAG}-linux-x64.zip\` |
+          | Linux (arm64) zip | \`haven-server-cs-${TAG}-linux-arm64.zip\` |
+          | Debian / Ubuntu (amd64) | \`haven-server-cs_*_amd64.deb\` |
+          | Debian / Ubuntu (arm64) | \`haven-server-cs_*_arm64.deb\` |
+          | Fedora / RHEL (x86_64) | \`haven-server-cs-*.x86_64.rpm\` |
+          | Fedora / RHEL (aarch64) | \`haven-server-cs-*.aarch64.rpm\` |
+          | macOS (Apple Silicon) | \`haven-server-cs-${TAG}-osx-arm64.zip\` |
+          | macOS (Intel) | \`haven-server-cs-${TAG}-osx-x64.zip\` |
+
+          ### Quick Install
+
+          **Debian / Ubuntu**
+          \`\`\`bash
+          sudo apt install ./haven-server-cs_*_amd64.deb
+          \`\`\`
+
+          **Fedora / RHEL**
+          \`\`\`bash
+          sudo dnf install ./haven-server-cs-*.x86_64.rpm
+          \`\`\`
+
+          **Linux / macOS Zip**
+          \`\`\`bash
+          unzip haven-server-cs-${TAG}-linux-x64.zip -d haven-server-cs
+          sudo bash haven-server-cs/build/linux/install.sh haven-server-cs/haven-server-cs
+          \`\`\`
+
+          After install, open **http://localhost:18799** (or **/admin.html**) to configure.
+          EOF
+
+            EXTRA_FLAGS=""
+            if [[ "$TAG" == *-* ]]; then
+              EXTRA_FLAGS="--prerelease"
+            fi
+
+            gh release create "$TAG" release-assets/* \
+              --title "Haven Server CS ${TAG}" \
+              --notes-file release_notes.md \
+              --generate-notes \
+              $EXTRA_FLAGS
           fi
-        shell: bash
-
-      - name: Build Debian and RPM packages using nfpm
-        run: |
-          curl -sfL https://github.com/goreleaser/nfpm/releases/download/v2.41.2/nfpm_2.41.2_Linux_x86_64.tar.gz | tar -xz -C /usr/local/bin nfpm
-          version="${{ github.ref_name }}"
-          numeric="${version#v}"
-          sed -i "s/^version: .*/version: \"${numeric}\"/g" nfpm.yaml
-          nfpm package --config nfpm.yaml --packager deb --target release-assets/
-          nfpm package --config nfpm.yaml --packager rpm --target release-assets/
-        shell: bash
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: "Ash Server ${{ github.ref_name }}"
-          body: |
-            ## Ash Server ${{ github.ref_name }}
-
-            ### Downloads
-
-            | Platform | File |
-            |----------|------|
-            | Windows (x64) installer | `ash-server-*-windows-x64-setup.exe` |
-            | Windows (x64) zip       | `ash-server-*-win-x64.zip` |
-            | Linux (x64)             | `ash-server-*-linux-x64.zip` |
-            | Linux (arm64)           | `ash-server-*-linux-arm64.zip` |
-            | macOS (Apple Silicon)   | `ash-server-*-osx-arm64.zip` |
-            | macOS (Intel)           | `ash-server-*-osx-x64.zip` |
-            | Debian / Ubuntu Package  | `ash-server_*_amd64.deb` |
-            | RedHat / Fedora Package  | `ash-server-*-1.x86_64.rpm` |
-
-            ### Quick install
-
-            **Windows** — Run the `.exe` installer as Administrator.
-
-            **Native Linux Packages (Recommended)**
-            *   **Debian / Ubuntu**:
-                ```bash
-                sudo apt install ./ash-server_*_amd64.deb
-                ```
-            *   **Fedora / RedHat**:
-                ```bash
-                sudo dnf install ./ash-server-*.x86_64.rpm
-                ```
-
-            **Linux Zip Script**
-            ```bash
-            unzip ash-server-*-linux-x64.zip -d ash-server
-            sudo bash ash-server/build/linux/install.sh ash-server/ash-server
-            ```
-
-            **macOS**
-            ```bash
-            unzip ash-server-*-osx-arm64.zip -d ash-server
-            sudo bash ash-server/build/macos/install.sh ash-server/ash-server
-            ```
-
-            After install, open **http://localhost:18799/admin.html** to configure.
-          files: release-assets/*
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}

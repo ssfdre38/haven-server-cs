@@ -2,8 +2,9 @@
 # postinstall.sh - Runs after the Debian/RPM package is installed
 set -e
 
-SERVICE_USER="ash-server"
-INSTALL_DIR="/opt/ash-server"
+SERVICE_USER="haven-server-cs"
+SERVICE_NAME="haven-server-cs"
+INSTALL_DIR="/opt/haven-server-cs"
 
 # Create a dedicated system user if not already present
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
@@ -13,12 +14,11 @@ fi
 # Ensure ownership of the installation directory is set to the system user
 chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 
-# Invoke the self-contained C# service installer to register the systemd service
-# Run it in the directory context of the installation folder
-cd "$INSTALL_DIR"
-./ash-server install-service
-
-# Enable and start the registered systemd service
-systemctl daemon-reload
-systemctl enable ash-server
-systemctl start ash-server
+# Register and start systemd service only when systemd is active (container-safe)
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    cd "$INSTALL_DIR"
+    ./haven-server-cs install-service
+    systemctl daemon-reload
+    systemctl enable "$SERVICE_NAME"
+    systemctl restart "$SERVICE_NAME"
+fi

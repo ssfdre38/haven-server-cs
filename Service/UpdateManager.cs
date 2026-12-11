@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net.Http.Headers;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -16,13 +17,28 @@ public record UpdateCheckResult(
 
 public class UpdateManager
 {
-    public static readonly string CurrentVersion = "2.0.4";
+    public static readonly string CurrentVersion = ResolveCurrentVersion();
     private static readonly HttpClient Http = new();
 
     static UpdateManager()
     {
         // GitHub API requires a User-Agent header
-        Http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("HavenServer-Updater", "2.0.4"));
+        Http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("HavenServer-Updater", CurrentVersion));
+    }
+
+    private static string ResolveCurrentVersion()
+    {
+        var info = typeof(UpdateManager).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(info))
+        {
+            var cleaned = info.Split('+')[0].Trim().TrimStart('v', 'V');
+            if (Version.TryParse(cleaned, out _)) return cleaned;
+        }
+        var asmVer = typeof(UpdateManager).Assembly.GetName().Version;
+        if (asmVer is not null && (asmVer.Major > 1 || asmVer.Minor > 0 || asmVer.Build > 0))
+            return $"{asmVer.Major}.{asmVer.Minor}.{Math.Max(0, asmVer.Build)}";
+        return "2.0.5";
     }
 
     public async Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken ct = default)
@@ -47,9 +63,10 @@ public class UpdateManager
             var latest = new Version(tag);
             var hasUpdate = latest > current;
 
-            // Find matching asset for the running platform
+            // Find matching asset for the running platform (prefer standalone haven-server-cs zip)
             var rid = GetRuntimeIdentifier();
             string downloadUrl = "";
+            string fallbackUrl = "";
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
             {
                 foreach (var asset in assets.EnumerateArray())
@@ -57,11 +74,19 @@ public class UpdateManager
                     var name = asset.GetProperty("name").GetString() ?? "";
                     if (name.Contains(rid, StringComparison.OrdinalIgnoreCase) && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                     {
-                        downloadUrl = asset.GetProperty("browser_download_url").GetString() ?? "";
-                        break;
+                        var candidate = asset.GetProperty("browser_download_url").GetString() ?? "";
+                        if (name.StartsWith("haven-server-cs", StringComparison.OrdinalIgnoreCase))
+                        {
+                            downloadUrl = candidate;
+                            break;
+                        }
+                        if (string.IsNullOrEmpty(fallbackUrl))
+                            fallbackUrl = candidate;
                     }
                 }
             }
+            if (string.IsNullOrEmpty(downloadUrl))
+                downloadUrl = fallbackUrl;
 
             return new UpdateCheckResult(hasUpdate, CurrentVersion, tag, notes, downloadUrl);
         }
@@ -218,7 +243,7 @@ public class UpdateManager
 
             if (isLaunchd)
             {
-                shellCmd = "sleep 2 && launchctl stop haven-server-cs && launchctl start haven-server-cs";
+                shellCmd = "sleep 2 && launchctl stop com.haven-server-cs && launchctl start com.haven-server-cs";
             }
             else
             {
