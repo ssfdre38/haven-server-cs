@@ -27,13 +27,15 @@ public class DiscordMessageRouter
     private readonly RagService?       _rag;
     private readonly HavenDiffusionService? _diffusion;
     private readonly HavenHmbService?       _hmb;
+    private readonly AgyCliSubsystem?       _agy;
 
     // In-memory conversation history cache: conversationId → messages
     private readonly ConcurrentDictionary<string, List<ChatMessage>> _cache = new();
 
     public DiscordMessageRouter(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp,
-        RagService? rag = null, HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null)
+        RagService? rag = null, HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null,
+        AgyCliSubsystem? agy = null)
     {
         _db          = db;
         _backends    = backends;
@@ -44,6 +46,7 @@ public class DiscordMessageRouter
         _rag         = rag;
         _diffusion   = diffusion;
         _hmb         = hmb;
+        _agy         = agy;
     }
 
     /// <summary>
@@ -66,7 +69,9 @@ public class DiscordMessageRouter
         string conversationId,
         bool   agentEnabled,
         int    maxTurns,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? modelOverride = null,
+        List<string>? images = null)
     {
         bool HasPerm(string p) => isAdmin || permissions.Contains(p);
 
@@ -84,7 +89,7 @@ public class DiscordMessageRouter
             }
         }
 
-        // Persist + cache the user message
+        // Persist + cache the user message (store text in DB; attach images only for this turn)
         await _db.AddMessage(conversationId, "user", message);
         lock (history)
         {
@@ -96,15 +101,40 @@ public class DiscordMessageRouter
         // Build message list for the AI
         var systemPrompt = _personality.GetSystemPrompt(username);
         var aiMessages   = new List<ChatMessage> { new("system", systemPrompt) };
-        lock (history) { aiMessages.AddRange(history); }
+        lock (history)
+        {
+            for (int i = 0; i < history.Count; i++)
+            {
+                var h = history[i];
+                if (i == history.Count - 1 && images is { Count: > 0 })
+                    aiMessages.Add(new ChatMessage(h.Role, h.Content, images));
+                else
+                    aiMessages.Add(h);
+            }
+        }
 
-        var modelId      = _config["DefaultModel"] ?? "";
+        var modelId      = !string.IsNullOrWhiteSpace(modelOverride) ? modelOverride.Trim() : (_config["DefaultModel"] ?? "");
         var responseText = "";
         var useAgent     = agentEnabled && HasPerm(AshServer.Auth.Permissions.AgentMode);
 
         try
         {
-            if (useAgent)
+            if (BackendManager.IsAgyModel(modelId))
+            {
+                if (_agy?.IsActive != true)
+                    throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
+                if (_agy.AdminOnly && !isAdmin && !HasPerm(AshServer.Auth.Permissions.AgyAccess))
+                    throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
+
+                await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, aiMessages, null, ct).WithCancellation(ct))
+                {
+                    if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
+                        responseText += evt.Text;
+                    else if (evt.Kind == "error")
+                        throw new InvalidOperationException(evt.Text);
+                }
+            }
+            else if (useAgent)
             {
                 var (backend, modelName) = await _backends.Resolve(modelId);
                 var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, maxIterations: maxTurns, diffusion: _diffusion, hmb: _hmb);

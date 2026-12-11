@@ -1,0 +1,16 @@
+{
+  "name": "haven-whatsapp-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Optional QR-code personal WhatsApp linked-device bridge for haven-server-cs",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

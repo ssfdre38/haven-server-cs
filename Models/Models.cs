@@ -233,11 +233,30 @@ public record ThirdPartyChatConfig(
 public record SaveDiscordProviderRequest(bool Enabled, string? BotToken, string? ApplicationId, string? CommandPrefix, string? StatusText);
 public record SaveSlackProviderRequest(bool Enabled, string? BotToken, string? AppToken, string? SigningSecret);
 public record SaveTelegramProviderRequest(bool Enabled, string? BotToken, string? WebhookUrl);
+public record SaveWhatsAppProviderRequest(
+    bool Enabled,
+    string? Mode,
+    string? PhoneNumberId,
+    string? AccessToken,
+    string? VerifyToken,
+    string? AppSecret,
+    string? ApiVersion,
+    string? BridgeUrl,
+    string? BridgeSecret,
+    string? BridgeApiKey,
+    string? BridgeFlavor,
+    string? BridgeInstance,
+    string? AllowedNumbers,
+    bool? AllowGroups,
+    string? GroupTriggerPrefix,
+    string? DefaultModel
+);
 public record SaveThirdPartyChatRequest(
     string? BotLinkSecret,
     SaveDiscordProviderRequest? Discord,
     SaveSlackProviderRequest? Slack,
-    SaveTelegramProviderRequest? Telegram
+    SaveTelegramProviderRequest? Telegram,
+    SaveWhatsAppProviderRequest? Whatsapp = null
 );
 
 // ── Google OAuth DTOs ──────────────────────────────────────────────────────

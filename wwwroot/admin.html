@@ -227,7 +227,7 @@ select.form-input{cursor:pointer}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
         Compute Grid
       </button>
-      <button class="nav-item" data-tab="chat-providers" data-title="Third-Party Chat" data-sub="Discord, Slack, Telegram connection settings">
+      <button class="nav-item" data-tab="chat-providers" data-title="Third-Party Chat" data-sub="Discord, Slack, Telegram, WhatsApp connection settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
         Third-Party Chat
       </button>
@@ -670,6 +670,7 @@ select.form-input{cursor:pointer}
                   <option value="discord">Discord</option>
                   <option value="slack">Slack</option>
                   <option value="telegram">Telegram</option>
+                  <option value="whatsapp">WhatsApp</option>
                   <option value="other">Other</option>
                 </select>
               </div>
@@ -991,6 +992,118 @@ select.form-input{cursor:pointer}
           </div>
         </div>
 
+        <!-- WhatsApp -->
+        <div class="card" style="margin-bottom:12px">
+          <div class="card-title">
+            <span>💬 WhatsApp <span id="cp-wa-status-badge" class="badge badge-muted" style="margin-left:8px;font-size:11px">DISABLED</span></span>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:normal;cursor:pointer">
+              <input type="checkbox" id="cp-wa-enabled"> Enable (Hot-Reload)
+            </label>
+          </div>
+          <p class="txt-muted" style="font-size:12px;margin-bottom:12px">
+            Supports <strong>Official Meta Cloud API</strong> (<code class="mono">GET/POST /whatsapp/webhook</code>) and <strong>Self-Hosted QR Linked-Device Bridges</strong> (<code class="mono">POST /whatsapp/bridge/webhook</code> — Haven QR Bridge in <code class="mono">scripts/whatsapp-bridge/</code>, WAHA, or Evolution API). Built-in commands: <code class="mono">/help</code>, <code class="mono">/new</code>, <code class="mono">/model</code>, <code class="mono">/imagine</code>, <code class="mono">/link</code>.
+          </p>
+          <div id="cp-wa-telemetry" class="txt-muted mono" style="font-size:11.5px;margin-bottom:10px"></div>
+
+          <div class="form-row">
+            <div class="form-group" style="max-width:220px">
+              <label class="form-label">Connection Mode</label>
+              <select id="cp-wa-mode" class="form-input">
+                <option value="both">Both (Cloud API + QR Bridge)</option>
+                <option value="cloud_api">Official Meta Cloud API Only</option>
+                <option value="bridge">Self-Hosted QR Bridge Only</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Allowed Phone Numbers <span class="txt-muted">(E.164 comma-separated; recommended for personal numbers)</span></label>
+              <input type="text" id="cp-wa-allowed" class="form-input mono" placeholder="e.g. 15551234567, 15559876543 (blank = linked accounts / channel policy)">
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">Default Model Override <span class="txt-muted">(optional — e.g. agy:gemini-4-neon)</span></label>
+              <input type="text" id="cp-wa-model" class="form-input mono" placeholder="Leave blank for server default">
+            </div>
+            <div class="form-group" style="max-width:180px">
+              <label class="form-label">Group Trigger Prefix</label>
+              <input type="text" id="cp-wa-group-prefix" class="form-input mono" placeholder="!haven">
+            </div>
+            <div class="form-group" style="max-width:170px;display:flex;align-items:flex-end;padding-bottom:6px">
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+                <input type="checkbox" id="cp-wa-allow-groups"> Allow Group Chats
+              </label>
+            </div>
+          </div>
+
+          <div style="font-size:12px;font-weight:600;color:var(--accent);margin:10px 0 6px">Official Meta WhatsApp Cloud API</div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">Phone Number ID</label>
+              <input type="text" id="cp-wa-phone-id" class="form-input mono" placeholder="e.g. 123456789012345">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Permanent Access Token</label>
+              <input type="password" id="cp-wa-access-token" class="form-input mono" placeholder="Leave blank to keep current" autocomplete="new-password">
+            </div>
+            <div class="form-group" style="max-width:110px">
+              <label class="form-label">Graph API</label>
+              <input type="text" id="cp-wa-api-ver" class="form-input mono" placeholder="v22.0">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">Webhook Verify Token</label>
+              <input type="password" id="cp-wa-verify-token" class="form-input mono" placeholder="Leave blank to keep current" autocomplete="new-password">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Meta App Secret <span class="txt-muted">(for X-Hub-Signature-256 HMAC verification)</span></label>
+              <input type="password" id="cp-wa-app-secret" class="form-input mono" placeholder="Leave blank to keep current" autocomplete="new-password">
+            </div>
+          </div>
+
+          <div style="font-size:12px;font-weight:600;color:var(--accent);margin:10px 0 6px">Self-Hosted QR Linked-Device Bridge (Haven Bridge / WAHA / Evolution API)</div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">Bridge Reply URL <span class="txt-muted">(optional if bridge uses sync_reply)</span></label>
+              <input type="text" id="cp-wa-bridge-url" class="form-input mono" placeholder="e.g. http://127.0.0.1:3000 (WAHA) or http://127.0.0.1:8080">
+            </div>
+            <div class="form-group" style="max-width:150px">
+              <label class="form-label">Bridge Flavor</label>
+              <select id="cp-wa-bridge-flavor" class="form-input">
+                <option value="auto">Auto-detect</option>
+                <option value="haven">Haven QR Bridge</option>
+                <option value="waha">WAHA</option>
+                <option value="evolution">Evolution API</option>
+              </select>
+            </div>
+            <div class="form-group" style="max-width:140px">
+              <label class="form-label">Session / Instance</label>
+              <input type="text" id="cp-wa-bridge-instance" class="form-input mono" placeholder="default">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">Webhook Shared Secret <span class="txt-muted">(X-Haven-WhatsApp-Secret)</span></label>
+              <input type="password" id="cp-wa-bridge-secret" class="form-input mono" placeholder="Leave blank to keep current" autocomplete="new-password">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Bridge API Key <span class="txt-muted">(optional for WAHA / Evolution)</span></label>
+              <input type="password" id="cp-wa-bridge-apikey" class="form-input mono" placeholder="Leave blank to keep current" autocomplete="new-password">
+            </div>
+          </div>
+
+          <div class="form-row" style="margin-top:8px;align-items:flex-end">
+            <div class="form-group">
+              <label class="form-label">Send Test Message To (E.164 phone)</label>
+              <input type="text" id="cp-wa-test-to" class="form-input mono" placeholder="e.g. 15551234567">
+            </div>
+            <div class="form-group" style="max-width:200px">
+              <button type="button" class="btn btn-sm" onclick="sendWhatsAppTest()">📤 Send Test Message</button>
+            </div>
+          </div>
+        </div>
+
         <div id="cp-save-status" style="font-size:12px;min-height:16px;margin-bottom:8px"></div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-primary" onclick="saveChatProviders(event)">Save to appsettings.json</button>
@@ -1201,6 +1314,7 @@ select.form-input{cursor:pointer}
                   <option value="discord">Discord</option>
                   <option value="slack">Slack</option>
                   <option value="telegram">Telegram</option>
+                  <option value="whatsapp">WhatsApp</option>
                   <option value="other">Other</option>
                 </select>
               </div>
@@ -1272,6 +1386,8 @@ select.form-input{cursor:pointer}
                 <option value="">All providers</option>
                 <option value="discord">Discord</option>
                 <option value="slack">Slack</option>
+                <option value="telegram">Telegram</option>
+                <option value="whatsapp">WhatsApp</option>
               </select>
               <button class="btn btn-sm" onclick="loadAudit()">Refresh</button>
             </div>
@@ -3138,12 +3254,47 @@ async function loadChatProviders() {
     document.getElementById('cp-telegram-token').value     = '';
     document.getElementById('cp-telegram-webhook').value   = d.telegram?.webhook_url ?? '';
 
+    const wa = d.whatsapp || {};
+    document.getElementById('cp-wa-enabled').checked        = !!wa.enabled;
+    document.getElementById('cp-wa-mode').value             = wa.mode || 'both';
+    document.getElementById('cp-wa-allowed').value          = wa.allowed_numbers ?? '';
+    document.getElementById('cp-wa-model').value            = wa.default_model ?? '';
+    document.getElementById('cp-wa-group-prefix').value     = wa.group_trigger_prefix ?? '!haven';
+    document.getElementById('cp-wa-allow-groups').checked   = !!wa.allow_groups;
+    document.getElementById('cp-wa-phone-id').value         = wa.phone_number_id ?? '';
+    document.getElementById('cp-wa-api-ver').value          = wa.api_version ?? 'v22.0';
+    document.getElementById('cp-wa-access-token').value     = '';
+    document.getElementById('cp-wa-verify-token').value     = '';
+    document.getElementById('cp-wa-app-secret').value       = '';
+    document.getElementById('cp-wa-bridge-url').value       = wa.bridge_url ?? '';
+    document.getElementById('cp-wa-bridge-flavor').value    = wa.bridge_flavor || 'auto';
+    document.getElementById('cp-wa-bridge-instance').value  = wa.bridge_instance ?? 'default';
+    document.getElementById('cp-wa-bridge-secret').value    = '';
+    document.getElementById('cp-wa-bridge-apikey').value    = '';
+
+    const waBadge = document.getElementById('cp-wa-status-badge');
+    if (waBadge) {
+      waBadge.textContent = wa.enabled ? `ACTIVE · ${(wa.mode || 'both').toUpperCase()}` : 'DISABLED';
+      waBadge.className = 'badge ' + (wa.enabled ? 'badge-success' : 'badge-muted');
+    }
+    const waTel = document.getElementById('cp-wa-telemetry');
+    if (waTel && wa.status) {
+      const s = wa.status;
+      waTel.textContent = `Inbound: ${s.messages_received ?? 0} · Replied: ${s.messages_replied ?? 0} · Allowlist: ${s.allowed_numbers_count ?? 0}` +
+        (s.last_error ? ` · ⚠ ${s.last_error}` : '');
+    }
+
     // Show token-set indicators
     setTokenHint('cp-discord-token', d.discord?.bot_token);
     setTokenHint('cp-slack-bot-token', d.slack?.bot_token);
     setTokenHint('cp-slack-app-token', d.slack?.app_token);
     setTokenHint('cp-slack-signing', d.slack?.signing_secret);
     setTokenHint('cp-telegram-token', d.telegram?.bot_token);
+    setTokenHint('cp-wa-access-token', wa.access_token);
+    setTokenHint('cp-wa-verify-token', wa.verify_token);
+    setTokenHint('cp-wa-app-secret', wa.app_secret);
+    setTokenHint('cp-wa-bridge-secret', wa.bridge_secret);
+    setTokenHint('cp-wa-bridge-apikey', wa.bridge_api_key);
     setTokenHint('cp-bot-secret', d.bot_link_secret);
   } catch (err) { console.error('loadChatProviders:', err); }
 }
@@ -3180,6 +3331,24 @@ async function saveChatProviders(event) {
       bot_token:   document.getElementById('cp-telegram-token').value || null,
       webhook_url: document.getElementById('cp-telegram-webhook').value || null,
     },
+    whatsapp: {
+      enabled:              document.getElementById('cp-wa-enabled').checked,
+      mode:                 document.getElementById('cp-wa-mode').value || 'both',
+      phone_number_id:      document.getElementById('cp-wa-phone-id').value.trim(),
+      access_token:         document.getElementById('cp-wa-access-token').value || null,
+      verify_token:         document.getElementById('cp-wa-verify-token').value || null,
+      app_secret:           document.getElementById('cp-wa-app-secret').value || null,
+      api_version:          document.getElementById('cp-wa-api-ver').value.trim() || 'v22.0',
+      bridge_url:           document.getElementById('cp-wa-bridge-url').value.trim(),
+      bridge_secret:        document.getElementById('cp-wa-bridge-secret').value || null,
+      bridge_api_key:       document.getElementById('cp-wa-bridge-apikey').value || null,
+      bridge_flavor:        document.getElementById('cp-wa-bridge-flavor').value || 'auto',
+      bridge_instance:      document.getElementById('cp-wa-bridge-instance').value.trim() || 'default',
+      allowed_numbers:      document.getElementById('cp-wa-allowed').value.trim(),
+      allow_groups:         document.getElementById('cp-wa-allow-groups').checked,
+      group_trigger_prefix: document.getElementById('cp-wa-group-prefix').value.trim() || '!haven',
+      default_model:        document.getElementById('cp-wa-model').value.trim(),
+    },
   };
 
   try {
@@ -3197,6 +3366,23 @@ async function saveChatProviders(event) {
     }
   } catch (err) { status.textContent = err.message; status.style.color = 'var(--error)'; }
   btn.disabled = false; btn.textContent = orig;
+}
+
+async function sendWhatsAppTest() {
+  const to = document.getElementById('cp-wa-test-to')?.value?.trim();
+  if (!to) { toast('Enter a destination phone number (E.164 digits)', 'warn'); return; }
+  try {
+    const resp = await fetch('/api/admin/whatsapp/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to })
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(data.message || 'WhatsApp test message sent!');
+  } catch (err) {
+    toast('WhatsApp test failed: ' + err.message, 'error');
+  }
 }
 
 /* ── Update Center ──────────────────────────────────────────────────────── */

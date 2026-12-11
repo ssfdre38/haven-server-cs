@@ -26,5 +26,7 @@ client_secret*.json
 google_client_secret*.json
 google_oauth_tokens.json
 google_oauth_config.json
+scripts/whatsapp-bridge/node_modules/
+scripts/whatsapp-bridge/auth_state/
 
 

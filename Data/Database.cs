@@ -306,7 +306,7 @@ public class Database
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id, username, password_hash, email, is_admin, created_at FROM users ORDER BY id";
+        cmd.CommandText = "SELECT id, username, password_hash, email, is_admin, created_at FROM users WHERE id > 0 ORDER BY id";
         using var r = cmd.ExecuteReader();
         var list = new List<User>();
         while (r.Read()) list.Add(MapUser(r)!);
@@ -336,7 +336,7 @@ public class Database
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM users";
+        cmd.CommandText = "SELECT COUNT(*) FROM users WHERE id > 0";
         return Convert.ToInt32(cmd.ExecuteScalar());
     });
 
@@ -344,7 +344,7 @@ public class Database
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM users WHERE created_at >= datetime('now', $d)";
+        cmd.CommandText = "SELECT COUNT(*) FROM users WHERE id > 0 AND created_at >= datetime('now', $d)";
         cmd.Parameters.AddWithValue("$d", $"-{days} days");
         return Convert.ToInt32(cmd.ExecuteScalar());
     });
@@ -355,6 +355,13 @@ public class Database
     {
         var id = Guid.NewGuid().ToString();
         using var conn = Open();
+        if (userId <= 0)
+        {
+            userId = 0;
+            using var ensureGuest = conn.CreateCommand();
+            ensureGuest.CommandText = "INSERT OR IGNORE INTO users (id, username, password_hash, is_admin) VALUES (0, '_external_guest', '!locked', 0)";
+            ensureGuest.ExecuteNonQuery();
+        }
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "INSERT INTO conversations (id, user_id, title) VALUES ($id, $u, $t)";
         cmd.Parameters.AddWithValue("$id", id);

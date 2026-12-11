@@ -1832,9 +1832,10 @@ public class LinkController : ControllerBase
         await _db.SaveLinkCode(code, UserId, provider, expiresAt);
 
         var instructions = provider switch {
-            "discord" => $"In Discord, run: /link {code}",
-            "slack"   => $"In Slack, run: /ash-link {code}",
-            _         => $"Send this code to the bot: {code}"
+            "discord"  => $"In Discord, run: /link {code}",
+            "slack"    => $"In Slack, run: /ash-link {code}",
+            "whatsapp" => $"In WhatsApp, send: /link {code}",
+            _          => $"Send this code to the bot: {code}"
         };
 
         return Ok(new LinkCodeResponse(code, expiresAt.ToString("o"), instructions));
@@ -1908,14 +1909,16 @@ public class ChatProvidersController : ControllerBase
 {
     private readonly IConfiguration _config;
     private readonly IWebHostEnvironment _env;
+    private readonly AshServer.Chat.WhatsApp.WhatsAppBot _whatsapp;
     private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
 
     private static readonly string MaskPlaceholder = "••••";
 
-    public ChatProvidersController(IConfiguration config, IWebHostEnvironment env)
+    public ChatProvidersController(IConfiguration config, IWebHostEnvironment env, AshServer.Chat.WhatsApp.WhatsAppBot whatsapp)
     {
         _config = config;
         _env = env;
+        _whatsapp = whatsapp;
     }
 
     private string ConfigPath =>
@@ -1953,6 +1956,25 @@ public class ChatProvidersController : ControllerBase
                 enabled         = s.GetValue("Telegram:Enabled", false),
                 bot_token       = MaskToken(s["Telegram:BotToken"]),
                 webhook_url     = s["Telegram:WebhookUrl"] ?? "",
+            },
+            whatsapp = new {
+                enabled              = _whatsapp.Enabled,
+                mode                 = _whatsapp.Mode,
+                phone_number_id      = _whatsapp.PhoneNumberId,
+                access_token         = MaskToken(_whatsapp.AccessToken),
+                verify_token         = MaskToken(_whatsapp.VerifyToken),
+                app_secret           = MaskToken(_whatsapp.AppSecret),
+                api_version          = _whatsapp.ApiVersion,
+                bridge_url           = _whatsapp.BridgeUrl,
+                bridge_secret        = MaskToken(_whatsapp.BridgeSecret),
+                bridge_api_key       = MaskToken(_whatsapp.BridgeApiKey),
+                bridge_flavor        = _whatsapp.BridgeFlavor,
+                bridge_instance      = _whatsapp.BridgeInstance,
+                allowed_numbers      = string.Join(", ", _whatsapp.AllowedNumbers.OrderBy(x => x)),
+                allow_groups         = _whatsapp.AllowGroups,
+                group_trigger_prefix = _whatsapp.GroupTriggerPrefix,
+                default_model        = _whatsapp.DefaultModelOverride,
+                status               = _whatsapp.GetStatusSnapshot(),
             },
         });
     }
@@ -2023,10 +2045,34 @@ public class ChatProvidersController : ControllerBase
             tel["WebhookUrl"] = tg.WebhookUrl ?? "";
         }
 
+        // WhatsApp (hot-reloads immediately without server restart)
+        if (req.Whatsapp is { } wa)
+        {
+            if (!tpc.ContainsKey("WhatsApp")) tpc["WhatsApp"] = new System.Text.Json.Nodes.JsonObject();
+            var w = tpc["WhatsApp"]!.AsObject();
+            w["Enabled"] = wa.Enabled;
+            if (!string.IsNullOrWhiteSpace(wa.Mode)) w["Mode"] = wa.Mode.Trim().ToLowerInvariant();
+            if (wa.PhoneNumberId != null) w["PhoneNumberId"] = wa.PhoneNumberId.Trim();
+            if (!string.IsNullOrEmpty(wa.AccessToken) && !IsMasked(wa.AccessToken)) w["AccessToken"] = wa.AccessToken.Trim();
+            if (!string.IsNullOrEmpty(wa.VerifyToken) && !IsMasked(wa.VerifyToken)) w["VerifyToken"] = wa.VerifyToken.Trim();
+            if (!string.IsNullOrEmpty(wa.AppSecret) && !IsMasked(wa.AppSecret)) w["AppSecret"] = wa.AppSecret.Trim();
+            if (!string.IsNullOrWhiteSpace(wa.ApiVersion)) w["ApiVersion"] = wa.ApiVersion.Trim();
+            if (wa.BridgeUrl != null) w["BridgeUrl"] = wa.BridgeUrl.Trim();
+            if (!string.IsNullOrEmpty(wa.BridgeSecret) && !IsMasked(wa.BridgeSecret)) w["BridgeSecret"] = wa.BridgeSecret.Trim();
+            if (!string.IsNullOrEmpty(wa.BridgeApiKey) && !IsMasked(wa.BridgeApiKey)) w["BridgeApiKey"] = wa.BridgeApiKey.Trim();
+            if (!string.IsNullOrWhiteSpace(wa.BridgeFlavor)) w["BridgeFlavor"] = wa.BridgeFlavor.Trim().ToLowerInvariant();
+            if (!string.IsNullOrWhiteSpace(wa.BridgeInstance)) w["BridgeInstance"] = wa.BridgeInstance.Trim();
+            if (wa.AllowedNumbers != null) w["AllowedNumbers"] = wa.AllowedNumbers.Trim();
+            if (wa.AllowGroups.HasValue) w["AllowGroups"] = wa.AllowGroups.Value;
+            if (!string.IsNullOrWhiteSpace(wa.GroupTriggerPrefix)) w["GroupTriggerPrefix"] = wa.GroupTriggerPrefix.Trim();
+            if (wa.DefaultModel != null) w["DefaultModel"] = wa.DefaultModel.Trim();
+        }
+
         var opts = new System.Text.Json.JsonSerializerOptions { WriteIndented = true };
         await System.IO.File.WriteAllTextAsync(path, root.ToJsonString(opts));
+        _whatsapp.ReloadConfig();
 
-        return Ok(new { ok = true, note = "Saved to appsettings.json. Restart server to apply connection changes." });
+        return Ok(new { ok = true, note = "Saved to config.json. WhatsApp hot-reloaded immediately; restart server for Discord/Slack/Telegram changes.", whatsapp = _whatsapp.GetStatusSnapshot() });
     }
 }
 
@@ -2041,10 +2087,11 @@ public class HealthController : ControllerBase
     private readonly Database _db;
     private readonly BackendManager _backends;
     private readonly IConfiguration _config;
+    private readonly AshServer.Chat.WhatsApp.WhatsAppBot _whatsapp;
 
-    public HealthController(Database db, BackendManager backends, IConfiguration config)
+    public HealthController(Database db, BackendManager backends, IConfiguration config, AshServer.Chat.WhatsApp.WhatsAppBot whatsapp)
     {
-        _db = db; _backends = backends; _config = config;
+        _db = db; _backends = backends; _config = config; _whatsapp = whatsapp;
     }
 
     [HttpGet]
@@ -2067,8 +2114,9 @@ public class HealthController : ControllerBase
             // url intentionally omitted — do not expose in public health endpoint
         }).ToList();
 
-        // Discord status
+        // Third-party integration status
         var discordEnabled = _config.GetValue("ThirdPartyChat:Discord:Enabled", false);
+        var whatsappEnabled = _whatsapp.Enabled;
 
         var status = dbOk ? "ok" : "degraded";
 
@@ -2080,7 +2128,8 @@ public class HealthController : ControllerBase
             backends = new { count = allBackends.Count, items = backendList },
             integrations = new
             {
-                discord = new { enabled = discordEnabled }
+                discord = new { enabled = discordEnabled },
+                whatsapp = new { enabled = whatsappEnabled, mode = _whatsapp.Mode }
             },
             process = new
             {

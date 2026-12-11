@@ -239,9 +239,11 @@ public class Program
         builder.Services.AddSingleton<ChatHandler>();
         builder.Services.AddHostedService<AshServer.Chat.Discord.DiscordBot>();
         builder.Services.AddHostedService<AshServer.Chat.Telegram.TelegramBot>();
-        // SlackBot registered as singleton so SlackEventsController can inject it
+        // SlackBot & WhatsAppBot registered as singletons so webhook controllers can inject them
         builder.Services.AddSingleton<AshServer.Chat.Slack.SlackBot>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<AshServer.Chat.Slack.SlackBot>());
+        builder.Services.AddSingleton<AshServer.Chat.WhatsApp.WhatsAppBot>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<AshServer.Chat.WhatsApp.WhatsAppBot>());
         builder.Services.AddHttpClient();
 
         // ── HTTP API rate limiting ───────────────────────────────────────────

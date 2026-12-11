@@ -65,6 +65,24 @@
       "Enabled": false,
       "BotToken": "",
       "WebhookUrl": ""
+    },
+    "WhatsApp": {
+      "Enabled": false,
+      "Mode": "both",
+      "PhoneNumberId": "",
+      "AccessToken": "",
+      "VerifyToken": "",
+      "AppSecret": "",
+      "ApiVersion": "v22.0",
+      "BridgeUrl": "",
+      "BridgeSecret": "",
+      "BridgeApiKey": "",
+      "BridgeFlavor": "auto",
+      "BridgeInstance": "default",
+      "AllowedNumbers": "",
+      "AllowGroups": false,
+      "GroupTriggerPrefix": "!haven",
+      "DefaultModel": ""
     }
   },
   "RateLimit": {
