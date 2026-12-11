@@ -362,12 +362,13 @@ select.form-input{cursor:pointer}
           <div class="card-title" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <span>⚡ Antigravity CLI Subsystem (agy)</span>
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              <button class="btn btn-sm" onclick="refreshAgyModels()">↻ Refresh Models</button>
+              <button class="btn btn-sm" onclick="refreshAgyModels()">⚡ Wake &amp; Sync</button>
+              <button class="btn btn-sm" onclick="sleepAgySubsystem()">🌙 Sleep</button>
               <button class="btn btn-sm" onclick="recycleAgyWorkers()">♻ Recycle Workers</button>
             </div>
           </div>
           <p class="txt-muted" style="font-size:12.5px; margin-bottom:12px;">
-            Automatically activates when <code>agy</code> / <code>agy.exe</code> is detected on this host, exposing warm persistent <code>stream-json</code> Antigravity models (<code>agy:*</code>) to Web UI, Haven AI Studio (Android), OpenAI <code>/v1</code>, and bots.
+            Runs a one-shot check on boot (detects <code>agy</code>, verifies login auth &amp; quota, syncs <code>agy:*</code> models), then enters <strong>sleep mode</strong> with zero background polling until woken by UI or backend activity.
           </p>
           <div id="agy-not-detected" style="display:none; font-size:12.5px; color:var(--text-muted); padding:8px 10px; background:var(--surface2); border:1px solid var(--border); border-radius:8px;">
             <code>agy</code> CLI not detected on PATH or standard install locations — subsystem stays dormant with zero overhead. Install Antigravity CLI and click Refresh Stack to activate.
@@ -375,8 +376,10 @@ select.form-input{cursor:pointer}
           <div id="agy-controls" style="display:none;">
             <table class="kv-table" style="margin-bottom:12px;">
               <tr><td>Detected Binary</td><td id="agy-binary-path" class="mono txt-muted">—</td></tr>
+              <tr><td>Lifecycle State</td><td id="agy-lifecycle-summary" class="mono txt-muted">—</td></tr>
+              <tr><td>Login Auth &amp; Quota</td><td id="agy-auth-summary" class="mono txt-muted">—</td></tr>
               <tr><td>Warm Resident Workers</td><td id="agy-workers-summary" class="mono txt-muted">0 active</td></tr>
-              <tr><td>Catalog Auto-Sync</td><td id="agy-catalog-summary" class="mono txt-muted">—</td></tr>
+              <tr><td>Catalog Cache &amp; Wake TTL</td><td id="agy-catalog-summary" class="mono txt-muted">—</td></tr>
               <tr id="agy-changes-row" style="display:none;"><td>Latest Model Diff</td><td id="agy-changes-detail" class="mono txt-muted">—</td></tr>
             </table>
             <div class="form-row" style="gap:10px; flex-wrap:wrap; margin-bottom:10px;">
@@ -425,8 +428,8 @@ select.form-input{cursor:pointer}
                 <label class="form-label">Max Workers</label>
                 <input type="number" id="agy-max-workers" class="form-input" min="1" max="16" value="4">
               </div>
-              <div class="form-group" style="width:130px;">
-                <label class="form-label">Auto-Sync (min)</label>
+              <div class="form-group" style="width:150px;">
+                <label class="form-label">Wake Freshness (min)</label>
                 <input type="number" id="agy-sync-min" class="form-input" min="5" max="1440" value="30">
               </div>
               <div class="form-group">
@@ -1618,9 +1621,19 @@ async function loadHavenStackStatus() {
       : 'Standby — waiting for haven-cpp vault';
 
     const agy = st.agy || {};
-    setBadge('stack-agy-badge', !!agy.active, agy.active ? 'ACTIVE' : (agy.detected ? 'PAUSED' : 'DORMANT'));
+    const agyState = agy.lifecycle_state || (agy.active ? 'awake' : (agy.detected ? 'paused' : 'dormant'));
+    const agyAuth = agy.auth_state || 'unknown';
+    const agyBadgeText = !agy.detected ? 'DORMANT'
+      : !agy.active ? 'PAUSED'
+      : agyAuth === 'unauthenticated' ? 'SIGN IN'
+      : agyState === 'sleeping' ? 'SLEEPING'
+      : agyState === 'checking' ? 'CHECKING'
+      : 'AWAKE';
+    setBadge('stack-agy-badge', agy.active && agyAuth !== 'unauthenticated' && agyState === 'awake', agyBadgeText);
     document.getElementById('stack-agy-detail').textContent = agy.detected
-      ? `${agy.model_count ?? 0} model(s) (${agy.raw_model_count ?? agy.model_count ?? 0} variants) · mode=${agy.permission_mode || 'sandbox'} · ${agy.active_workers ?? 0} warm worker(s)`
+      ? (agyAuth === 'unauthenticated'
+        ? `Not signed in — run 'agy login' on host · ${agyState}`
+        : `${agy.model_count ?? 0} model(s) (${agy.raw_model_count ?? agy.model_count ?? 0} variants) · ${agyState} · ${agy.active_workers ?? 0} warm worker(s)`)
       : 'Not detected (install agy CLI to auto-activate)';
 
     const nd = document.getElementById('agy-not-detected');
@@ -1630,11 +1643,30 @@ async function loadHavenStackStatus() {
       ctrls.style.display = agy.detected ? 'block' : 'none';
       if (agy.detected) {
         document.getElementById('agy-binary-path').textContent = agy.binary_path || '—';
+        const lcEl = document.getElementById('agy-lifecycle-summary');
+        if (lcEl) {
+          if (agyState === 'sleeping') {
+            const sleptAt = agy.last_sleep_utc ? new Date(agy.last_sleep_utc).toLocaleTimeString() : 'boot';
+            lcEl.textContent = `🌙 Sleeping (since ${sleptAt} · zero background polling · wakes on UI/backend activity)`;
+          } else if (agyState === 'awake') {
+            lcEl.textContent = `⚡ Awake (trigger: ${agy.last_wake_reason || 'active'} · auto-sleeps after ${agy.idle_timeout_minutes ?? 15}m idle)`;
+          } else if (agyState === 'checking') {
+            lcEl.textContent = '↻ Checking login auth & model catalog…';
+          } else {
+            lcEl.textContent = agyState.toUpperCase();
+          }
+        }
+        const authEl = document.getElementById('agy-auth-summary');
+        if (authEl) {
+          const authTime = agy.last_auth_check_utc ? new Date(agy.last_auth_check_utc).toLocaleTimeString() : 'pending';
+          const icon = agyAuth === 'authenticated' ? '✅' : (agyAuth === 'unauthenticated' ? '⚠' : 'ℹ');
+          authEl.textContent = `${icon} ${agy.auth_message || agyAuth} · checked: ${authTime}`;
+        }
         document.getElementById('agy-workers-summary').textContent =
           `${agy.active_workers ?? 0} warm / ${agy.max_workers ?? 4} max · ${agy.model_count ?? 0} models available`;
         const syncTime = agy.last_model_refresh_utc ? new Date(agy.last_model_refresh_utc).toLocaleTimeString() : 'pending';
         document.getElementById('agy-catalog-summary').textContent =
-          `${agy.catalog_source || 'live'} (v${agy.catalog_version || '—'}) · every ${agy.sync_interval_minutes ?? 30}m + binary watch · last: ${syncTime}` +
+          `${agy.catalog_source || 'live'} (v${agy.catalog_version || '—'}) · on-demand wake TTL ${agy.sync_interval_minutes ?? 30}m + binary watch · last: ${syncTime}` +
           (agy.last_sync_error ? ` · ⚠ ${agy.last_sync_error}` : '');
         const rc = agy.recent_changes;
         const chRow = document.getElementById('agy-changes-row');
@@ -1691,17 +1723,37 @@ async function saveAgyConfig() {
 
 async function refreshAgyModels() {
   try {
-    toast('Refreshing live models from agy CLI…');
+    toast('Waking AGY subsystem — checking login auth & models…');
     const resp = await fetch('/api/agy/refresh-models', {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` }
     });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    toast(`Loaded ${data.count} models from agy CLI!`);
+    const authState = data.status?.auth_state || 'unknown';
+    toast(authState === 'unauthenticated'
+      ? "AGY CLI not signed in — run 'agy login' on host."
+      : `AGY awake · ${data.count} model(s) synced!`, authState === 'unauthenticated' ? 'warn' : undefined);
     loadHavenStackStatus();
   } catch (err) {
-    toast('Refresh failed: ' + err.message, 'error');
+    toast('Wake & sync failed: ' + err.message, 'error');
+  }
+}
+
+async function sleepAgySubsystem() {
+  try {
+    const resp = await fetch('/api/agy/sleep', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(data.sleeping
+      ? `AGY subsystem is now sleeping (${data.recycled} idle worker(s) recycled).`
+      : `Recycled ${data.recycled} idle worker(s); ${data.busy} busy turn(s) still finishing.`);
+    loadHavenStackStatus();
+  } catch (err) {
+    toast('Sleep failed: ' + err.message, 'error');
   }
 }
 

@@ -27,6 +27,13 @@ public sealed record AgyModelGroup(
     Dictionary<string, string> Variants // effort (lowercase) -> exact raw agy model ID
 );
 
+public sealed record AgyQuotaEntry(
+    string Family,
+    string Window,
+    string Remaining,
+    string? ResetsAtUtc
+);
+
 public sealed record AgyCatalogDiff(
     List<string> Added,
     List<string> Removed,
@@ -57,12 +64,13 @@ public sealed record AgyWorkerSnapshot(
 /// <summary>
 /// Auto-detecting Antigravity CLI (agy) Subsystem for haven-server-cs.
 /// - Auto-detects agy / agy.exe on host boot (dormant with zero overhead if absent).
+/// - On startup: checks binary, verifies login/auth & quota (`agy usage`), syncs grouped models
+///   (`agy models`), and immediately enters SLEEP mode with zero background polling timers.
+/// - Wakes automatically on demand when active on the UI or backend (model listing, WebSocket,
+///   tab focus, AGY chat turn, or manual wake), re-verifying auth & models only when stale,
+///   unauthenticated, or binary/settings changed, then returns to sleep after idle timeout.
 /// - Groups raw effort-suffixed CLI models (e.g. gemini-4-neon-low/medium/high/xhigh) into clean
 ///   base models with a per-turn Thinking Effort picker while keeping 100% raw-ID compatibility.
-/// - Automatically syncs `agy models` on boot, periodic timer, binary/settings timestamp change,
-///   and runtime deprecation errors; diffs added vs discontinued models; persists disk cache;
-///   evicts workers pinned to discontinued models; routes stale requests to closest living successor;
-///   and supports multimodal image attachments via temp upload staging.
 /// </summary>
 public sealed class AgyCliSubsystem : IDisposable
 {
@@ -106,23 +114,38 @@ public sealed class AgyCliSubsystem : IDisposable
         @"(model[^\n]*(not found|unknown|invalid|deprecated|discontinued|unsupported|unavailable|retired)|no longer available|unsupported model)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex AuthErrorRegex = new(
+        @"(not\s+logged\s+in|not\s+authenticated|unauthenticated|unauthorized|login\s+required|please\s+login|run\s+.*agy\s+login|sign\s+in\s+to|auth(?:entication)?\s+(failed|expired|required)|invalid\s+credentials|\b401\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly IConfiguration _config;
     private readonly ConcurrentDictionary<string, AgyResidentWorker> _workers = new(StringComparer.Ordinal);
     private readonly Timer _maintenanceTimer;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private readonly object _refreshSync = new();
+    private readonly object _lifecycleLock = new();
     private Task<List<AgyModelEntry>>? _inFlightRefresh;
 
     private volatile List<AgyModelEntry> _cachedModels = [.. BootstrapFallbackModels];
     private volatile List<AgyModelGroup> _cachedGroups = BuildModelGroups([.. BootstrapFallbackModels]);
+    private volatile List<AgyQuotaEntry> _quotaEntries = [];
     private volatile string _catalogSource = "fallback"; // "live" | "disk_cache" | "fallback"
     private volatile string _catalogVersion = "";
+    private volatile string _lifecycleState = "dormant"; // "dormant" | "paused" | "checking" | "sleeping" | "awake"
+    private volatile string _authState = "unknown";      // "unknown" | "authenticated" | "unauthenticated" | "error"
+    private volatile string _authMessage = "Pending startup check";
     private volatile string? _lastSyncError;
+    private volatile string? _lastWakeReason;
     private volatile AgyCatalogDiff? _lastChangeDiff;
     private DateTimeOffset _lastModelRefreshUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastAuthCheckUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastProbeUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastActivityUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastSleepUtc = DateTimeOffset.MinValue;
     private DateTime _lastKnownBinaryWriteUtc = DateTime.MinValue;
     private DateTime _lastKnownSettingsWriteUtc = DateTime.MinValue;
     private bool _hasCompletedLiveSync;
+    private bool _timerArmed;
     private bool _disposed;
 
     public event Action<AgyCatalogDiff>? CatalogChanged;
@@ -141,6 +164,13 @@ public sealed class AgyCliSubsystem : IDisposable
     public string UploadsDirPath { get; private set; }
 
     public bool IsActive => IsDetected && Enabled && !string.IsNullOrWhiteSpace(BinaryPath);
+    public string LifecycleState => _lifecycleState;
+    public bool IsSleeping => _lifecycleState == "sleeping";
+    public string AuthState => _authState;
+    public bool IsAuthenticated => _authState == "authenticated";
+    public bool CanServeModels => IsActive && _authState != "unauthenticated";
+    public string AuthMessage => _authMessage;
+    public IReadOnlyList<AgyQuotaEntry> QuotaSnapshot => _quotaEntries;
     public IAiBackend Backend { get; }
 
     public AgyCliSubsystem(IConfiguration config)
@@ -153,7 +183,8 @@ public sealed class AgyCliSubsystem : IDisposable
         LoadDiskCacheIfPresent();
         _cachedGroups = BuildModelGroups(_cachedModels);
         _catalogVersion = ComputeCatalogVersion(_cachedModels);
-        _maintenanceTimer = new Timer(_ => OnMaintenanceTick(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        // Idle timer starts PARKED (zero ticks while dormant or sleeping).
+        _maintenanceTimer = new Timer(_ => OnIdleMonitorTick(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
 
     private static string ResolveCacheFilePath(IConfiguration config)
@@ -351,6 +382,9 @@ public sealed class AgyCliSubsystem : IDisposable
         if (!IsDetected)
         {
             Enabled = false;
+            _lifecycleState = "dormant";
+            _authState = "unknown";
+            _authMessage = "agy CLI not installed";
             Console.WriteLine("[agy-subsystem] agy CLI not detected on host — Antigravity subsystem dormant.");
             return Task.CompletedTask;
         }
@@ -360,15 +394,244 @@ public sealed class AgyCliSubsystem : IDisposable
 
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.WriteLine($"[agy-subsystem] Detected Antigravity CLI: {BinaryPath}");
-        Console.WriteLine($"[agy-subsystem] Subsystem {(Enabled ? "ACTIVE" : "PAUSED (disabled in config)")} · mode={PermissionMode} · auto_sync={ModelSyncIntervalMinutes}m · admin_only={AdminOnly}");
+        Console.WriteLine($"[agy-subsystem] Subsystem {(Enabled ? "BOOT CHECK -> SLEEP" : "PAUSED (disabled in config)")} · mode={PermissionMode} · wake_ttl={ModelSyncIntervalMinutes}m · idle_sleep={IdleTimeoutMinutes}m · admin_only={AdminOnly}");
         Console.ResetColor();
 
         if (Enabled)
         {
-            _ = Task.Run(() => RefreshModelsAsync("startup", CancellationToken.None));
+            _lifecycleState = "checking";
+            _ = Task.Run(() => RunStartupCheckAndSleepAsync());
+        }
+        else
+        {
+            _lifecycleState = "paused";
+            _authMessage = "Subsystem paused in config";
         }
 
         return Task.CompletedTask;
+    }
+
+    private void ArmIdleTimer()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_disposed || _timerArmed) return;
+            _maintenanceTimer.Change(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+            _timerArmed = true;
+        }
+    }
+
+    private void ParkIdleTimer()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_disposed || !_timerArmed) return;
+            _maintenanceTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _timerArmed = false;
+        }
+    }
+
+    private void EnterSleep(string reason)
+    {
+        bool transitioned;
+        lock (_lifecycleLock)
+        {
+            if (_disposed || !IsActive || !_workers.IsEmpty) return;
+            transitioned = _lifecycleState != "sleeping";
+            _lifecycleState = "sleeping";
+            _lastSleepUtc = DateTimeOffset.UtcNow;
+            if (_timerArmed)
+            {
+                _maintenanceTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _timerArmed = false;
+            }
+        }
+
+        if (transitioned)
+        {
+            Console.WriteLine($"[agy-subsystem] Sleeping ({reason}) — auth={_authState}, {_cachedGroups.Count} model(s) cached. Zero background polling until UI/backend wakes it.");
+        }
+    }
+
+    private async Task RunStartupCheckAndSleepAsync()
+    {
+        try
+        {
+            await RefreshModelsAsync("startup", CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[agy-subsystem] Startup check error: {ex.Message}");
+        }
+
+        // Go straight to sleep unless UI/backend activity already woke us while the boot check was running
+        if (_lastActivityUtc == DateTimeOffset.MinValue && _workers.IsEmpty && IsActive)
+        {
+            EnterSleep("startup_complete");
+        }
+        else if (IsActive)
+        {
+            lock (_lifecycleLock)
+            {
+                if (_lifecycleState == "checking")
+                    _lifecycleState = "awake";
+            }
+            ArmIdleTimer();
+        }
+    }
+
+    private bool ShouldRecheckOnWake(bool forceRecheck, out string reason)
+    {
+        if (forceRecheck)
+        {
+            reason = "manual_wake";
+            return true;
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(BinaryPath) && File.Exists(BinaryPath))
+            {
+                var binWrite = File.GetLastWriteTimeUtc(BinaryPath);
+                if (binWrite != _lastKnownBinaryWriteUtc && _lastKnownBinaryWriteUtc != DateTime.MinValue)
+                {
+                    reason = "binary_updated";
+                    return true;
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            var settingsPath = GetAgySettingsFilePath();
+            if (!string.IsNullOrWhiteSpace(settingsPath) && File.Exists(settingsPath))
+            {
+                var stWrite = File.GetLastWriteTimeUtc(settingsPath);
+                if (stWrite != _lastKnownSettingsWriteUtc && _lastKnownSettingsWriteUtc != DateTime.MinValue)
+                {
+                    reason = "settings_updated";
+                    return true;
+                }
+            }
+        }
+        catch { }
+
+        var now = DateTimeOffset.UtcNow;
+        if ((_authState == "unauthenticated" || _authState == "error") &&
+            (now - _lastAuthCheckUtc) >= TimeSpan.FromSeconds(30))
+        {
+            reason = "auth_recheck";
+            return true;
+        }
+
+        if (!_hasCompletedLiveSync && _authState != "unauthenticated")
+        {
+            reason = "initial_wake_sync";
+            return true;
+        }
+
+        if (_lastProbeUtc == DateTimeOffset.MinValue ||
+            (now - _lastProbeUtc) >= TimeSpan.FromMinutes(ModelSyncIntervalMinutes))
+        {
+            reason = "wake_ttl_refresh";
+            return true;
+        }
+
+        reason = "";
+        return false;
+    }
+
+    /// <summary>
+    /// Non-blocking signal from UI/backend activity (e.g. loading models, WebSocket connect).
+    /// Wakes the subsystem from sleep, arms the idle sleep timer, and refreshes auth+models
+    /// asynchronously ONLY if stale, unauthenticated, or binary/settings changed.
+    /// </summary>
+    public void NotifyActivity(string source)
+    {
+        if (_disposed || !IsActive) return;
+
+        bool wokeFromSleep;
+        lock (_lifecycleLock)
+        {
+            _lastActivityUtc = DateTimeOffset.UtcNow;
+            _lastWakeReason = source;
+            wokeFromSleep = _lifecycleState == "sleeping";
+            if (wokeFromSleep)
+                _lifecycleState = "awake";
+        }
+
+        ArmIdleTimer();
+
+        if (wokeFromSleep)
+            Console.WriteLine($"[agy-subsystem] Woke up on activity ({source}).");
+
+        if (ShouldRecheckOnWake(forceRecheck: false, out var checkReason))
+        {
+            var r = $"{source}:{checkReason}";
+            _ = Task.Run(() => RefreshModelsAsync(r, CancellationToken.None));
+        }
+    }
+
+    /// <summary>
+    /// Awaited wake-up from UI focus, explicit Wake API, or before starting an AGY chat turn.
+    /// Ensures auth &amp; models are fresh when stale/unauthenticated, then returns ready.
+    /// </summary>
+    public async Task<bool> WakeAsync(string source, bool forceRecheck = false, CancellationToken ct = default)
+    {
+        if (_disposed || !IsActive) return false;
+
+        bool wokeFromSleep;
+        lock (_lifecycleLock)
+        {
+            _lastActivityUtc = DateTimeOffset.UtcNow;
+            _lastWakeReason = source;
+            wokeFromSleep = _lifecycleState == "sleeping";
+            if (wokeFromSleep)
+                _lifecycleState = "awake";
+        }
+
+        ArmIdleTimer();
+
+        if (wokeFromSleep)
+            Console.WriteLine($"[agy-subsystem] Woke up ({source}).");
+
+        if (ShouldRecheckOnWake(forceRecheck, out var checkReason))
+        {
+            await RefreshModelsAsync($"{source}:{checkReason}", ct);
+            return true;
+        }
+
+        return wokeFromSleep;
+    }
+
+    /// <summary>
+    /// Explicitly puts the subsystem back to sleep immediately after recycling idle workers.
+    /// </summary>
+    public (bool Sleeping, int RecycledWorkers, int BusyWorkers) SleepNow(string reason = "manual")
+    {
+        int recycled = 0;
+        int busy = 0;
+        foreach (var kv in _workers.ToArray())
+        {
+            if (kv.Value.IsBusy)
+            {
+                busy++;
+                continue;
+            }
+            if (_workers.TryRemove(kv.Key, out var worker))
+            {
+                worker.Dispose();
+                recycled++;
+            }
+        }
+
+        if (busy == 0 && IsActive)
+        {
+            EnterSleep(reason);
+        }
+
+        return (_lifecycleState == "sleeping", recycled, busy);
     }
 
     private void SnapshotWatchedFileTimestamps()
@@ -478,8 +741,42 @@ public sealed class AgyCliSubsystem : IDisposable
     private async Task<List<AgyModelEntry>> RefreshModelsCoreAsync(string reason)
     {
         await _refreshLock.WaitAsync();
+        string prevState;
+        lock (_lifecycleLock)
+        {
+            prevState = _lifecycleState;
+            if (IsActive) _lifecycleState = "checking";
+        }
+
         try
         {
+            var prevAuthState = _authState;
+
+            // Step 1: Check login / account auth & quota via `agy usage`
+            await CheckAuthAndUsageAsync(reason);
+
+            if (_authState == "unauthenticated")
+            {
+                _lastProbeUtc = DateTimeOffset.UtcNow;
+                SnapshotWatchedFileTimestamps();
+
+                if (prevAuthState == "authenticated")
+                {
+                    var authDropDiff = new AgyCatalogDiff(
+                        Added: [],
+                        Removed: _cachedModels.Select(m => ModelPrefix + m.Id).ToList(),
+                        SyncedAtUtc: _lastProbeUtc,
+                        Reason: $"{reason}:unauthenticated",
+                        CatalogVersion: _catalogVersion,
+                        TotalModels: 0);
+                    try { CatalogChanged?.Invoke(authDropDiff); }
+                    catch { }
+                }
+
+                return [];
+            }
+
+            // Step 2: Sync available models via `agy models`
             using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
 
             var psi = new ProcessStartInfo
@@ -499,6 +796,7 @@ public sealed class AgyCliSubsystem : IDisposable
             if (proc == null)
             {
                 _lastSyncError = "Failed to spawn agy models process.";
+                _lastProbeUtc = DateTimeOffset.UtcNow;
                 return [.. _cachedModels];
             }
 
@@ -508,9 +806,20 @@ public sealed class AgyCliSubsystem : IDisposable
 
             var stdout = await stdoutTask;
             var stderr = await stderrTask;
+            _lastProbeUtc = DateTimeOffset.UtcNow;
 
             if (proc.ExitCode != 0)
             {
+                var combined = $"{stderr}\n{stdout}".Trim();
+                if (AuthErrorRegex.IsMatch(combined))
+                {
+                    _authState = "unauthenticated";
+                    _authMessage = "Not signed in — run 'agy login' on this host";
+                    _lastSyncError = _authMessage;
+                    Console.WriteLine($"[agy-subsystem] {_authMessage} ({reason}).");
+                    return [];
+                }
+
                 _lastSyncError = $"agy models exited with code {proc.ExitCode}: {stderr.Trim()}";
                 Console.Error.WriteLine($"[agy-subsystem] {_lastSyncError} (keeping {_cachedModels.Count} cached models)");
                 return [.. _cachedModels];
@@ -524,19 +833,159 @@ public sealed class AgyCliSubsystem : IDisposable
                 return [.. _cachedModels];
             }
 
-            ApplyDiscoveredModels(parsed, reason);
+            // If `agy models` succeeded while `agy usage` had a transient issue, confirm auth is working
+            if (_authState != "authenticated")
+            {
+                _authState = "authenticated";
+                _authMessage = "Authenticated (verified via agy models)";
+                _lastAuthCheckUtc = DateTimeOffset.UtcNow;
+            }
+
+            var authRecovered = prevAuthState == "unauthenticated" && _authState == "authenticated";
+            ApplyDiscoveredModels(parsed, reason, forceNotify: authRecovered);
         }
         catch (Exception ex)
         {
             _lastSyncError = ex.Message;
-            Console.Error.WriteLine($"[agy-subsystem] Model sync warning (keeping cached catalog): {ex.Message}");
+            _lastProbeUtc = DateTimeOffset.UtcNow;
+            Console.Error.WriteLine($"[agy-subsystem] Probe/sync warning (keeping cached catalog): {ex.Message}");
         }
         finally
         {
+            lock (_lifecycleLock)
+            {
+                if (_lifecycleState == "checking")
+                {
+                    if (!IsActive)
+                        _lifecycleState = IsDetected ? "paused" : "dormant";
+                    else if (reason == "startup" && _lastActivityUtc == DateTimeOffset.MinValue && _workers.IsEmpty)
+                        _lifecycleState = "checking"; // RunStartupCheckAndSleepAsync transitions immediately to sleeping
+                    else
+                        _lifecycleState = prevState == "sleeping" && _lastActivityUtc == DateTimeOffset.MinValue ? "sleeping" : "awake";
+                }
+            }
             _refreshLock.Release();
         }
 
         return [.. _cachedModels];
+    }
+
+    private async Task CheckAuthAndUsageAsync(string reason)
+    {
+        try
+        {
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var psi = new ProcessStartInfo
+            {
+                FileName = BinaryPath!,
+                Arguments = "usage",
+                WorkingDirectory = Directory.Exists(WorkspaceDir) ? WorkspaceDir : AppContext.BaseDirectory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                _authState = "error";
+                _authMessage = "Failed to spawn agy usage check";
+                _lastAuthCheckUtc = DateTimeOffset.UtcNow;
+                return;
+            }
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token);
+
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
+            var combined = $"{stdout}\n{stderr}".Trim();
+            _lastAuthCheckUtc = DateTimeOffset.UtcNow;
+
+            if (proc.ExitCode != 0 || AuthErrorRegex.IsMatch(combined))
+            {
+                if (AuthErrorRegex.IsMatch(combined))
+                {
+                    _authState = "unauthenticated";
+                    _authMessage = "Not signed in — run 'agy login' on this host";
+                    _quotaEntries = [];
+                    _lastSyncError = _authMessage;
+                    Console.WriteLine($"[agy-subsystem] Login check ({reason}): NOT SIGNED IN — run 'agy login' on this host.");
+                }
+                else
+                {
+                    _authState = "error";
+                    var errText = string.IsNullOrWhiteSpace(stderr) ? $"agy usage exited with code {proc.ExitCode}" : stderr.Trim();
+                    _authMessage = $"Auth probe warning: {errText}";
+                    Console.Error.WriteLine($"[agy-subsystem] Auth probe warning ({reason}): {errText}");
+                }
+                return;
+            }
+
+            var quotas = ParseUsageOutput(stdout);
+            _quotaEntries = quotas;
+            _authState = "authenticated";
+            _authMessage = FormatAuthQuotaSummary(quotas);
+            Console.WriteLine($"[agy-subsystem] Login check ({reason}): {_authMessage}");
+        }
+        catch (Exception ex)
+        {
+            _lastAuthCheckUtc = DateTimeOffset.UtcNow;
+            _authState = "error";
+            _authMessage = $"Auth check error: {ex.Message}";
+            Console.Error.WriteLine($"[agy-subsystem] Auth check warning ({reason}): {ex.Message}");
+        }
+    }
+
+    public static List<AgyQuotaEntry> ParseUsageOutput(string stdout)
+    {
+        var entries = new List<AgyQuotaEntry>();
+        foreach (var rawLine in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            string[] parts = line.Contains('\t')
+                ? line.Split('\t')
+                : Regex.Split(line, @"\s{2,}");
+
+            if (parts.Length >= 3)
+            {
+                var family = parts[0].Trim();
+                var window = parts[1].Trim();
+                var remaining = parts[2].Trim();
+                var resets = parts.Length >= 4 && !string.IsNullOrWhiteSpace(parts[3]) ? parts[3].Trim() : null;
+                if (!string.IsNullOrWhiteSpace(family) && !string.IsNullOrWhiteSpace(remaining))
+                    entries.Add(new AgyQuotaEntry(family, window, remaining, resets));
+            }
+        }
+        return entries;
+    }
+
+    private static string FormatAuthQuotaSummary(List<AgyQuotaEntry> quotas)
+    {
+        if (quotas.Count == 0) return "Authenticated";
+        var bits = new List<string>();
+        foreach (var grp in quotas.GroupBy(q => q.Family, StringComparer.OrdinalIgnoreCase))
+        {
+            var shortName = grp.Key
+                .Replace(" Models", "", StringComparison.OrdinalIgnoreCase)
+                .Replace(" models", "", StringComparison.OrdinalIgnoreCase)
+                .Trim();
+            var winBits = grp.Select(q =>
+            {
+                var w = q.Window.Contains("Five Hour", StringComparison.OrdinalIgnoreCase) ? "5h"
+                    : q.Window.Contains("Weekly", StringComparison.OrdinalIgnoreCase) ? "7d"
+                    : q.Window;
+                return $"{w}: {q.Remaining}";
+            });
+            bits.Add($"{shortName} ({string.Join(", ", winBits)})");
+        }
+        return "Authenticated · " + string.Join(" · ", bits);
     }
 
     public static List<AgyModelEntry> ParseModelsOutput(string stdout)
@@ -586,7 +1035,7 @@ public sealed class AgyCliSubsystem : IDisposable
         return parsed;
     }
 
-    private void ApplyDiscoveredModels(List<AgyModelEntry> fresh, string reason)
+    private void ApplyDiscoveredModels(List<AgyModelEntry> fresh, string reason, bool forceNotify = false)
     {
         var previous = _cachedModels;
         var prevSet = previous.Select(m => m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -655,9 +1104,16 @@ public sealed class AgyCliSubsystem : IDisposable
 
         SaveDiskCache(fresh, diff ?? _lastChangeDiff);
 
-        if (diff != null)
+        if (diff != null || forceNotify)
         {
-            try { CatalogChanged?.Invoke(diff); }
+            var notifyDiff = diff ?? new AgyCatalogDiff(
+                Added: [],
+                Removed: [],
+                SyncedAtUtc: _lastModelRefreshUtc,
+                Reason: reason,
+                CatalogVersion: _catalogVersion,
+                TotalModels: freshGroups.Count);
+            try { CatalogChanged?.Invoke(notifyDiff); }
             catch (Exception ex) { Console.Error.WriteLine($"[agy-subsystem] CatalogChanged listener error: {ex.Message}"); }
         }
     }
@@ -768,12 +1224,20 @@ public sealed class AgyCliSubsystem : IDisposable
 
         var lastDiff = _lastChangeDiff;
         var groups = _cachedGroups;
+        var quotas = _quotaEntries;
+        var canServe = CanServeModels;
 
         return new
         {
             detected = IsDetected,
             active = IsActive,
             enabled = Enabled,
+            lifecycle_state = _lifecycleState,
+            sleeping = IsSleeping,
+            auth_state = _authState,
+            authenticated = IsAuthenticated,
+            auth_message = _authMessage,
+            sync_mode = "on_demand_wake",
             binary_path = BinaryPath ?? "",
             permission_mode = PermissionMode,
             effort = DefaultEffort,
@@ -784,10 +1248,21 @@ public sealed class AgyCliSubsystem : IDisposable
             sync_interval_minutes = ModelSyncIntervalMinutes,
             catalog_source = _catalogSource,
             catalog_version = _catalogVersion,
-            model_count = IsActive ? groups.Count : 0,
-            raw_model_count = IsActive ? _cachedModels.Count : 0,
+            model_count = canServe ? groups.Count : 0,
+            raw_model_count = canServe ? _cachedModels.Count : 0,
+            last_auth_check_utc = _lastAuthCheckUtc == DateTimeOffset.MinValue ? null : _lastAuthCheckUtc.ToString("o"),
             last_model_refresh_utc = _lastModelRefreshUtc == DateTimeOffset.MinValue ? null : _lastModelRefreshUtc.ToString("o"),
+            last_activity_utc = _lastActivityUtc == DateTimeOffset.MinValue ? null : _lastActivityUtc.ToString("o"),
+            last_sleep_utc = _lastSleepUtc == DateTimeOffset.MinValue ? null : _lastSleepUtc.ToString("o"),
+            last_wake_reason = _lastWakeReason,
             last_sync_error = _lastSyncError,
+            quota = quotas.Select(q => new
+            {
+                family = q.Family,
+                window = q.Window,
+                remaining = q.Remaining,
+                resets_at_utc = q.ResetsAtUtc
+            }).ToList(),
             recent_changes = lastDiff == null ? null : new
             {
                 added = lastDiff.Added,
@@ -807,7 +1282,7 @@ public sealed class AgyCliSubsystem : IDisposable
                 turn_count = w.TurnCount,
                 idle_seconds = Math.Round(w.IdleSeconds, 1)
             }).ToList(),
-            models = IsActive
+            models = canServe
                 ? groups.Select(g => new
                 {
                     id = ModelPrefix + g.Id,
@@ -884,14 +1359,22 @@ public sealed class AgyCliSubsystem : IDisposable
                     return (false, "Cannot enable AGY Subsystem: agy CLI was not found on PATH or standard install folders.");
             }
             Enabled = enabled.Value;
-            if (!Enabled) recycleNeeded = true;
-            else _ = Task.Run(() => RefreshModelsAsync("enabled", CancellationToken.None));
+            if (!Enabled)
+            {
+                recycleNeeded = true;
+                _lifecycleState = "paused";
+                ParkIdleTimer();
+            }
+            else
+            {
+                _ = Task.Run(() => WakeAsync("enabled", forceRecheck: true, CancellationToken.None));
+            }
         }
 
         if (recycleNeeded) RecycleAllWorkers();
         PersistSettingsToConfigJson();
 
-        return (true, $"AGY Subsystem updated (active={IsActive}, mode={PermissionMode}, effort={DefaultEffort}, auto_sync={ModelSyncIntervalMinutes}m, admin_only={AdminOnly}).");
+        return (true, $"AGY Subsystem updated (active={IsActive}, state={_lifecycleState}, mode={PermissionMode}, effort={DefaultEffort}, wake_ttl={ModelSyncIntervalMinutes}m, admin_only={AdminOnly}).");
     }
 
     private void PersistSettingsToConfigJson()
@@ -1006,7 +1489,12 @@ public sealed class AgyCliSubsystem : IDisposable
         return saved;
     }
 
-    private void OnMaintenanceTick()
+    /// <summary>
+    /// Runs ONLY while the subsystem is AWAKE. Evicts idle/closed workers, sweeps old uploads,
+    /// and puts the subsystem back to SLEEP (parking the timer with zero background ticks)
+    /// once no workers or UI/backend activity remain for IdleTimeoutMinutes.
+    /// </summary>
+    private void OnIdleMonitorTick()
     {
         if (_disposed) return;
 
@@ -1026,45 +1514,18 @@ public sealed class AgyCliSubsystem : IDisposable
             }
         }
 
-        if (!IsActive) return;
-
-        string? syncReason = null;
-        try
+        if (!IsActive)
         {
-            if (!string.IsNullOrWhiteSpace(BinaryPath) && File.Exists(BinaryPath))
-            {
-                var binWrite = File.GetLastWriteTimeUtc(BinaryPath);
-                if (binWrite != _lastKnownBinaryWriteUtc && _lastKnownBinaryWriteUtc != DateTime.MinValue)
-                    syncReason = "binary_updated";
-            }
-        }
-        catch { }
-
-        if (syncReason == null)
-        {
-            try
-            {
-                var settingsPath = GetAgySettingsFilePath();
-                if (!string.IsNullOrWhiteSpace(settingsPath) && File.Exists(settingsPath))
-                {
-                    var stWrite = File.GetLastWriteTimeUtc(settingsPath);
-                    if (stWrite != _lastKnownSettingsWriteUtc && _lastKnownSettingsWriteUtc != DateTime.MinValue)
-                        syncReason = "settings_updated";
-                }
-            }
-            catch { }
+            ParkIdleTimer();
+            return;
         }
 
-        if (syncReason == null &&
-            (DateTimeOffset.UtcNow - _lastModelRefreshUtc) >= TimeSpan.FromMinutes(ModelSyncIntervalMinutes))
+        if (_workers.IsEmpty &&
+            _lifecycleState == "awake" &&
+            _lastActivityUtc != DateTimeOffset.MinValue &&
+            (DateTimeOffset.UtcNow - _lastActivityUtc) >= TimeSpan.FromMinutes(IdleTimeoutMinutes))
         {
-            syncReason = "scheduled_sync";
-        }
-
-        if (syncReason != null)
-        {
-            var r = syncReason;
-            _ = Task.Run(() => RefreshModelsAsync(r, CancellationToken.None));
+            EnterSleep($"idle_{IdleTimeoutMinutes}m");
         }
     }
 
@@ -1119,6 +1580,11 @@ public sealed class AgyCliSubsystem : IDisposable
         if (!IsActive || string.IsNullOrWhiteSpace(BinaryPath))
             throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
 
+        // Wake subsystem on backend demand and verify auth/models if stale or unauthenticated
+        await WakeAsync("chat_turn", forceRecheck: _authState == "unauthenticated", ct);
+        if (_authState == "unauthenticated")
+            throw new InvalidOperationException("Antigravity CLI (agy) is not signed in on this host. Run 'agy login' in a terminal, then try again.");
+
         var (model, passEffortFlag, discontinuedNotice) = ResolveModelWithFallback(rawModel, requestedEffort);
         if (!string.IsNullOrEmpty(discontinuedNotice))
         {
@@ -1170,15 +1636,24 @@ public sealed class AgyCliSubsystem : IDisposable
         {
             await foreach (var evt in worker.ExecuteTurnAsync(prompt, ct).WithCancellation(ct))
             {
-                if (evt.Kind == "error" && DiscontinuedErrorRegex.IsMatch(evt.Text))
+                if (evt.Kind == "error")
                 {
-                    _ = Task.Run(() => RefreshModelsAsync("model_error_self_heal", CancellationToken.None));
+                    if (AuthErrorRegex.IsMatch(evt.Text))
+                    {
+                        _authState = "unauthenticated";
+                        _authMessage = "Session expired or signed out — run 'agy login' on this host";
+                    }
+                    else if (DiscontinuedErrorRegex.IsMatch(evt.Text))
+                    {
+                        _ = Task.Run(() => RefreshModelsAsync("model_error_self_heal", CancellationToken.None));
+                    }
                 }
                 yield return evt;
             }
         }
         finally
         {
+            lock (_lifecycleLock) { _lastActivityUtc = DateTimeOffset.UtcNow; }
             if (!isPersistent)
             {
                 worker.Dispose();
@@ -1267,7 +1742,7 @@ public sealed class AgyCliBackend : IAiBackend
 
     public Task<List<string>> ListModels()
     {
-        if (!_subsystem.IsActive) return Task.FromResult(new List<string>());
+        if (!_subsystem.CanServeModels) return Task.FromResult(new List<string>());
         return Task.FromResult(_subsystem.GetModelGroupsSnapshot().Select(g => g.Id).ToList());
     }
 

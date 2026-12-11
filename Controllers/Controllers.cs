@@ -703,7 +703,7 @@ public class AdminController : ControllerBase
         var aiName            = _personality.AiName;
 
         // Pull the active model from the backend (same fallback logic as chat)
-        var allModels    = await _backends.ListAllModels();
+        var allModels    = await _backends.ListAllModels(wakeAgy: false);
         var activeModel  = allModels.Count > 0 ? allModels[0].Name : (_config["DefaultModel"] ?? "");
         var backendName  = allModels.Count > 0 ? allModels[0].BackendName : "none";
 

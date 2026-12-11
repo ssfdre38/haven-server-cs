@@ -105,6 +105,7 @@ public class ChatHandler
             }
 
             await SendJsonLocked(ws, sendLock, new { type = "auth_ok", user = username }, cts.Token);
+            _agy?.NotifyActivity("ws_connect");
 
             var buf = new byte[64 * 1024];
             while (ws.State == WebSocketState.Open)

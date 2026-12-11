@@ -807,7 +807,7 @@ public class BackendManager
         return (null, modelId);
     }
 
-    public async Task<List<ModelDescriptor>> ListAllModels(int perBackendTimeoutMs = 4000)
+    public async Task<List<ModelDescriptor>> ListAllModels(int perBackendTimeoutMs = 4000, bool wakeAgy = true)
     {
         await EnsureLoaded();
         var results = new List<ModelDescriptor>();
@@ -841,18 +841,23 @@ public class BackendManager
             results.AddRange(perBackend.SelectMany(x => x));
         }
 
-        // Append auto-detected Antigravity CLI (agy) grouped base models with effort levels
+        // Wake AGY on demand when UI/clients request models, and append grouped base models when signed in
         if (_agy?.IsActive == true)
         {
-            foreach (var g in _agy.GetModelGroupsSnapshot())
+            if (wakeAgy)
+                _agy.NotifyActivity("list_models");
+            if (_agy.CanServeModels)
             {
-                results.Add(new ModelDescriptor(
-                    Id: AgyCliSubsystem.ModelPrefix + g.Id,
-                    Name: $"⚡ {g.Label}",
-                    BackendId: AgyCliSubsystem.VirtualBackendId,
-                    BackendName: "Antigravity CLI (AGY)",
-                    BackendType: "agy_cli",
-                    Efforts: g.Efforts.Count > 0 ? g.Efforts : null));
+                foreach (var g in _agy.GetModelGroupsSnapshot())
+                {
+                    results.Add(new ModelDescriptor(
+                        Id: AgyCliSubsystem.ModelPrefix + g.Id,
+                        Name: $"⚡ {g.Label}",
+                        BackendId: AgyCliSubsystem.VirtualBackendId,
+                        BackendName: "Antigravity CLI (AGY)",
+                        BackendType: "agy_cli",
+                        Efforts: g.Efforts.Count > 0 ? g.Efforts : null));
+                }
             }
         }
 
@@ -865,6 +870,7 @@ public class BackendManager
         {
             if (_agy?.IsActive != true)
                 throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
+            _agy.NotifyActivity("backend_resolve");
             return (_agy.Backend, AgyCliSubsystem.StripPrefix(modelId));
         }
 

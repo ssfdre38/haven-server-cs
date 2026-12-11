@@ -972,10 +972,35 @@ function onEffortChange() {
   updateModelLabel();
 }
 
+let _lastAgyWakeMs = 0;
+async function wakeAgyIfNeeded(reason, bypassThrottle = false) {
+  const now = Date.now();
+  if (!bypassThrottle && (now - _lastAgyWakeMs) < 30000) return;
+  _lastAgyWakeMs = now;
+  try {
+    const headers = token ? { Authorization: 'Bearer ' + token } : {};
+    const res = await fetch('/api/agy/wake', { method: 'POST', headers });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data?.woken && typeof loadModels === 'function') {
+      loadModels();
+    }
+  } catch { /* silent — AGY may be dormant on this host */ }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    wakeAgyIfNeeded('tab_visible', false);
+  }
+});
+
 function onModelChange() {
   selectedModel = document.getElementById('model-select').value;
   updateEffortPicker();
   updateModelLabel();
+  if (selectedModel && selectedModel.startsWith('agy:')) {
+    wakeAgyIfNeeded('model_selected', true);
+  }
 }
 
 function updateModelLabel() {

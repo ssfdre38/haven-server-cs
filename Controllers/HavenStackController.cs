@@ -62,7 +62,7 @@ public class HavenStackController : ControllerBase
         var llmEngineTask = _profiler.ProbeHealthEngineAsync(_profiler.ActiveLlmUrl, ct);
         var diffHealthTask = _diffusion.GetHealthAsync(ct);
         var hmbStatsTask = _hmb.GetStatsAsync(ct);
-        var llmModelsTask = _backends.ListAllModels(perBackendTimeoutMs: 1200);
+        var llmModelsTask = _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false);
         var diffModelsTask = _diffusion.ListModelsAsync(ct);
         var diffLorasTask = _diffusion.ListLorasAsync(ct);
 
@@ -161,13 +161,33 @@ public class HavenStackController : ControllerBase
     }
 
     [Authorize]
+    [HttpPost("agy/wake")]
+    public async Task<IActionResult> WakeAgy([FromQuery] bool force = false, CancellationToken ct = default)
+    {
+        if (!_agy.IsActive)
+            return Ok(new { ok = false, woken = false, status = _agy.GetStatusSnapshot() });
+        var woken = await _agy.WakeAsync("ui_wake", forceRecheck: force && IsAdmin, ct);
+        return Ok(new { ok = true, woken, status = _agy.GetStatusSnapshot() });
+    }
+
+    [Authorize]
+    [HttpPost("agy/sleep")]
+    public IActionResult SleepAgy()
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges required." });
+        var (sleeping, recycled, busy) = _agy.SleepNow("manual");
+        return Ok(new { ok = true, sleeping, recycled, busy, status = _agy.GetStatusSnapshot() });
+    }
+
+    [Authorize]
     [HttpPost("agy/refresh-models")]
     public async Task<IActionResult> RefreshAgyModels(CancellationToken ct)
     {
         if (!IsAdmin)
             return StatusCode(403, new { ok = false, error = "Administrator privileges required." });
-        var models = await _agy.RefreshModelsAsync(ct);
-        return Ok(new { ok = true, count = models.Count, status = _agy.GetStatusSnapshot() });
+        await _agy.WakeAsync("admin_refresh", forceRecheck: true, ct);
+        return Ok(new { ok = true, count = _agy.GetModelGroupsSnapshot().Count, status = _agy.GetStatusSnapshot() });
     }
 
     [Authorize]
