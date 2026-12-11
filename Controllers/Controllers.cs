@@ -537,8 +537,8 @@ public class AdminController : ControllerBase
         _mesh = mesh;
     }
 
-    private string ConfigPath => Path.Combine(_env.ContentRootPath, "config.json");
     private static string AppConfigPath => Path.Combine(AppContext.BaseDirectory, "config.json");
+    private string ConfigPath => AppConfigPath;
 
     private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
 
@@ -1487,7 +1487,12 @@ public class AdminController : ControllerBase
     public async Task<IActionResult> CheckForUpdates([FromQuery] string? channel = null, [FromQuery] bool force = false, CancellationToken ct = default)
     {
         if (!IsAdmin) return Forbid();
-        var result = await _updateManager.CheckForUpdatesAsync(channel, force, ct);
+        var resultTask = _updateManager.CheckForUpdatesAsync(channel, force, ct);
+        var exposureTask = _mesh.EvaluateNetworkExposureAsync(ct);
+        await Task.WhenAll(resultTask, exposureTask);
+        var result = resultTask.Result;
+        var exposure = exposureTask.Result;
+
         return Ok(new
         {
             has_update = result.HasUpdate,
@@ -1514,8 +1519,44 @@ public class AdminController : ControllerBase
             linux_package_url = result.LinuxPackageUrl,
             check_failed = result.CheckFailed,
             ota_status = _updateManager.GetProgressSnapshot(),
-            public_exposure_detected = Program.PublicExposureDetected
+            public_exposure_detected = exposure.PublicExposureDetected,
+            network_exposure = exposure
         });
+    }
+
+    [HttpGet("network/exposure")]
+    public async Task<IActionResult> GetNetworkExposure(CancellationToken ct)
+    {
+        if (!IsAdmin) return Forbid();
+        return Ok(await _mesh.EvaluateNetworkExposureAsync(ct));
+    }
+
+    [HttpPost("network/exposure/suppress")]
+    public async Task<IActionResult> SetExposureWarningSuppression([FromBody] JsonElement body)
+    {
+        if (!IsAdmin) return Forbid();
+        var suppress = true;
+        if (body.ValueKind == JsonValueKind.Object &&
+            body.TryGetProperty("suppress", out var s) &&
+            (s.ValueKind == JsonValueKind.True || s.ValueKind == JsonValueKind.False))
+        {
+            suppress = s.GetBoolean();
+        }
+
+        var path = AppConfigPath;
+        System.Text.Json.Nodes.JsonObject root;
+        if (System.IO.File.Exists(path))
+        {
+            try { root = System.Text.Json.Nodes.JsonNode.Parse(await System.IO.File.ReadAllTextAsync(path))!.AsObject(); }
+            catch { root = new System.Text.Json.Nodes.JsonObject(); }
+        }
+        else { root = new System.Text.Json.Nodes.JsonObject(); }
+
+        root["SuppressPublicExposureWarning"] = suppress;
+        await System.IO.File.WriteAllTextAsync(path,
+            root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+
+        return Ok(new { ok = true, suppressed = suppress });
     }
 
     [HttpGet("updates/status")]

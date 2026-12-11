@@ -281,16 +281,14 @@ select.form-input{cursor:pointer}
   <main class="admin-main">
     <!-- Public Exposure Warning Banner -->
     <div id="public-exposure-banner" style="display:none; margin: 16px 20px 0; border: 1px solid #f59e0b; background: rgba(245, 158, 11, 0.08); border-radius: 12px; padding: 14px 20px;" class="card">
-      <div style="display:flex; align-items:center; gap:16px;">
-        <div style="font-size:28px; line-height:1; color:#f59e0b;">⚠️</div>
-        <div style="flex:1;">
-          <h3 style="font-size:14px; font-weight:600; color:#f59e0b; margin:0 0 4px 0;">Public Network Exposure Detected!</h3>
-          <p style="font-size:12.5px; color:var(--text-muted); margin:0; line-height:1.5;">
-            Your Haven Server CS is currently listening on all network interfaces and is accessible via a public IP address. To prevent brute-force or scanner attacks:
-            <br>
-            1. Enable <strong>Mesh-Only Lock</strong> in the Mesh Network Subsystem card below, or set <strong>"Host": "127.0.0.1"</strong> in <code style="background:var(--surface2); padding:1px 5px; border-radius:3px;">config.json</code>.
-            2. Run a secure mesh VPN (NetBird, Tailscale, ZeroTier, or WireGuard) on the host for private, encrypted remote access.
+      <div style="display:flex; align-items:flex-start; gap:16px; flex-wrap:wrap;">
+        <div id="exposure-icon" style="font-size:26px; line-height:1.1; color:#f59e0b;">⚠️</div>
+        <div style="flex:1; min-width:260px;">
+          <h3 id="exposure-title" style="font-size:14px; font-weight:600; color:#f59e0b; margin:0 0 4px 0;">Public Network Exposure Detected!</h3>
+          <p id="exposure-body" style="font-size:12.5px; color:var(--text-muted); margin:0; line-height:1.55;">
+            Checking network bindings and active Mesh/VPN tunnels...
           </p>
+          <div id="exposure-actions" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;"></div>
         </div>
       </div>
     </div>
@@ -4088,15 +4086,153 @@ async function submitInstallApp() {
   }
 }
 
+function renderPublicExposureBanner(exp, fallbackExposed = false) {
+  const banner = document.getElementById('public-exposure-banner');
+  if (!banner) return;
+
+  if (!exp) {
+    banner.style.display = fallbackExposed ? 'block' : 'none';
+    return;
+  }
+
+  if (!exp.public_exposure_detected || exp.status === 'private' || exp.status === 'suppressed') {
+    banner.style.display = 'none';
+    return;
+  }
+
+  const iconEl = document.getElementById('exposure-icon');
+  const titleEl = document.getElementById('exposure-title');
+  const bodyEl = document.getElementById('exposure-body');
+  const actionsEl = document.getElementById('exposure-actions');
+
+  const pubIp = (exp.public_ips && exp.public_ips.length > 0) ? exp.public_ips[0] : 'public IP';
+  const cfgHost = exp.config_host || '0.0.0.0';
+  const boundSum = exp.startup_bound_summary || '0.0.0.0';
+
+  if (exp.status === 'pending_restart') {
+    banner.style.borderColor = 'var(--accent)';
+    banner.style.background = 'var(--accent-dim)';
+    if (iconEl) { iconEl.textContent = '🔄'; iconEl.style.color = 'var(--accent)'; }
+    if (titleEl) { titleEl.textContent = 'Private Binding Saved in config.json — Restart Required'; titleEl.style.color = 'var(--accent)'; }
+    if (bodyEl) {
+      bodyEl.innerHTML = `${escHtml(exp.summary || 'Your config.json is now locked down.')} Until restarted, Kestrel remains listening on <code class="mono" style="background:var(--surface2);padding:1px 5px;border-radius:3px;">${escHtml(boundSum)}</code>.`;
+    }
+    if (actionsEl) {
+      actionsEl.innerHTML = `<button class="btn btn-sm" onclick="dismissExposureBanner()">Dismiss</button>`;
+    }
+    banner.style.display = 'block';
+    return;
+  }
+
+  // Active exposure states (amber warning)
+  banner.style.borderColor = '#f59e0b';
+  banner.style.background = 'rgba(245, 158, 11, 0.08)';
+  if (iconEl) { iconEl.textContent = '⚠️'; iconEl.style.color = '#f59e0b'; }
+  if (titleEl) { titleEl.style.color = '#f59e0b'; }
+
+  if (exp.status === 'exposed_mesh_available') {
+    const provLabel = exp.active_mesh_display_name || exp.active_mesh_provider || 'Mesh VPN';
+    const meshIp = exp.active_mesh_ip || '';
+    if (titleEl) titleEl.textContent = `Public Network Exposure Detected — ${provLabel} (${meshIp}) is Active!`;
+    if (bodyEl) {
+      bodyEl.innerHTML = `<strong>${escHtml(provLabel)}</strong> (<code class="mono" style="background:var(--surface2);padding:1px 5px;border-radius:3px;">${escHtml(meshIp)}</code>${exp.active_mesh_fqdn ? ` · ${escHtml(exp.active_mesh_fqdn)}` : ''}) is already running on this host, but <code class="mono" style="background:var(--surface2);padding:1px 5px;border-radius:3px;">config.json</code> is still set to <code class="mono">"Host": "${escHtml(cfgHost)}"</code> (exposed on public IP <code class="mono">${escHtml(pubIp)}</code>). Lock Haven to your private Mesh VPN + localhost below:`;
+    }
+    if (actionsEl) {
+      actionsEl.innerHTML = `
+        <button class="btn btn-sm btn-primary" onclick="quickLockToMesh('${escHtml(exp.active_mesh_provider || 'auto')}')">🔒 Lock to ${escHtml(provLabel)} + Localhost</button>
+        <button class="btn btn-sm" onclick="quickBindHost('127.0.0.1')">Bind Localhost Only (127.0.0.1)</button>
+        <button class="btn btn-sm" onclick="dismissExposureBanner()">Dismiss (Behind Firewall)</button>
+      `;
+    }
+  } else if (exp.status === 'exposed_vpn_available') {
+    const vpn = (exp.active_vpns && exp.active_vpns[0]) || { provider: 'VPN', ip: exp.active_mesh_ip || '' };
+    if (titleEl) titleEl.textContent = `Public Network Exposure Detected — ${vpn.provider} (${vpn.ip}) is Active!`;
+    if (bodyEl) {
+      bodyEl.innerHTML = `An active VPN tunnel (<strong>${escHtml(vpn.provider)}</strong> · <code class="mono" style="background:var(--surface2);padding:1px 5px;border-radius:3px;">${escHtml(vpn.ip)}</code>) is detected, but <code class="mono" style="background:var(--surface2);padding:1px 5px;border-radius:3px;">config.json</code> is still binding <code class="mono">"Host": "${escHtml(cfgHost)}"</code> across all interfaces including public IP <code class="mono">${escHtml(pubIp)}</code>.`;
+    }
+    if (actionsEl) {
+      actionsEl.innerHTML = `
+        <button class="btn btn-sm btn-primary" onclick="quickBindHost('${escHtml(vpn.ip)}')">🔒 Bind to ${escHtml(vpn.provider)} (${escHtml(vpn.ip)})</button>
+        <button class="btn btn-sm" onclick="quickBindHost('127.0.0.1')">Bind Localhost Only (127.0.0.1)</button>
+        <button class="btn btn-sm" onclick="dismissExposureBanner()">Dismiss (Behind Firewall)</button>
+      `;
+    }
+  } else {
+    if (titleEl) titleEl.textContent = 'Public Network Exposure Detected!';
+    if (bodyEl) {
+      bodyEl.innerHTML = `Haven Server CS is listening on <code class="mono" style="background:var(--surface2);padding:1px 5px;border-radius:3px;">${escHtml(boundSum)}</code> with public IP <code class="mono">${escHtml(pubIp)}</code> and no active Mesh/VPN tunnel detected in <code class="mono">config.json</code>. Bind to <code class="mono">127.0.0.1</code> or enable a zero-trust Mesh VPN (NetBird, Tailscale, ZeroTier, or WireGuard).`;
+    }
+    if (actionsEl) {
+      actionsEl.innerHTML = `
+        <button class="btn btn-sm btn-primary" onclick="quickBindHost('127.0.0.1')">🔒 Bind Localhost Only (127.0.0.1)</button>
+        <button class="btn btn-sm" onclick="dismissExposureBanner()">Dismiss (Behind Firewall)</button>
+      `;
+    }
+  }
+
+  banner.style.display = 'block';
+}
+
+async function refreshExposureBanner() {
+  try {
+    const res = await fetch('/api/admin/network/exposure', { headers: { Authorization: `Bearer ${token}` } });
+    if (res.ok) renderPublicExposureBanner(await res.json());
+  } catch {}
+}
+
+async function quickLockToMesh(provider) {
+  try {
+    const res = await fetch('/api/admin/network/mesh/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ mesh_only: true, preferred_provider: provider || 'auto' })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to save mesh policy');
+    toast('Mesh-Only Lock saved to config.json! Restart server to apply.');
+    loadMeshNetworkStatus();
+    refreshExposureBanner();
+  } catch (err) {
+    toast(err.message || 'Failed to lock to mesh', 'error');
+  }
+}
+
+async function quickBindHost(hostIp) {
+  try {
+    const res = await fetch('/api/admin/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ Host: hostIp, MeshOnly: false, TailscaleOnly: false })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to save Host');
+    toast(`Saved "Host": "${hostIp}" to config.json! Restart server to apply.`);
+    refreshExposureBanner();
+  } catch (err) {
+    toast(err.message || 'Failed to save Host', 'error');
+  }
+}
+
+async function dismissExposureBanner() {
+  try {
+    const res = await fetch('/api/admin/network/exposure/suppress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ suppress: true })
+    });
+    if (res.ok) {
+      document.getElementById('public-exposure-banner').style.display = 'none';
+      toast('Public exposure warning dismissed in config.json.');
+    }
+  } catch {}
+}
+
 async function checkPublicExposure() {
   try {
     const res = await fetch('/api/admin/updates/check', { headers: { Authorization: `Bearer ${token}` } });
     if (res.ok) {
       const data = await res.json();
-      const banner = document.getElementById('public-exposure-banner');
-      if (banner) {
-        banner.style.display = data.public_exposure_detected ? 'block' : 'none';
-      }
+      renderPublicExposureBanner(data.network_exposure, !!data.public_exposure_detected);
       const navBadge = document.getElementById('nav-update-badge');
       if (navBadge) {
         navBadge.style.display = data.has_update ? 'inline-block' : 'none';
@@ -4289,6 +4425,7 @@ async function saveMeshConfig() {
     if (!res.ok) throw new Error(data.error || 'Failed to save mesh policy');
     toast(data.note || 'Mesh network policy saved.');
     loadMeshNetworkStatus();
+    refreshExposureBanner();
   } catch (err) {
     toast(err.message || 'Failed to save mesh policy', 'error');
   }

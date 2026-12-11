@@ -114,6 +114,8 @@ public class Program
                 if (targetIp != null)
                 {
                     Console.WriteLine($"[startup] BindInterface '{bindInterface}' is configured. Binding Kestrel to: {targetIp}:{port}");
+                    StartupBoundSummary = $"{targetIp}:{port} (interface: {bindInterface})";
+                    StartupBoundPublicly = !IsPrivateIp(targetIp);
                     options.Listen(targetIp, port);
                     return;
                 }
@@ -122,6 +124,8 @@ public class Program
                     Console.ForegroundColor = ConsoleColor.Red;
                     Console.WriteLine($"[startup] ERROR: Configured BindInterface '{bindInterface}' not found or has no active IPv4! Falling back to localhost (127.0.0.1).");
                     Console.ResetColor();
+                    StartupBoundSummary = $"127.0.0.1:{port} (fallback)";
+                    StartupBoundPublicly = false;
                     options.ListenLocalhost(port);
                     return;
                 }
@@ -137,6 +141,8 @@ public class Program
                 if (meshIp != null)
                 {
                     Console.WriteLine($"[startup] MeshOnly is enabled ({meshProvider}). Binding Kestrel to Mesh IP {meshIp}:{port} + localhost:{port}");
+                    StartupBoundSummary = $"{meshIp}:{port} ({meshProvider}) + 127.0.0.1:{port}";
+                    StartupBoundPublicly = false;
                     options.Listen(meshIp, port);
                     options.ListenLocalhost(port);
                     return;
@@ -146,6 +152,8 @@ public class Program
                     Console.ForegroundColor = ConsoleColor.Red;
                     Console.WriteLine($"[startup] ERROR: MeshOnly is enabled, but no active Mesh VPN interface (NetBird/Tailscale/ZeroTier/WireGuard) was found! Falling back to localhost (127.0.0.1) for safety.");
                     Console.ResetColor();
+                    StartupBoundSummary = $"127.0.0.1:{port} (mesh fallback)";
+                    StartupBoundPublicly = false;
                     options.ListenLocalhost(port);
                     return;
                 }
@@ -155,22 +163,30 @@ public class Program
 
             if (string.IsNullOrWhiteSpace(host) || host == "0.0.0.0" || host == "*" || host.Equals("any", StringComparison.OrdinalIgnoreCase))
             {
+                StartupBoundSummary = $"0.0.0.0:{port}";
+                StartupBoundPublicly = true;
                 options.ListenAnyIP(port);
             }
             else if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || host == "127.0.0.1" || host == "::1")
             {
+                StartupBoundSummary = $"127.0.0.1:{port}";
+                StartupBoundPublicly = false;
                 options.ListenLocalhost(port);
             }
             else
             {
                 if (System.Net.IPAddress.TryParse(host, out var ip))
                 {
+                    StartupBoundSummary = $"{ip}:{port}";
+                    StartupBoundPublicly = !IsPrivateIp(ip);
                     options.Listen(ip, port);
                 }
                 else
                 {
                     // Fallback to ListenAnyIP if host configuration is invalid or unparsed
                     Console.WriteLine($"[startup] Warning: Unrecognized Host config '{host}'. Falling back to ListenAnyIP.");
+                    StartupBoundSummary = $"0.0.0.0:{port}";
+                    StartupBoundPublicly = true;
                     options.ListenAnyIP(port);
                 }
             }
@@ -440,25 +456,40 @@ public class Program
         var host = builder.Configuration.GetValue("Host", "0.0.0.0")?.Trim() ?? "0.0.0.0";
         var isMeshOnly = builder.Configuration.GetValue("MeshOnly", false) ||
                          builder.Configuration.GetValue("TailscaleOnly", false);
+        var suppressed = builder.Configuration.GetValue("SuppressPublicExposureWarning", false);
         var (detectedMeshIp, detectedMeshProv) = MeshNetworkService.DiscoverPrimaryMeshIp(builder.Configuration["MeshProvider"]);
+        var publicIps = MeshNetworkService.DiscoverPublicIps();
 
-        PublicExposureDetected = !isMeshOnly && IsPublicIpExposureDetected(host);
+        PublicExposureDetected = !suppressed && StartupBoundPublicly && publicIps.Count > 0;
         if (PublicExposureDetected)
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine("""
+            if (detectedMeshIp != null)
+            {
+                Console.WriteLine($"""
 
-                ⚠️  SECURITY WARNING: Public Network Exposure Detected!
-                   Your Haven Server CS is accessible over the public internet on a non-private IP.
-                   We highly recommend enabling Mesh-Only mode (NetBird / Tailscale / ZeroTier / WireGuard)
-                   or binding Host to '127.0.0.1' in config.json.
+                    ⚠️  SECURITY NOTICE: Public Network Exposure Detected ({publicIps[0]}:{port})
+                       Active Mesh VPN detected: {detectedMeshProv} ({detectedMeshIp}), but config.json still binds {StartupBoundSummary}.
+                       Enable "MeshOnly": true in config.json (or click "Lock to Mesh + Localhost" in Admin UI) to close public exposure.
 
-                """);
+                    """);
+            }
+            else
+            {
+                Console.WriteLine($"""
+
+                    ⚠️  SECURITY WARNING: Public Network Exposure Detected ({publicIps[0]}:{port})!
+                       Your Haven Server CS is listening on {StartupBoundSummary} with a public IP address.
+                       We recommend enabling Mesh-Only mode (NetBird / Tailscale / ZeroTier / WireGuard)
+                       or setting "Host": "127.0.0.1" in config.json.
+
+                    """);
+            }
             Console.ResetColor();
         }
 
         Console.WriteLine($"""
-            ⬡ Haven Server CS v{UpdateManager.CurrentVersion} starting on http://{(isMeshOnly && detectedMeshIp != null ? detectedMeshIp.ToString() : host)}:{port}
+            ⬡ Haven Server CS v{UpdateManager.CurrentVersion} starting on http://{StartupBoundSummary}
                Database  : {dbPath}
                LLM Engine: {profiler.ActiveLlmEngine} ({profiler.ActiveLlmUrl})
                Diffusion : {profiler.ActiveDiffusionEngine} ({profiler.ActiveDiffusionUrl})
@@ -470,6 +501,8 @@ public class Program
     }
 
     public static bool PublicExposureDetected { get; private set; }
+    public static bool StartupBoundPublicly { get; private set; }
+    public static string StartupBoundSummary { get; private set; } = "0.0.0.0:18799";
 
     public static bool IsPublicIpExposureDetected(string host)
     {
@@ -516,7 +549,7 @@ public class Program
         return false;
     }
 
-    private static bool IsPrivateIp(System.Net.IPAddress ip)
+    public static bool IsPrivateIp(System.Net.IPAddress ip)
     {
         if (System.Net.IPAddress.IsLoopback(ip)) return true;
 
@@ -676,6 +709,14 @@ public class Program
             }
         }
         catch { }
+
+        // Also resolve mesh provider aliases (e.g. "netbird" -> wt0, "tailscale", "zerotier", "wireguard")
+        var norm = interfaceName.Trim().ToLowerInvariant();
+        if (norm is "netbird" or "tailscale" or "zerotier" or "wireguard" or "mesh")
+        {
+            var (meshIp, _) = MeshNetworkService.DiscoverPrimaryMeshIp(norm);
+            if (meshIp != null) return meshIp;
+        }
         return null;
     }
 

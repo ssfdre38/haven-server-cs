@@ -42,6 +42,34 @@ public sealed record MeshProviderStatus(
     List<MeshPeerInfo> Peers
 );
 
+public sealed record VpnInterfaceInfo(
+    string Name,
+    string Provider,
+    string Ip,
+    string InterfaceDescription
+);
+
+public sealed record NetworkExposureSnapshot(
+    bool PublicExposureDetected,
+    string Status, // "private" | "suppressed" | "pending_restart" | "exposed_mesh_available" | "exposed_vpn_available" | "exposed_no_vpn"
+    bool StartupBoundPublicly,
+    string StartupBoundSummary,
+    string ConfigHost,
+    string ConfigBindInterface,
+    bool ConfigMeshOnly,
+    string ConfigPreferredProvider,
+    bool ConfigIsPrivateBound,
+    bool WarningSuppressed,
+    List<string> PublicIps,
+    bool MeshVpnActive,
+    string ActiveMeshProvider,
+    string ActiveMeshDisplayName,
+    string ActiveMeshIp,
+    string ActiveMeshFqdn,
+    List<VpnInterfaceInfo> ActiveVpns,
+    string Summary
+);
+
 public sealed record MeshNetworkSnapshot(
     bool Active,
     string Provider,
@@ -600,6 +628,228 @@ public sealed class MeshNetworkService
 
         var best = candidates.OrderByDescending(c => c.Priority).First();
         return (best.Ip, best.Provider);
+    }
+
+    /// <summary>
+    /// Detects all currently UP Mesh VPN and generic VPN tunnel interfaces on the host
+    /// (NetBird, Tailscale, ZeroTier, WireGuard, Nebula, OpenVPN, WinTun, Proton, Mullvad, Nord, etc.).
+    /// </summary>
+    public static List<VpnInterfaceInfo> DiscoverActiveVpns()
+    {
+        var list = new List<VpnInterfaceInfo>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                var tag = (ni.Name + " " + ni.Description).ToLowerInvariant();
+                // Skip container/hypervisor bridges (not VPNs)
+                if (tag.Contains("hyper-v") || tag.Contains("vethernet") || tag.Contains("docker") ||
+                    tag.Contains("virtualbox") || tag.Contains("vmware") || tag.Contains("wsl"))
+                    continue;
+
+                string? provider = null;
+                if (tag.Contains("netbird") || tag.StartsWith("wt0")) provider = "NetBird";
+                else if (tag.Contains("tailscale") || tag.StartsWith("ts0")) provider = "Tailscale";
+                else if (tag.Contains("zerotier") || tag.StartsWith("zt")) provider = "ZeroTier";
+                else if (tag.Contains("wireguard") || tag.StartsWith("wg") || tag.Contains("nebula")) provider = "WireGuard";
+                else if (tag.Contains("openvpn") || tag.Contains("tap-windows")) provider = "OpenVPN";
+                else if (tag.Contains("proton")) provider = "Proton VPN";
+                else if (tag.Contains("mullvad")) provider = "Mullvad VPN";
+                else if (tag.Contains("nord")) provider = "NordVPN";
+                else if (tag.Contains("expressvpn")) provider = "ExpressVPN";
+                else if (tag.Contains("forti") || tag.Contains("anyconnect") || tag.Contains("softether") ||
+                         tag.Contains("wintun") || tag.Contains("vpn") ||
+                         ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                         ni.NetworkInterfaceType == NetworkInterfaceType.Ppp)
+                {
+                    provider = "VPN Tunnel";
+                }
+
+                foreach (var addr in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (addr.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    var b = addr.Address.GetAddressBytes();
+                    if (b[0] == 127 || (b[0] == 169 && b[1] == 254)) continue;
+
+                    bool isCgnat = b[0] == 100 && b[1] >= 64 && b[1] <= 127;
+                    var resolvedProv = provider ?? (isCgnat ? "Mesh CGNAT" : null);
+                    if (resolvedProv == null) continue;
+
+                    var ipStr = addr.Address.ToString();
+                    if (seen.Add($"{resolvedProv}:{ipStr}"))
+                        list.Add(new VpnInterfaceInfo(ni.Name, resolvedProv, ipStr, ni.Description));
+                }
+            }
+        }
+        catch { }
+
+        return list;
+    }
+
+    public static List<string> DiscoverPublicIps()
+    {
+        var pub = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                foreach (var addr in ni.GetIPProperties().UnicastAddresses)
+                {
+                    var ip = addr.Address;
+                    if (ip.IsIPv6LinkLocal || IPAddress.IsLoopback(ip)) continue;
+                    if (!AshServer.Program.IsPrivateIp(ip))
+                    {
+                        var s = ip.ToString();
+                        if (seen.Add(s)) pub.Add(s);
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return pub;
+    }
+
+    /// <summary>
+    /// Evaluates real-time network exposure by combining:
+    /// 1) What Kestrel actually bound at startup,
+    /// 2) Live config.json policy (Host, BindInterface, MeshOnly, TailscaleOnly, SuppressPublicExposureWarning),
+    /// 3) Live active Mesh VPNs (NetBird/Tailscale/ZeroTier/WireGuard) & standard VPN adapters on the host.
+    /// </summary>
+    public async Task<NetworkExposureSnapshot> EvaluateNetworkExposureAsync(CancellationToken ct = default)
+    {
+        // Read live config.json directly so changes made in Admin UI reflect immediately (even before restart)
+        string cfgHost = _config["Host"]?.Trim() ?? "0.0.0.0";
+        string cfgBindIf = _config["BindInterface"]?.Trim() ?? "";
+        bool cfgMeshOnly = _config.GetValue("MeshOnly", false) || _config.GetValue("TailscaleOnly", false);
+        string cfgPref = (_config["MeshProvider"] ?? "auto").Trim().ToLowerInvariant();
+        bool suppressed = _config.GetValue("SuppressPublicExposureWarning", false);
+
+        try
+        {
+            var cfgPath = Path.Combine(AppContext.BaseDirectory, "config.json");
+            if (File.Exists(cfgPath))
+            {
+                using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(cfgPath, ct));
+                var r = doc.RootElement;
+                if (r.TryGetProperty("Host", out var h) && h.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(h.GetString()))
+                    cfgHost = h.GetString()!.Trim();
+                if (r.TryGetProperty("BindInterface", out var bi) && bi.ValueKind == JsonValueKind.String)
+                    cfgBindIf = bi.GetString()!.Trim();
+                if (r.TryGetProperty("MeshOnly", out var mo) && (mo.ValueKind == JsonValueKind.True || mo.ValueKind == JsonValueKind.False))
+                    cfgMeshOnly = mo.GetBoolean();
+                else if (r.TryGetProperty("TailscaleOnly", out var to) && (to.ValueKind == JsonValueKind.True || to.ValueKind == JsonValueKind.False))
+                    cfgMeshOnly = to.GetBoolean();
+                if (r.TryGetProperty("MeshProvider", out var mp) && mp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(mp.GetString()))
+                    cfgPref = mp.GetString()!.Trim().ToLowerInvariant();
+                if (r.TryGetProperty("SuppressPublicExposureWarning", out var sup) && (sup.ValueKind == JsonValueKind.True || sup.ValueKind == JsonValueKind.False))
+                    suppressed = sup.GetBoolean();
+            }
+        }
+        catch { }
+
+        bool configIsPrivate = cfgMeshOnly;
+        if (!configIsPrivate && !string.IsNullOrWhiteSpace(cfgBindIf))
+        {
+            var ifIp = AshServer.Program.DiscoverInterfaceIp(cfgBindIf);
+            if (ifIp == null || AshServer.Program.IsPrivateIp(ifIp))
+                configIsPrivate = true;
+        }
+        if (!configIsPrivate)
+        {
+            if (cfgHost.Equals("localhost", StringComparison.OrdinalIgnoreCase) || cfgHost == "127.0.0.1" || cfgHost == "::1")
+                configIsPrivate = true;
+            else if (IPAddress.TryParse(cfgHost, out var parsedHost) && AshServer.Program.IsPrivateIp(parsedHost))
+                configIsPrivate = true;
+        }
+
+        var publicIps = DiscoverPublicIps();
+        var vpns = DiscoverActiveVpns();
+        var meshSnap = await GetStatusAsync(ct);
+
+        var activeMeshProv = meshSnap.Active ? meshSnap.Provider : "";
+        var activeMeshName = meshSnap.Active ? meshSnap.DisplayName : (vpns.FirstOrDefault()?.Provider ?? "");
+        var activeMeshIp = meshSnap.Active ? meshSnap.Ip : (vpns.FirstOrDefault()?.Ip ?? "");
+        var activeMeshFqdn = meshSnap.Active ? meshSnap.Fqdn : "";
+        bool anyMeshOrVpn = meshSnap.Active || vpns.Count > 0;
+
+        bool startupPublic = AshServer.Program.StartupBoundPublicly && publicIps.Count > 0;
+        var startupSummary = AshServer.Program.StartupBoundSummary;
+
+        string status;
+        bool exposed;
+        string summary;
+
+        if (!startupPublic)
+        {
+            status = "private";
+            exposed = false;
+            summary = $"Bound privately ({startupSummary}).";
+        }
+        else if (suppressed)
+        {
+            status = "suppressed";
+            exposed = false;
+            summary = "Public exposure warning dismissed by administrator.";
+        }
+        else if (configIsPrivate)
+        {
+            status = "pending_restart";
+            exposed = true;
+            var targetDesc = cfgMeshOnly
+                ? $"Mesh-Only Lock ({(string.IsNullOrEmpty(activeMeshName) ? cfgPref : activeMeshName)})"
+                : (!string.IsNullOrWhiteSpace(cfgBindIf) ? $"BindInterface '{cfgBindIf}'" : $"Host '{cfgHost}'");
+            summary = $"{targetDesc} is saved in config.json, but the running server is still bound to {startupSummary}. Restart Haven Server CS to apply.";
+        }
+        else if (meshSnap.Active)
+        {
+            status = "exposed_mesh_available";
+            exposed = true;
+            summary = $"{meshSnap.DisplayName} ({meshSnap.Ip}) is active on this host, but config.json still binds Host '{cfgHost}' across all interfaces (including public IP {publicIps[0]}).";
+        }
+        else if (vpns.Count > 0)
+        {
+            status = "exposed_vpn_available";
+            exposed = true;
+            summary = $"{vpns[0].Provider} ({vpns[0].Ip}) is active on this host, but config.json still binds Host '{cfgHost}' across all interfaces (including public IP {publicIps[0]}).";
+        }
+        else
+        {
+            status = "exposed_no_vpn";
+            exposed = true;
+            summary = $"Listening on {startupSummary} with public IP {publicIps[0]} and no active Mesh/VPN detected.";
+        }
+
+        return new NetworkExposureSnapshot(
+            PublicExposureDetected: exposed,
+            Status: status,
+            StartupBoundPublicly: startupPublic,
+            StartupBoundSummary: startupSummary,
+            ConfigHost: cfgHost,
+            ConfigBindInterface: cfgBindIf,
+            ConfigMeshOnly: cfgMeshOnly,
+            ConfigPreferredProvider: cfgPref,
+            ConfigIsPrivateBound: configIsPrivate,
+            WarningSuppressed: suppressed,
+            PublicIps: publicIps,
+            MeshVpnActive: anyMeshOrVpn,
+            ActiveMeshProvider: activeMeshProv,
+            ActiveMeshDisplayName: activeMeshName,
+            ActiveMeshIp: activeMeshIp,
+            ActiveMeshFqdn: activeMeshFqdn,
+            ActiveVpns: vpns,
+            Summary: summary
+        );
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────
