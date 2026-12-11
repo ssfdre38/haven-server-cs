@@ -238,7 +238,8 @@ public class Program
         builder.Services.AddSingleton<AuthService>();
         builder.Services.AddSingleton<RagService>();
         builder.Services.AddSingleton<GridManager>();
-        builder.Services.AddHostedService<GridWorkerService>();
+        builder.Services.AddSingleton<GridWorkerService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<GridWorkerService>());
         builder.Services.AddSingleton<AshServer.Chat.IdentityResolver>();
         builder.Services.AddSingleton<AshServer.Chat.Discord.DiscordMessageRouter>();
         builder.Services.AddSingleton<AshServer.Middleware.ExternalRateLimiter>();

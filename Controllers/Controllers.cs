@@ -513,13 +513,15 @@ public class AdminController : ControllerBase
     private readonly IWebHostEnvironment _env;
     private readonly UpdateManager _updateManager;
     private readonly AshServer.AI.GridManager _grid;
+    private readonly AshServer.AI.GridWorkerService _gridWorker;
     private readonly AshServer.AI.GoogleOAuthService _oauth;
     private readonly MeshNetworkService _mesh;
 
     public AdminController(Database db, AshServer.AI.BackendManager backends, IConfiguration config,
         AshServer.Personality.PersonalityLoader personality, AshServer.Plugins.PluginManager plugins,
         ILogger<AdminController> log, IWebHostEnvironment env, UpdateManager updateManager,
-        AshServer.AI.GridManager grid, AshServer.AI.GoogleOAuthService oauth, MeshNetworkService mesh)
+        AshServer.AI.GridManager grid, AshServer.AI.GridWorkerService gridWorker,
+        AshServer.AI.GoogleOAuthService oauth, MeshNetworkService mesh)
     {
         _db = db;
         _backends = backends;
@@ -530,6 +532,7 @@ public class AdminController : ControllerBase
         _env = env;
         _updateManager = updateManager;
         _grid = grid;
+        _gridWorker = gridWorker;
         _oauth = oauth;
         _mesh = mesh;
     }
@@ -599,19 +602,11 @@ public class AdminController : ControllerBase
     }
 
     [HttpGet("grid/nodes")]
-    public async Task<IActionResult> GetGridNodes()
+    public async Task<IActionResult> GetGridNodes(CancellationToken ct)
     {
         if (!IsAdmin) return Forbid();
 
-        var online = _grid.ActiveWorkers.Select(w => new
-        {
-            id = w.Id,
-            name = w.Name,
-            status = "online",
-            hardware = w.Hardware,
-            active_connections = w.ActiveConnections,
-            last_heartbeat = w.LastHeartbeat
-        }).ToList();
+        var onlineById = _grid.ActiveWorkers.ToDictionary(w => w.Id, StringComparer.OrdinalIgnoreCase);
 
         var registered = await Task.Run(() =>
         {
@@ -623,38 +618,117 @@ public class AdminController : ControllerBase
             while (r.Read())
             {
                 var rid = r.GetString(0);
-                var isOnline = online.Any(o => o.id == rid);
+                var dbName = r.GetString(1);
+                var createdAt = r.GetString(2);
+                onlineById.TryGetValue(rid, out var live);
+                var isOnline = live != null && live.WebSocket.State == System.Net.WebSockets.WebSocketState.Open;
+
                 list.Add(new
                 {
                     id = rid,
-                    name = r.GetString(1),
+                    name = isOnline && !string.IsNullOrWhiteSpace(live!.Name) ? live.Name : dbName,
                     status = isOnline ? "online" : "offline",
-                    created_at = r.GetString(2)
+                    created_at = createdAt,
+                    hardware = isOnline ? live!.Hardware : null,
+                    models = isOnline ? live!.Models : new List<string>(),
+                    diffusion_online = isOnline && live!.DiffusionOnline,
+                    llm_engine = isOnline ? live!.LlmEngine : "offline",
+                    version = isOnline ? live!.Version : "",
+                    remote_ip = isOnline ? live!.RemoteIp : "",
+                    latency_ms = isOnline ? live!.LatencyMs : (double?)null,
+                    active_connections = isOnline ? live!.ActiveConnections : 0,
+                    total_requests_served = isOnline ? Interlocked.Read(ref live!.TotalRequestsServed) : 0L,
+                    connected_at = isOnline ? live!.ConnectedAt.ToString("o") : null,
+                    last_heartbeat = isOnline ? live!.LastHeartbeat.ToString("o") : null
                 });
             }
             return list;
-        });
+        }, ct);
+
+        var activeList = _grid.ActiveWorkers
+            .Where(w => w.WebSocket.State == System.Net.WebSockets.WebSocketState.Open)
+            .ToList();
+
+        var recommendedMasterUrl = await ResolveRecommendedMasterUrlAsync(ct);
 
         return Ok(new
         {
-            online_count = online.Count,
-            nodes = registered
+            online_count = activeList.Count,
+            registered_count = registered.Count,
+            nodes = registered,
+            cluster_summary = new
+            {
+                online_count = activeList.Count,
+                registered_count = registered.Count,
+                total_cpu_cores = activeList.Sum(w => w.Hardware.CpuCores),
+                total_ram_gb = Math.Round(activeList.Sum(w => w.Hardware.TotalRamGb), 1),
+                gpu_nodes = activeList.Count(w => w.Hardware.HasCuda),
+                total_vram_gb = Math.Round(activeList.Sum(w => w.Hardware.GpuVramGb), 1),
+                total_models = activeList.SelectMany(w => w.Models).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
+                diffusion_nodes = activeList.Count(w => w.DiffusionOnline),
+                active_jobs = activeList.Sum(w => w.ActiveConnections),
+                recommended_master_url = recommendedMasterUrl
+            },
+            worker_status = _gridWorker.GetStatusSnapshot()
         });
     }
 
+    private async Task<string> ResolveRecommendedMasterUrlAsync(CancellationToken ct)
+    {
+        var port = _config.GetValue("Port", 18799);
+        try
+        {
+            var mesh = await _mesh.GetStatusAsync(ct);
+            if (mesh.Active)
+            {
+                if (!string.IsNullOrWhiteSpace(mesh.AccessUrl)) return mesh.AccessUrl;
+                if (!string.IsNullOrWhiteSpace(mesh.Ip)) return $"http://{mesh.Ip}:{port}";
+            }
+        }
+        catch { }
+        return $"{Request.Scheme}://{Request.Host}";
+    }
+
     [HttpPost("grid/nodes/add")]
-    public async Task<IActionResult> AddGridNode()
+    public async Task<IActionResult> AddGridNode(CancellationToken ct)
     {
         if (!IsAdmin) return Forbid();
 
         var token = await _grid.GeneratePairingTokenAsync();
-        return Ok(new { token });
+        var masterUrl = await ResolveRecommendedMasterUrlAsync(ct);
+        var cliCommand = $"haven-server-cs --worker --master {masterUrl} --token {token}";
+
+        return Ok(new
+        {
+            token,
+            expires_in_minutes = 15,
+            master_url = masterUrl,
+            cli_command = cliCommand
+        });
+    }
+
+    [HttpPost("grid/nodes/{id}/ping")]
+    public async Task<IActionResult> PingGridNode(string id, CancellationToken ct)
+    {
+        if (!IsAdmin) return Forbid();
+        try
+        {
+            var latencyMs = await _grid.PingWorkerAsync(id, ct);
+            return Ok(new { ok = true, id, latency_ms = latencyMs });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { ok = false, error = ex.Message });
+        }
     }
 
     [HttpDelete("grid/nodes/{id}")]
     public async Task<IActionResult> DeleteGridNode(string id)
     {
         if (!IsAdmin) return Forbid();
+
+        // Force-close active WebSocket immediately before removing from DB
+        await _grid.DisconnectWorkerAsync(id, "Worker node removed by administrator.");
 
         await Task.Run(() =>
         {
@@ -665,50 +739,56 @@ public class AdminController : ControllerBase
             cmd.ExecuteNonQuery();
         });
 
-        return Ok(new { ok = true });
+        return Ok(new { ok = true, disconnected = true });
+    }
+
+    [HttpGet("grid/worker/status")]
+    public IActionResult GetGridWorkerStatus()
+    {
+        if (!IsAdmin) return Forbid();
+        return Ok(_gridWorker.GetStatusSnapshot());
     }
 
     [HttpPost("grid/join")]
-    public async Task<IActionResult> JoinGrid([FromBody] Dictionary<string, string> body)
+    public async Task<IActionResult> JoinGrid([FromBody] JsonElement body)
     {
         if (!IsAdmin) return Forbid();
+        if (body.ValueKind != JsonValueKind.Object)
+            return BadRequest(new { error = "JSON body required" });
 
-        if (!body.TryGetValue("master_url", out var masterUrl) || string.IsNullOrEmpty(masterUrl))
+        static string Str(JsonElement el, string k) =>
+            el.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+
+        var masterUrl = Str(body, "master_url");
+        var pairingToken = Str(body, "pairing_token");
+        var name = Str(body, "name");
+
+        if (string.IsNullOrWhiteSpace(masterUrl))
             return BadRequest(new { error = "master_url is required" });
-        if (!body.TryGetValue("pairing_token", out var pairingToken) || string.IsNullOrEmpty(pairingToken))
+        if (string.IsNullOrWhiteSpace(pairingToken))
             return BadRequest(new { error = "pairing_token is required" });
 
-        var name = body.TryGetValue("name", out var n) ? n : Environment.MachineName;
+        await _gridWorker.ConfigureAndConnectAsync(masterUrl, pairingToken, name);
 
-        var path = ConfigPath;
-        System.Text.Json.Nodes.JsonObject root;
-        if (System.IO.File.Exists(path))
+        return Ok(new
         {
-            try { root = System.Text.Json.Nodes.JsonNode.Parse(await System.IO.File.ReadAllTextAsync(path))!.AsObject(); }
-            catch { root = new System.Text.Json.Nodes.JsonObject(); }
-        }
-        else
+            ok = true,
+            note = "Worker Mode activated and connecting live to Master (no restart required).",
+            worker_status = _gridWorker.GetStatusSnapshot()
+        });
+    }
+
+    [HttpPost("grid/leave")]
+    public async Task<IActionResult> LeaveGrid()
+    {
+        if (!IsAdmin) return Forbid();
+        await _gridWorker.LeaveGridAsync();
+        return Ok(new
         {
-            root = new System.Text.Json.Nodes.JsonObject();
-        }
-
-        root["Mode"] = "worker";
-        if (!root.ContainsKey("Grid"))
-        {
-            root["Grid"] = new System.Text.Json.Nodes.JsonObject();
-        }
-
-        var gridNode = root["Grid"]!.AsObject();
-        gridNode["MasterUrl"] = masterUrl;
-        gridNode["PairingToken"] = pairingToken;
-        gridNode["WorkerName"] = name;
-        gridNode.Remove("WorkerId");
-        gridNode.Remove("WorkerSecret");
-
-        var opts = new System.Text.Json.JsonSerializerOptions { WriteIndented = true };
-        await System.IO.File.WriteAllTextAsync(path, root.ToJsonString(opts));
-
-        return Ok(new { ok = true, note = "Configured in Worker Mode. Restarting background service to connect to Master..." });
+            ok = true,
+            note = "Disconnected from Compute Grid and returned to Coordinator Mode.",
+            worker_status = _gridWorker.GetStatusSnapshot()
+        });
     }
 
     [HttpGet("stats")]

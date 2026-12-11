@@ -375,6 +375,13 @@ public class Database
             ensureGuest.CommandText = "INSERT OR IGNORE INTO users (id, username, password_hash, is_admin) VALUES (0, '_external_guest', '!locked', 0)";
             ensureGuest.ExecuteNonQuery();
         }
+        else if (userId == 1)
+        {
+            // Support RequireAuth=false local mode on a fresh database before any user registers
+            using var ensureLocal = conn.CreateCommand();
+            ensureLocal.CommandText = "INSERT OR IGNORE INTO users (id, username, password_hash, is_admin) VALUES (1, 'local', '!locked', 1)";
+            ensureLocal.ExecuteNonQuery();
+        }
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "INSERT INTO conversations (id, user_id, title) VALUES ($id, $u, $t)";
         cmd.Parameters.AddWithValue("$id", id);

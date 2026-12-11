@@ -16,6 +16,8 @@ public class HardwareProfile
 {
     public int CpuCores { get; set; }
     public bool HasCuda { get; set; }
+    public string GpuName { get; set; } = "";
+    public double GpuVramGb { get; set; }
     public double TotalRamGb { get; set; }
     public string RecommendedModelSize { get; set; } = "2b";
     public int OptimalThreads { get; set; }
@@ -34,6 +36,7 @@ public class HardwareProfiler
     private const int DefaultDiffusionPort = 1235;
 
     public HardwareProfile? LastProfile { get; private set; }
+    private DateTimeOffset _lastProfiledAt = DateTimeOffset.MinValue;
     public string ActiveLlmUrl { get; private set; } = $"http://127.0.0.1:{DefaultLlmPort}";
     public string ActiveLlmEngine { get; private set; } = "offline";
     public string ActiveDiffusionUrl { get; private set; } = $"http://127.0.0.1:{DefaultDiffusionPort}";
@@ -48,8 +51,11 @@ public class HardwareProfiler
         _backends = backends;
     }
 
-    public HardwareProfile ProfileSystem()
+    public HardwareProfile ProfileSystem(bool forceRefresh = false)
     {
+        if (!forceRefresh && LastProfile != null && (DateTimeOffset.UtcNow - _lastProfiledAt) < TimeSpan.FromSeconds(60))
+            return LastProfile;
+
         var profile = new HardwareProfile();
 
         // 1. Detect CPU Cores (prefer physical cores, fallback to logical / 2)
@@ -58,7 +64,7 @@ public class HardwareProfiler
         profile.OptimalThreads = profile.CpuCores;
 
         // 2. Detect RAM
-        profile.TotalRamGb = GetTotalRamGb();
+        profile.TotalRamGb = Math.Round(GetTotalRamGb(), 1);
         if (profile.TotalRamGb < 8)
             profile.RecommendedModelSize = "2b";
         else if (profile.TotalRamGb <= 16)
@@ -66,11 +72,15 @@ public class HardwareProfiler
         else
             profile.RecommendedModelSize = "27b"; // e.g. Ava 26B-A4B MoE / Gemma 4 Turbo
 
-        // 3. Detect NVIDIA CUDA GPU via nvidia-smi
-        profile.HasCuda = DetectCuda();
+        // 3. Detect NVIDIA CUDA GPU name & VRAM via nvidia-smi
+        var (hasCuda, gpuName, vramGb) = DetectCudaInfo();
+        profile.HasCuda = hasCuda;
+        profile.GpuName = gpuName;
+        profile.GpuVramGb = vramGb;
         profile.GpuLayers = profile.HasCuda ? 999 : 0;
 
         LastProfile = profile;
+        _lastProfiledAt = DateTimeOffset.UtcNow;
         return profile;
     }
 
@@ -101,14 +111,14 @@ public class HardwareProfiler
         return GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0);
     }
 
-    private bool DetectCuda()
+    private static (bool HasCuda, string GpuName, double VramGb) DetectCudaInfo()
     {
         try
         {
             var psi = new ProcessStartInfo
             {
                 FileName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "nvidia-smi.exe" : "nvidia-smi",
-                Arguments = "-L",
+                Arguments = "--query-gpu=name,memory.total --format=csv,noheader,nounits",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
@@ -117,12 +127,28 @@ public class HardwareProfiler
             using var process = Process.Start(psi);
             if (process != null)
             {
+                var stdout = process.StandardOutput.ReadToEnd();
                 process.WaitForExit(2000);
-                return process.ExitCode == 0;
+                if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+                {
+                    var lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    string firstName = "";
+                    double totalVramMb = 0;
+                    foreach (var line in lines)
+                    {
+                        var parts = line.Split(',', 2, StringSplitOptions.TrimEntries);
+                        if (string.IsNullOrEmpty(firstName) && parts.Length > 0)
+                            firstName = parts[0];
+                        if (parts.Length > 1 && double.TryParse(parts[1], System.Globalization.CultureInfo.InvariantCulture, out var mb))
+                            totalVramMb += mb;
+                    }
+                    var label = lines.Length > 1 ? $"{lines.Length}x {firstName}" : firstName;
+                    return (true, label, Math.Round(totalVramMb / 1024.0, 1));
+                }
             }
         }
         catch { }
-        return false;
+        return (false, "", 0);
     }
 
     public async Task InitializeLocalBackendAsync()

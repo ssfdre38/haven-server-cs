@@ -1,34 +1,95 @@
-using System;
 using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Linq;
+using System.Diagnostics;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Http;
 using AshServer.Data;
 using AshServer.Models;
 
 namespace AshServer.AI;
 
-public class ConnectedWorker
+public readonly record struct GridStreamEvent(string Type, string Content);
+
+public sealed class ConnectedWorker
 {
     public string Id { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
+    public string RemoteIp { get; set; } = string.Empty;
     public WebSocket WebSocket { get; set; } = null!;
+    public SemaphoreSlim SendLock { get; } = new(1, 1);
     public HardwareProfile Hardware { get; set; } = new();
+    public List<string> Models { get; set; } = [];
+    public bool DiffusionOnline { get; set; }
+    public string LlmEngine { get; set; } = "unknown";
+    public string Version { get; set; } = "";
+    public double? LatencyMs { get; set; }
+    public DateTime ConnectedAt { get; set; } = DateTime.UtcNow;
     public DateTime LastHeartbeat { get; set; } = DateTime.UtcNow;
     public int ActiveConnections;
-    public ConcurrentDictionary<string, TaskCompletionSource<string>> PendingRequests { get; } = new();
+    public long TotalRequestsServed;
+
+    public ConcurrentDictionary<string, Channel<GridStreamEvent>> PendingStreams { get; } = new();
+    public ConcurrentDictionary<string, TaskCompletionSource<string>> PendingToolCalls { get; } = new();
+    public ConcurrentDictionary<string, (TaskCompletionSource<double> Tcs, Stopwatch Sw)> PendingPings { get; } = new();
+
+    public async Task SendJsonAsync(object payload, CancellationToken ct = default)
+    {
+        if (WebSocket.State != WebSocketState.Open)
+            throw new WebSocketException("Worker WebSocket is not open.");
+
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+        await SendLock.WaitAsync(ct);
+        try
+        {
+            if (WebSocket.State != WebSocketState.Open)
+                throw new WebSocketException("Worker WebSocket closed while waiting to send.");
+            await WebSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
+        }
+        finally
+        {
+            SendLock.Release();
+        }
+    }
+
+    public void FailAllPending(string reason)
+    {
+        foreach (var kv in PendingStreams)
+        {
+            if (PendingStreams.TryRemove(kv.Key, out var ch))
+            {
+                ch.Writer.TryWrite(new GridStreamEvent("error", reason));
+                ch.Writer.TryComplete();
+            }
+        }
+        foreach (var kv in PendingToolCalls)
+        {
+            if (PendingToolCalls.TryRemove(kv.Key, out var tcs))
+                tcs.TrySetException(new InvalidOperationException(reason));
+        }
+        foreach (var kv in PendingPings)
+        {
+            if (PendingPings.TryRemove(kv.Key, out var entry))
+                entry.Tcs.TrySetException(new InvalidOperationException(reason));
+        }
+    }
 }
 
+/// <summary>
+/// Multiplexed, model-aware Compute Grid Coordinator for haven-server-cs.
+/// Manages outbound WebSocket worker tunnels over Mesh VPN/LAN with thread-safe framing,
+/// full multi-frame reassembly, Channel-backed zero-drop token streaming, remote cancellation,
+/// live hardware/model/diffusion heartbeats, ping latency measurement, and GPU/model-aware routing.
+/// </summary>
 public class GridManager
 {
+    public const int MaxWsMessageBytes = 8 * 1024 * 1024; // 8 MB safe frame assembly cap
+    private static readonly JsonSerializerOptions FlexJsonOpts = new() { PropertyNameCaseInsensitive = true };
+
     private readonly Database _db;
     private readonly ConcurrentDictionary<string, ConnectedWorker> _activeWorkers = new();
-    private readonly SemaphoreSlim _lock = new(1, 1);
 
     public GridManager(Database db)
     {
@@ -37,14 +98,28 @@ public class GridManager
 
     public IReadOnlyCollection<ConnectedWorker> ActiveWorkers => _activeWorkers.Values.ToList();
 
+    public ConnectedWorker? GetWorkerById(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        return _activeWorkers.TryGetValue(id, out var w) && IsHealthy(w) ? w : null;
+    }
+
+    private static bool IsHealthy(ConnectedWorker w) =>
+        w.WebSocket.State == WebSocketState.Open &&
+        (DateTime.UtcNow - w.LastHeartbeat).TotalSeconds < 30;
+
     // ── Pairing & Auth ────────────────────────────────────────────────────────
 
     public async Task<string> GeneratePairingTokenAsync()
     {
-        var token = Guid.NewGuid().ToString("N")[..8].ToUpper(); // 8-char token
+        var token = Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
         await Task.Run(() =>
         {
             using var conn = _db.Open();
+            using var prune = conn.CreateCommand();
+            prune.CommandText = "DELETE FROM grid_tokens WHERE expires_at <= datetime('now')";
+            prune.ExecuteNonQuery();
+
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "INSERT INTO grid_tokens (token, expires_at) VALUES ($t, datetime('now', '+15 minutes'))";
             cmd.Parameters.AddWithValue("$t", token);
@@ -60,15 +135,14 @@ public class GridManager
             using var conn = _db.Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT COUNT(1) FROM grid_tokens WHERE token = $t AND expires_at > datetime('now')";
-            cmd.Parameters.AddWithValue("$t", token);
+            cmd.Parameters.AddWithValue("$t", token.Trim().ToUpperInvariant());
             var count = Convert.ToInt32(cmd.ExecuteScalar());
-            
+
             if (count > 0)
             {
-                // Consume token
                 using var consumeCmd = conn.CreateCommand();
                 consumeCmd.CommandText = "DELETE FROM grid_tokens WHERE token = $t";
-                consumeCmd.Parameters.AddWithValue("$t", token);
+                consumeCmd.Parameters.AddWithValue("$t", token.Trim().ToUpperInvariant());
                 consumeCmd.ExecuteNonQuery();
                 return true;
             }
@@ -103,6 +177,46 @@ public class GridManager
         });
     }
 
+    public async Task DisconnectWorkerAsync(string id, string reason = "Removed by administrator")
+    {
+        if (_activeWorkers.TryRemove(id, out var worker))
+        {
+            worker.FailAllPending(reason);
+            try
+            {
+                if (worker.WebSocket.State == WebSocketState.Open || worker.WebSocket.State == WebSocketState.CloseReceived)
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await worker.WebSocket.CloseAsync(WebSocketCloseStatus.PolicyViolation, reason, cts.Token);
+                }
+            }
+            catch { }
+        }
+    }
+
+    // ── WebSocket Message Reassembly ──────────────────────────────────────────
+
+    public static async Task<(WebSocketMessageType Type, string? Text)> ReadFullTextMessageAsync(
+        WebSocket ws, CancellationToken ct)
+    {
+        var buffer = new byte[16 * 1024];
+        using var ms = new MemoryStream();
+        WebSocketReceiveResult result;
+        do
+        {
+            result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+            if (result.MessageType == WebSocketMessageType.Close)
+                return (WebSocketMessageType.Close, null);
+
+            if (ms.Length + result.Count > MaxWsMessageBytes)
+                throw new InvalidOperationException($"WebSocket message exceeded maximum size of {MaxWsMessageBytes} bytes.");
+
+            ms.Write(buffer, 0, result.Count);
+        } while (!result.EndOfMessage);
+
+        return (result.MessageType, Encoding.UTF8.GetString(ms.ToArray()));
+    }
+
     // ── WebSocket Handler ─────────────────────────────────────────────────────
 
     public async Task HandleWorkerConnectionAsync(WebSocket ws, HttpContext ctx)
@@ -111,6 +225,7 @@ public class GridManager
         var id = ctx.Request.Query["id"].ToString();
         var secret = ctx.Request.Query["secret"].ToString();
         var name = ctx.Request.Query["name"].ToString();
+        var remoteIp = ctx.Connection.RemoteIpAddress?.ToString() ?? "";
 
         ConnectedWorker? worker = null;
 
@@ -118,58 +233,60 @@ public class GridManager
         {
             if (!string.IsNullOrEmpty(token))
             {
-                // Initial pairing flow
                 if (!await ValidatePairingTokenAsync(token))
                 {
-                    try { await ws.CloseAsync(WebSocketCloseStatus.ProtocolError, "Invalid or expired pairing token", CancellationToken.None); } catch {}
+                    try { await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Invalid or expired pairing token", CancellationToken.None); } catch { }
                     return;
                 }
 
                 var newId = Guid.NewGuid().ToString("N");
-                var newSecret = Guid.NewGuid().ToString("N");
-                name = string.IsNullOrEmpty(name) ? $"Worker-{newId[..4]}" : name;
+                var newSecret = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                name = string.IsNullOrWhiteSpace(name) ? $"Worker-{newId[..4]}" : name.Trim();
 
                 await RegisterWorkerNodeAsync(newId, name, newSecret);
 
-                // Send credentials back to worker
-                var credsPayload = JsonSerializer.Serialize(new { type = "paired", id = newId, secret = newSecret, name });
-                var bytes = Encoding.UTF8.GetBytes(credsPayload);
-                await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+                worker = new ConnectedWorker
+                {
+                    Id = newId,
+                    Name = name,
+                    RemoteIp = remoteIp,
+                    WebSocket = ws
+                };
+                RegisterActiveWorker(worker);
 
-                worker = new ConnectedWorker { Id = newId, Name = name, WebSocket = ws };
-                _activeWorkers[newId] = worker;
+                await worker.SendJsonAsync(new { type = "paired", id = newId, secret = newSecret, name });
             }
             else if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(secret))
             {
-                // Standard reconnect flow
                 if (!await ValidateWorkerCredentialsAsync(id, secret))
                 {
-                    try { await ws.CloseAsync(WebSocketCloseStatus.ProtocolError, "Invalid worker credentials", CancellationToken.None); } catch {}
+                    try { await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Invalid worker credentials", CancellationToken.None); } catch { }
                     return;
                 }
 
-                worker = new ConnectedWorker { Id = id, Name = string.IsNullOrEmpty(name) ? $"Worker-{id[..4]}" : name, WebSocket = ws };
-                _activeWorkers[id] = worker;
+                worker = new ConnectedWorker
+                {
+                    Id = id,
+                    Name = string.IsNullOrWhiteSpace(name) ? $"Worker-{id[..4]}" : name.Trim(),
+                    RemoteIp = remoteIp,
+                    WebSocket = ws
+                };
+                RegisterActiveWorker(worker);
             }
             else
             {
-                try { await ws.CloseAsync(WebSocketCloseStatus.ProtocolError, "Missing authentication parameters", CancellationToken.None); } catch {}
+                try { await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Missing authentication parameters", CancellationToken.None); } catch { }
                 return;
             }
 
-            Console.WriteLine($"[grid] Worker '{worker.Name}' connected successfully.");
+            Console.WriteLine($"[grid] Worker '{worker.Name}' ({worker.Id[..8]}) connected from {remoteIp}.");
 
-            // Listen loop for incoming messages from the worker (heartbeats, inference token streams)
-            var buffer = new byte[1024 * 32];
-            while (ws.State == WebSocketState.Open)
+            while (ws.State == WebSocketState.Open && !ctx.RequestAborted.IsCancellationRequested)
             {
-                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
-                if (result.MessageType == WebSocketMessageType.Close)
-                {
+                var (msgType, raw) = await ReadFullTextMessageAsync(ws, ctx.RequestAborted);
+                if (msgType == WebSocketMessageType.Close || raw == null)
                     break;
-                }
 
-                var raw = Encoding.UTF8.GetString(buffer, 0, result.Count);
                 using var doc = JsonDocument.Parse(raw);
                 var root = doc.RootElement;
 
@@ -181,18 +298,76 @@ public class GridManager
                     worker.LastHeartbeat = DateTime.UtcNow;
                     if (root.TryGetProperty("hardware", out var hwEl))
                     {
-                        worker.Hardware = JsonSerializer.Deserialize<HardwareProfile>(hwEl.GetRawText()) ?? new();
+                        worker.Hardware = JsonSerializer.Deserialize<HardwareProfile>(hwEl.GetRawText(), FlexJsonOpts) ?? worker.Hardware;
+                    }
+                    if (root.TryGetProperty("models", out var modelsEl) && modelsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        worker.Models = modelsEl.EnumerateArray()
+                            .Where(x => x.ValueKind == JsonValueKind.String)
+                            .Select(x => x.GetString()!)
+                            .Where(x => !string.IsNullOrWhiteSpace(x))
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+                    }
+                    if (root.TryGetProperty("diffusion_online", out var diffEl) &&
+                        (diffEl.ValueKind == JsonValueKind.True || diffEl.ValueKind == JsonValueKind.False))
+                    {
+                        worker.DiffusionOnline = diffEl.GetBoolean();
+                    }
+                    if (root.TryGetProperty("llm_engine", out var engEl) && engEl.ValueKind == JsonValueKind.String)
+                        worker.LlmEngine = engEl.GetString() ?? worker.LlmEngine;
+                    if (root.TryGetProperty("version", out var verEl) && verEl.ValueKind == JsonValueKind.String)
+                        worker.Version = verEl.GetString() ?? worker.Version;
+                }
+                else if (type == "pong")
+                {
+                    var pingId = root.TryGetProperty("ping_id", out var pEl) ? pEl.GetString() ?? "" : "";
+                    if (!string.IsNullOrEmpty(pingId) && worker.PendingPings.TryRemove(pingId, out var pending))
+                    {
+                        pending.Sw.Stop();
+                        var ms = Math.Round(pending.Sw.Elapsed.TotalMilliseconds, 1);
+                        worker.LatencyMs = ms;
+                        pending.Tcs.TrySetResult(ms);
                     }
                 }
-                else if (type == "token" || type == "done" || type == "error" || type == "tool_response")
+                else if (type is "token" or "done" or "error")
                 {
-                    var requestId = root.GetProperty("request_id").GetString()!;
-                    if (worker.PendingRequests.TryGetValue(requestId, out var tcs))
+                    var requestId = root.TryGetProperty("request_id", out var rEl) ? rEl.GetString() ?? "" : "";
+                    if (string.IsNullOrEmpty(requestId)) continue;
+
+                    var content = root.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                        ? cEl.GetString() ?? ""
+                        : "";
+
+                    if (worker.PendingStreams.TryGetValue(requestId, out var ch))
                     {
-                        tcs.TrySetResult(raw);
+                        ch.Writer.TryWrite(new GridStreamEvent(type, content));
+                        if (type is "done" or "error")
+                        {
+                            ch.Writer.TryComplete();
+                            worker.PendingStreams.TryRemove(requestId, out _);
+                        }
+                    }
+                    else if (type == "error" && worker.PendingToolCalls.TryRemove(requestId, out var toolTcs))
+                    {
+                        toolTcs.TrySetException(new InvalidOperationException(string.IsNullOrEmpty(content) ? "Worker error" : content));
+                    }
+                }
+                else if (type == "tool_response")
+                {
+                    var requestId = root.TryGetProperty("request_id", out var rEl) ? rEl.GetString() ?? "" : "";
+                    if (!string.IsNullOrEmpty(requestId) && worker.PendingToolCalls.TryRemove(requestId, out var toolTcs))
+                    {
+                        toolTcs.TrySetResult(raw);
                     }
                 }
             }
+        }
+        catch (OperationCanceledException) { }
+        catch (WebSocketException ex)
+        {
+            var wName = worker?.Name ?? (string.IsNullOrEmpty(name) ? "Unknown" : name);
+            Console.Error.WriteLine($"[grid] WebSocket closed on worker '{wName}': {ex.Message}");
         }
         catch (Exception ex)
         {
@@ -203,122 +378,197 @@ public class GridManager
         {
             if (worker != null)
             {
-                _activeWorkers.TryRemove(worker.Id, out _);
+                worker.FailAllPending($"Grid worker '{worker.Name}' disconnected.");
+                if (_activeWorkers.TryGetValue(worker.Id, out var current) && ReferenceEquals(current, worker))
+                    _activeWorkers.TryRemove(worker.Id, out _);
                 Console.WriteLine($"[grid] Worker '{worker.Name}' disconnected.");
             }
         }
     }
 
-    // ── Load Balancing ────────────────────────────────────────────────────────
-
-    public ConnectedWorker? GetOptimalWorker()
+    private void RegisterActiveWorker(ConnectedWorker worker)
     {
-        // Select online worker with GPU first, then lowest active connection count
-        var onlineWorkers = _activeWorkers.Values
-            .Where(w => (DateTime.UtcNow - w.LastHeartbeat).TotalSeconds < 15 && w.WebSocket.State == WebSocketState.Open)
-            .ToList();
+        if (_activeWorkers.TryGetValue(worker.Id, out var stale) && !ReferenceEquals(stale, worker))
+        {
+            stale.FailAllPending("Worker reconnected on a new session.");
+            try { stale.WebSocket.Abort(); } catch { }
+        }
+        _activeWorkers[worker.Id] = worker;
+    }
 
-        if (onlineWorkers.Count == 0) return null;
+    // ── Ping / Health Probe ───────────────────────────────────────────────────
 
-        return onlineWorkers
-            .OrderByDescending(w => w.Hardware.HasCuda)
+    public async Task<double> PingWorkerAsync(string workerId, CancellationToken ct = default)
+    {
+        var worker = GetWorkerById(workerId)
+            ?? throw new InvalidOperationException("Worker is not currently online.");
+
+        var pingId = Guid.NewGuid().ToString("N")[..12];
+        var tcs = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sw = Stopwatch.StartNew();
+        worker.PendingPings[pingId] = (tcs, sw);
+
+        try
+        {
+            await worker.SendJsonAsync(new { type = "ping", ping_id = pingId, sent_utc = DateTime.UtcNow.ToString("o") }, ct);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var reg = timeoutCts.Token.Register(() => tcs.TrySetCanceled(timeoutCts.Token));
+            return await tcs.Task;
+        }
+        finally
+        {
+            worker.PendingPings.TryRemove(pingId, out _);
+        }
+    }
+
+    // ── Model-Aware & GPU-Aware Load Balancing ────────────────────────────────
+
+    public ConnectedWorker? GetOptimalWorker(string? requestedModel = null)
+    {
+        var online = _activeWorkers.Values.Where(IsHealthy).ToList();
+        if (online.Count == 0) return null;
+
+        bool hasSpecificModel = !string.IsNullOrWhiteSpace(requestedModel) &&
+                                !requestedModel.Equals("default", StringComparison.OrdinalIgnoreCase);
+
+        if (hasSpecificModel)
+        {
+            var exact = online
+                .Where(w => w.Models.Any(m => m.Equals(requestedModel, StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(w => w.Hardware.HasCuda)
+                .ThenByDescending(w => w.Hardware.GpuVramGb)
+                .ThenBy(w => w.ActiveConnections)
+                .ThenBy(w => w.LatencyMs ?? 9999)
+                .FirstOrDefault();
+            return exact;
+        }
+
+        return online
+            .OrderByDescending(w => w.Models.Count > 0)
+            .ThenByDescending(w => w.Hardware.HasCuda)
+            .ThenByDescending(w => w.Hardware.GpuVramGb)
             .ThenBy(w => w.ActiveConnections)
+            .ThenBy(w => w.LatencyMs ?? 9999)
             .FirstOrDefault();
     }
 
-    // ── Remote Inference Tunnel ───────────────────────────────────────────────
+    // ── Remote Inference Tunnel (Channel-Backed, Zero-Drop, Cancel-Aware) ────
 
-    public async IAsyncEnumerable<string> StreamRemoteChatAsync(ConnectedWorker worker, string model, List<ChatMessage> messages, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+    public async IAsyncEnumerable<string> StreamRemoteChatAsync(
+        ConnectedWorker worker,
+        string model,
+        List<ChatMessage> messages,
+        [EnumeratorCancellation] CancellationToken ct = default)
     {
         var requestId = Guid.NewGuid().ToString("N");
-        var payload = JsonSerializer.Serialize(new
+        var channel = Channel.CreateUnbounded<GridStreamEvent>(new UnboundedChannelOptions
         {
-            type = "chat",
-            request_id = requestId,
-            model,
-            messages = messages.Select(m => new { role = m.Role, content = m.Content })
+            SingleReader = true,
+            SingleWriter = false
+        });
+        worker.PendingStreams[requestId] = channel;
+
+        Interlocked.Increment(ref worker.ActiveConnections);
+        Interlocked.Increment(ref worker.TotalRequestsServed);
+
+        // Propagate user Stop/Cancel to the remote GPU worker immediately
+        using var cancelReg = ct.Register(() =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await worker.SendJsonAsync(new { type = "cancel", request_id = requestId }); } catch { }
+            });
+            channel.Writer.TryComplete();
         });
 
-        var bytes = Encoding.UTF8.GetBytes(payload);
-        
-        Interlocked.Increment(ref worker.ActiveConnections);
         try
         {
-            await worker.WebSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
-
-            while (worker.WebSocket.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            await worker.SendJsonAsync(new
             {
-                var tcs = new TaskCompletionSource<string>();
-                worker.PendingRequests[requestId] = tcs;
+                type = "chat",
+                request_id = requestId,
+                model,
+                messages = messages.Select(m => new { role = m.Role, content = m.Content })
+            }, ct);
 
-                // Wait for the next token or done event from the listener loop
-                var rawResult = await tcs.Task;
-                using var doc = JsonDocument.Parse(rawResult);
-                var root = doc.RootElement;
-                var type = root.GetProperty("type").GetString();
-
-                if (type == "token")
+            await foreach (var ev in channel.Reader.ReadAllAsync(ct))
+            {
+                if (ev.Type == "token")
                 {
-                    yield return root.GetProperty("content").GetString()!;
+                    if (!string.IsNullOrEmpty(ev.Content))
+                        yield return ev.Content;
                 }
-                else if (type == "done")
+                else if (ev.Type == "done")
                 {
                     yield break;
                 }
-                else if (type == "error")
+                else if (ev.Type == "error")
                 {
-                    throw new Exception(root.GetProperty("content").GetString());
+                    throw new InvalidOperationException(string.IsNullOrEmpty(ev.Content) ? "Remote worker inference failed." : ev.Content);
                 }
             }
         }
         finally
         {
             Interlocked.Decrement(ref worker.ActiveConnections);
-            worker.PendingRequests.TryRemove(requestId, out _);
+            worker.PendingStreams.TryRemove(requestId, out _);
+            channel.Writer.TryComplete();
         }
     }
 
-    public async Task<JsonElement> ChatWithToolsRemoteAsync(ConnectedWorker worker, string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
+    public async Task<JsonElement> ChatWithToolsRemoteAsync(
+        ConnectedWorker worker,
+        string model,
+        List<ChatMessage> messages,
+        JsonElement tools,
+        CancellationToken ct = default)
     {
         var requestId = Guid.NewGuid().ToString("N");
-        var payload = JsonSerializer.Serialize(new
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        worker.PendingToolCalls[requestId] = tcs;
+
+        Interlocked.Increment(ref worker.ActiveConnections);
+        Interlocked.Increment(ref worker.TotalRequestsServed);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(180));
+        using var reg = timeoutCts.Token.Register(() =>
         {
-            type = "chat_with_tools",
-            request_id = requestId,
-            model,
-            messages = messages.Select(m => new { role = m.Role, content = m.Content }),
-            tools
+            _ = Task.Run(async () =>
+            {
+                try { await worker.SendJsonAsync(new { type = "cancel", request_id = requestId }); } catch { }
+            });
+            tcs.TrySetCanceled(timeoutCts.Token);
         });
 
-        var bytes = Encoding.UTF8.GetBytes(payload);
-        
-        Interlocked.Increment(ref worker.ActiveConnections);
         try
         {
-            await worker.WebSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
-
-            var tcs = new TaskCompletionSource<string>();
-            worker.PendingRequests[requestId] = tcs;
+            await worker.SendJsonAsync(new
+            {
+                type = "chat_with_tools",
+                request_id = requestId,
+                model,
+                messages = messages.Select(m => new { role = m.Role, content = m.Content }),
+                tools
+            }, ct);
 
             var rawResult = await tcs.Task;
             using var doc = JsonDocument.Parse(rawResult);
             var root = doc.RootElement;
-            var type = root.GetProperty("type").GetString();
+            var type = root.TryGetProperty("type", out var tEl) ? tEl.GetString() : "";
 
-            if (type == "tool_response")
-            {
-                return root.GetProperty("content").Clone();
-            }
-            else if (type == "error")
-            {
-                throw new Exception(root.GetProperty("content").GetString());
-            }
-            throw new Exception("Unexpected response type from worker");
+            if (type == "tool_response" && root.TryGetProperty("content", out var contentEl))
+                return contentEl.Clone();
+            if (type == "error")
+                throw new InvalidOperationException(root.TryGetProperty("content", out var errEl) ? errEl.GetString() : "Worker tool error");
+
+            throw new InvalidOperationException($"Unexpected response type '{type}' from grid worker.");
         }
         finally
         {
             Interlocked.Decrement(ref worker.ActiveConnections);
-            worker.PendingRequests.TryRemove(requestId, out _);
+            worker.PendingToolCalls.TryRemove(requestId, out _);
         }
     }
 }

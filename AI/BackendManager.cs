@@ -761,6 +761,9 @@ public class BackendManager
         _agy = agy;
     }
 
+    public const int GridVirtualBackendId = -3;
+    public const string GridModelPrefix = "grid:";
+
     public static bool IsAgyModel(string? modelId)
     {
         if (string.IsNullOrWhiteSpace(modelId)) return false;
@@ -768,6 +771,20 @@ public class BackendManager
             return true;
         var (bid, _) = ParseModelId(modelId);
         return bid == AgyCliSubsystem.VirtualBackendId;
+    }
+
+    public static bool TryParseGridModel(string? modelId, out string workerId, out string modelName)
+    {
+        workerId = "";
+        modelName = "";
+        if (string.IsNullOrWhiteSpace(modelId) || !modelId.StartsWith(GridModelPrefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var rest = modelId[GridModelPrefix.Length..];
+        var slash = rest.IndexOf('/');
+        if (slash <= 0 || slash >= rest.Length - 1) return false;
+        workerId = rest[..slash].Trim();
+        modelName = rest[(slash + 1)..].Trim();
+        return !string.IsNullOrEmpty(workerId) && !string.IsNullOrEmpty(modelName);
     }
 
     public void Invalidate()
@@ -861,7 +878,26 @@ public class BackendManager
             }
         }
 
-        // Prepend virtual Smart Auto-Router ("auto") whenever at least one local or AGY backend is available
+        // Append live models advertised by connected Compute Grid workers
+        foreach (var w in _grid.ActiveWorkers)
+        {
+            if (w.WebSocket.State != System.Net.WebSockets.WebSocketState.Open) continue;
+            var wModels = w.Models.Count > 0 ? w.Models : ["default"];
+            var gpuTag = w.Hardware.HasCuda
+                ? (w.Hardware.GpuVramGb > 0 ? $" · {w.Hardware.GpuVramGb:F0}GB GPU" : " · CUDA")
+                : "";
+            foreach (var wm in wModels)
+            {
+                results.Add(new ModelDescriptor(
+                    Id: $"{GridModelPrefix}{w.Id}/{wm}",
+                    Name: $"🌐 {wm} ({w.Name}{gpuTag})",
+                    BackendId: GridVirtualBackendId,
+                    BackendName: $"Compute Grid · {w.Name}",
+                    BackendType: "grid_worker"));
+            }
+        }
+
+        // Prepend virtual Smart Auto-Router ("auto") whenever at least one local, grid, or AGY backend is available
         if (results.Count > 0 || (_agy?.IsActive == true && _agy.CanServeModels))
         {
             results.Insert(0, new ModelDescriptor(
@@ -875,6 +911,87 @@ public class BackendManager
         return results;
     }
 
+    /// <summary>
+    /// Lists only locally configured AI backend models (excluding Grid workers and AGY)
+    /// so a Grid worker can advertise its real hosted models to its Master without recursion.
+    /// </summary>
+    public async Task<List<string>> ListLocalModelsForGridAsync(int perBackendTimeoutMs = 2500)
+    {
+        await EnsureLoaded();
+        if (_cache == null || _cache.Count == 0) return [];
+
+        var tasks = _cache.Select(async entry =>
+        {
+            try
+            {
+                var listTask = entry.Instance.ListModels();
+                if (await Task.WhenAny(listTask, Task.Delay(perBackendTimeoutMs)) != listTask)
+                    return new List<string>();
+                return await listTask;
+            }
+            catch { return new List<string>(); }
+        }).ToList();
+
+        var all = await Task.WhenAll(tasks);
+        return all.SelectMany(x => x)
+            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Resolves a model strictly against local configured backends (never recursing into Compute Grid).
+    /// Used by GridWorkerService when executing inference jobs sent by the Master.
+    /// </summary>
+    public async Task<(IAiBackend backend, string modelName)> ResolveLocalOnlyAsync(string modelId)
+    {
+        await EnsureLoaded();
+        if (_cache == null || _cache.Count == 0)
+            throw new InvalidOperationException("No local AI backends are configured on this worker node.");
+
+        var isDefault = string.IsNullOrWhiteSpace(modelId) ||
+                        modelId.Equals("default", StringComparison.OrdinalIgnoreCase);
+
+        if (!isDefault)
+        {
+            var (backendId, parsedName) = ParseModelId(modelId);
+            if (backendId.HasValue)
+            {
+                var byId = _cache.FirstOrDefault(e => e.Row.Id == backendId.Value);
+                if (byId != default) return (byId.Instance, parsedName);
+            }
+
+            foreach (var entry in _cache)
+            {
+                try
+                {
+                    var listTask = entry.Instance.ListModels();
+                    if (await Task.WhenAny(listTask, Task.Delay(2500)) != listTask) continue;
+                    var models = await listTask;
+                    var exact = models.FirstOrDefault(m => m.Equals(parsedName, StringComparison.OrdinalIgnoreCase));
+                    if (exact != null) return (entry.Instance, exact);
+                }
+                catch { }
+            }
+            return (_cache[0].Instance, parsedName);
+        }
+
+        // Pick first model advertised by the first responsive local backend
+        foreach (var entry in _cache)
+        {
+            try
+            {
+                var listTask = entry.Instance.ListModels();
+                if (await Task.WhenAny(listTask, Task.Delay(2500)) != listTask) continue;
+                var models = await listTask;
+                if (models.Count > 0) return (entry.Instance, models[0]);
+            }
+            catch { }
+        }
+
+        return (_cache[0].Instance, "default");
+    }
+
     public async Task<(IAiBackend backend, string modelName)> Resolve(string modelId)
     {
         if (IsAgyModel(modelId))
@@ -885,12 +1002,22 @@ public class BackendManager
             return (_agy.Backend, AgyCliSubsystem.StripPrefix(modelId));
         }
 
+        // Direct Compute Grid target: grid:<workerId>/<modelName>
+        if (TryParseGridModel(modelId, out var targetWorkerId, out var gridModelName))
+        {
+            var targetWorker = _grid.GetWorkerById(targetWorkerId) ?? _grid.GetOptimalWorker(gridModelName);
+            if (targetWorker == null)
+                throw new InvalidOperationException($"Compute Grid worker for '{modelId}' is offline.");
+            Console.WriteLine($"[grid-router] Routing '{gridModelName}' to Compute Grid worker '{targetWorker.Name}'.");
+            return (new GridWorkerBackend(_grid, targetWorker), gridModelName);
+        }
+
         if (string.IsNullOrEmpty(modelId) || modelId.Equals("default", StringComparison.OrdinalIgnoreCase))
         {
             var optimalWorker = _grid.GetOptimalWorker();
             if (optimalWorker != null)
             {
-                Console.WriteLine($"[grid-router] Offloading inference request to worker node '{optimalWorker.Name}' ({optimalWorker.Id[..4]}).");
+                Console.WriteLine($"[grid-router] Offloading default inference request to worker node '{optimalWorker.Name}' ({optimalWorker.Id[..Math.Min(4, optimalWorker.Id.Length)]}).");
                 return (new GridWorkerBackend(_grid, optimalWorker), "default");
             }
         }
@@ -904,7 +1031,7 @@ public class BackendManager
             if (entry != default) return (entry.Instance, modelName);
         }
 
-        // Dynamically find if any backend explicitly supports/advertises this modelName (parallel with timeout)
+        // Dynamically find if any local backend explicitly supports/advertises this modelName (parallel with timeout)
         if (!string.IsNullOrEmpty(modelId) && _cache!.Count > 0)
         {
             var probeTasks = _cache!.Select(async entry =>
@@ -926,6 +1053,14 @@ public class BackendManager
             var hit = matches.FirstOrDefault(m => m.Item1 != null);
             if (hit.Item1 != null)
                 return (hit.Item1, hit.Item2!);
+        }
+
+        // If no local backend hosts this exact model, check if a Compute Grid worker advertises it
+        var gridMatch = _grid.GetOptimalWorker(modelName);
+        if (gridMatch != null)
+        {
+            Console.WriteLine($"[grid-router] Matched '{modelName}' on Compute Grid worker '{gridMatch.Name}'.");
+            return (new GridWorkerBackend(_grid, gridMatch), modelName);
         }
 
         // Fallback: first available configured backend

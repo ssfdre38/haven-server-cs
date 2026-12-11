@@ -897,57 +897,122 @@ select.form-input{cursor:pointer}
       <!-- Compute Grid -->
       <div class="tab-content" id="grid">
         <p class="txt-muted" style="font-size:12px;margin-bottom:16px">
-          Manage your compute cluster. Link multiple <code>haven-server-cs</code> instances together over your private mesh VPN (NetBird, Tailscale, ZeroTier, or WireGuard) to spread LLM inference workload.
+          Link multiple <code>haven-server-cs</code> instances together over your private mesh VPN (NetBird, Tailscale, ZeroTier, or WireGuard). Connected workers advertise their live LLM models and GPU hardware over a multiplexed WebSocket tunnel — no open ports needed on worker machines.
         </p>
 
         <!-- Segmented Role Selector -->
-        <div style="display:flex;gap:8px;margin-bottom:20px;border-bottom:1px solid var(--border);padding-bottom:12px;">
-          <button class="btn btn-sm btn-primary" id="grid-role-master-btn" onclick="setGridUIRole('master')">Coordinator Mode (Master)</button>
-          <button class="btn btn-sm" id="grid-role-worker-btn" onclick="setGridUIRole('worker')">Worker Node Mode</button>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:16px;border-bottom:1px solid var(--border);padding-bottom:12px;flex-wrap:wrap;">
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-sm btn-primary" id="grid-role-master-btn" onclick="setGridUIRole('master')">Coordinator Mode (Master)</button>
+            <button class="btn btn-sm" id="grid-role-worker-btn" onclick="setGridUIRole('worker')">Worker Node Mode</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="grid-local-role-badge" class="badge badge-muted">Coordinator</span>
+            <button class="btn btn-sm" onclick="loadGridNodes()">↻ Refresh</button>
+          </div>
         </div>
 
         <!-- Master Node Configuration (My Compute Grid) -->
-        <div class="card" id="grid-master-card" style="margin-bottom:16px">
-          <div class="card-title">My Compute Grid <button class="btn btn-sm btn-primary" onclick="addGridWorker()">+ Add Worker Node</button></div>
-          <div style="margin-top:12px; overflow-x:auto;">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Node Name</th>
-                  <th>Status</th>
-                  <th>Hardware Details</th>
-                  <th>Connections</th>
-                  <th>Last Seen</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="grid-nodes-list">
-                <tr><td colspan="6" class="txt-center txt-muted">Loading grid nodes...</td></tr>
-              </tbody>
-            </table>
+        <div id="grid-master-card">
+          <!-- Cluster Summary KPIs -->
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px;">
+            <div class="card" style="padding:12px 14px;">
+              <div class="txt-muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.04em;">Online Workers</div>
+              <div id="grid-kpi-online" class="mono" style="font-size:20px;font-weight:600;color:var(--accent);margin-top:2px;">0 / 0</div>
+            </div>
+            <div class="card" style="padding:12px 14px;">
+              <div class="txt-muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.04em;">Cluster CPU / RAM</div>
+              <div id="grid-kpi-cpu" class="mono" style="font-size:16px;font-weight:600;margin-top:4px;">0C · 0 GB</div>
+            </div>
+            <div class="card" style="padding:12px 14px;">
+              <div class="txt-muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.04em;">GPU / VRAM</div>
+              <div id="grid-kpi-gpu" class="mono" style="font-size:16px;font-weight:600;margin-top:4px;">0 GPUs</div>
+            </div>
+            <div class="card" style="padding:12px 14px;">
+              <div class="txt-muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.04em;">Grid Models · Jobs</div>
+              <div id="grid-kpi-models" class="mono" style="font-size:16px;font-weight:600;margin-top:4px;">0 models · 0 active</div>
+            </div>
+          </div>
+
+          <!-- Inline Mesh-Aware Pairing Drawer -->
+          <div id="grid-pairing-box" class="card" style="display:none;margin-bottom:14px;border:1px solid var(--accent-glow);background:var(--accent-dim);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <strong style="font-size:13px;color:var(--accent);">🔑 One-Time Worker Pairing Token (valid 15 min)</strong>
+              <button class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="document.getElementById('grid-pairing-box').style.display='none'">✕</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <span class="mono" id="grid-pair-token" style="font-size:18px;font-weight:700;letter-spacing:.12em;padding:4px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;">--------</span>
+              <button class="btn btn-sm" onclick="copyGridText('grid-pair-token','Pairing token')">Copy Token</button>
+              <span class="txt-muted" style="font-size:11.5px;">Master URL: <code class="mono" id="grid-pair-master-url">—</code></span>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:5px;">Run on the worker machine (or paste the Master URL + Token into its Admin → Compute Grid → Worker Mode tab):</div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <code id="grid-pair-cli" class="mono" style="flex:1;font-size:11.5px;padding:7px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;overflow-x:auto;white-space:nowrap;">—</code>
+              <button class="btn btn-sm btn-primary" onclick="copyGridText('grid-pair-cli','CLI command')">Copy Command</button>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:16px">
+            <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;">
+              <span>My Compute Grid</span>
+              <button class="btn btn-sm btn-primary" onclick="addGridWorker()">+ Add Worker Node</button>
+            </div>
+            <div style="margin-top:12px; overflow-x:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Node</th>
+                    <th>Status</th>
+                    <th>Hardware</th>
+                    <th>Models</th>
+                    <th>Load / RTT</th>
+                    <th>Last Seen</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="grid-nodes-list">
+                  <tr><td colspan="7" class="txt-center txt-muted">Loading grid nodes...</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
 
         <!-- Join Grid (Worker Mode Configuration) -->
         <div class="card" id="grid-worker-card" style="display:none;">
-          <div class="card-title">Worker Mode Configuration</div>
+          <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;">
+            <span>Worker Mode Configuration</span>
+            <span id="grid-worker-state-badge" class="badge badge-muted">Inactive</span>
+          </div>
           <p class="txt-muted" style="font-size:12px;margin-bottom:12px">
-            Turn this server into a stateless compute worker that connects to a Master.
+            Connect this machine live as a Compute Grid worker for a Master coordinator (no restart required). Local models are automatically advertised to the Master.
           </p>
+
+          <div id="grid-worker-live-panel" style="display:none;margin-bottom:14px;padding:10px 12px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;">
+            <table class="kv-table" style="margin-bottom:10px;">
+              <tr><td>Master Coordinator</td><td id="gw-master-url" class="mono">—</td></tr>
+              <tr><td>Worker Identity</td><td id="gw-identity" class="mono txt-muted">—</td></tr>
+              <tr><td>Advertised Models</td><td id="gw-models" class="mono txt-muted">—</td></tr>
+              <tr><td>Jobs</td><td id="gw-jobs" class="mono txt-muted">0 active · 0 total</td></tr>
+              <tr id="gw-err-row" style="display:none;"><td>Last Error</td><td id="gw-last-error" style="color:var(--error);font-size:12px;">—</td></tr>
+            </table>
+            <button class="btn btn-sm btn-danger" onclick="leaveGrid()">Disconnect &amp; Return to Coordinator Mode</button>
+          </div>
+
           <div class="form-group">
             <label class="form-label">Master Server URL</label>
-            <input type="text" id="join-master-url" class="form-control" placeholder="e.g. http://100.64.0.1:18799">
+            <input type="text" id="join-master-url" class="form-input" placeholder="e.g. http://ns1003135.mesh.barrer.net:18799 or http://100.95.198.162:18799">
           </div>
           <div class="form-group" style="margin-top:12px">
             <label class="form-label">Pairing Token</label>
-            <input type="text" id="join-pairing-token" class="form-control" placeholder="8-character token generated by the Master">
+            <input type="text" id="join-pairing-token" class="form-input mono" placeholder="8-character token generated by the Master">
           </div>
           <div class="form-group" style="margin-top:12px">
             <label class="form-label">Worker Name</label>
-            <input type="text" id="join-worker-name" class="form-control" placeholder="e.g. Home-GPU-Rig">
+            <input type="text" id="join-worker-name" class="form-input" placeholder="e.g. Home-GPU-Rig">
           </div>
-          <div style="margin-top:16px">
-            <button class="btn btn-primary" onclick="joinGrid()">Join Grid</button>
+          <div style="margin-top:16px;display:flex;gap:10px;">
+            <button class="btn btn-primary" onclick="joinGrid()">⚡ Join Grid (Live)</button>
           </div>
         </div>
       </div>
@@ -4361,6 +4426,59 @@ function copyPairingCode() {
   toast('Pairing code copied to clipboard!');
 }
 
+function fmtRelativeTime(iso) {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return iso;
+  const secs = Math.max(0, Math.round((Date.now() - dt.getTime()) / 1000));
+  if (secs < 10) return 'just now';
+  if (secs < 60) return `${secs}s ago`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+  return dt.toLocaleString();
+}
+
+function renderGridWorkerStatus(ws) {
+  if (!ws) return;
+  const roleBadge = document.getElementById('grid-local-role-badge');
+  const stateBadge = document.getElementById('grid-worker-state-badge');
+  const livePanel = document.getElementById('grid-worker-live-panel');
+
+  if (roleBadge) {
+    if (ws.enabled) {
+      roleBadge.textContent = ws.connected ? `Worker · Connected` : `Worker · ${ws.state || 'Connecting'}`;
+      roleBadge.className = ws.connected ? 'badge badge-success' : 'badge badge-warn';
+    } else {
+      roleBadge.textContent = 'Coordinator Mode';
+      roleBadge.className = 'badge badge-accent';
+    }
+  }
+
+  if (stateBadge) {
+    stateBadge.textContent = ws.enabled ? (ws.connected ? 'Connected' : (ws.state || 'Connecting')) : 'Coordinator (Inactive)';
+    stateBadge.className = ws.connected ? 'badge badge-success' : (ws.enabled ? 'badge badge-warn' : 'badge badge-muted');
+  }
+
+  if (livePanel) {
+    if (ws.enabled) {
+      livePanel.style.display = 'block';
+      document.getElementById('gw-master-url').textContent = ws.master_url || '—';
+      document.getElementById('gw-identity').textContent = `${ws.worker_name || '—'}${ws.worker_id ? ` (${ws.worker_id.slice(0, 8)})` : ''}`;
+      const models = Array.isArray(ws.advertised_models) ? ws.advertised_models : [];
+      document.getElementById('gw-models').textContent = models.length > 0 ? models.join(', ') : 'No local LLM models detected';
+      document.getElementById('gw-jobs').textContent = `${ws.active_jobs || 0} active · ${ws.total_jobs_served || 0} served`;
+      const errRow = document.getElementById('gw-err-row');
+      if (ws.last_error) {
+        document.getElementById('gw-last-error').textContent = ws.last_error;
+        errRow.style.display = '';
+      } else {
+        errRow.style.display = 'none';
+      }
+    } else {
+      livePanel.style.display = 'none';
+    }
+  }
+}
+
 async function loadGridNodes() {
   const list = document.getElementById('grid-nodes-list');
   try {
@@ -4368,28 +4486,74 @@ async function loadGridNodes() {
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     const nodes = data.nodes || [];
+    const sum = data.cluster_summary || {};
+
+    document.getElementById('grid-kpi-online').textContent = `${sum.online_count ?? data.online_count ?? 0} / ${sum.registered_count ?? nodes.length}`;
+    document.getElementById('grid-kpi-cpu').textContent = `${sum.total_cpu_cores ?? 0}C · ${(sum.total_ram_gb ?? 0).toFixed(1)} GB`;
+    document.getElementById('grid-kpi-gpu').textContent = sum.gpu_nodes > 0
+      ? `${sum.gpu_nodes} GPU${sum.gpu_nodes === 1 ? '' : 's'}${sum.total_vram_gb > 0 ? ` · ${sum.total_vram_gb.toFixed(1)} GB` : ''}`
+      : 'CPU Only';
+    document.getElementById('grid-kpi-models').textContent = `${sum.total_models ?? 0} models · ${sum.active_jobs ?? 0} active`;
+
+    renderGridWorkerStatus(data.worker_status);
+
     if (!nodes.length) {
-      list.innerHTML = '<tr><td colspan="6" class="txt-center txt-muted">No worker nodes registered. Click "+ Add Worker Node" above to link one.</td></tr>';
+      list.innerHTML = '<tr><td colspan="7" class="txt-center txt-muted">No worker nodes registered. Click "+ Add Worker Node" above to link a machine over your Mesh VPN.</td></tr>';
       return;
     }
-    list.innerHTML = nodes.map(n => `
+
+    list.innerHTML = nodes.map(n => {
+      const isOnline = n.status === 'online';
+      const hw = n.hardware;
+      let hwHtml = '<span class="txt-muted">Offline</span>';
+      if (isOnline && hw) {
+        const cores = hw.cpu_cores ?? 0;
+        const ram = typeof hw.total_ram_gb === 'number' ? hw.total_ram_gb.toFixed(1) : '0.0';
+        const gpuPill = hw.has_cuda
+          ? `<span class="badge badge-success" style="font-size:10px;margin-left:4px;">${escHtml(hw.gpu_name || 'CUDA')}${hw.gpu_vram_gb > 0 ? ` ${hw.gpu_vram_gb}GB` : ''}</span>`
+          : '<span class="badge badge-muted" style="font-size:10px;margin-left:4px;">CPU</span>';
+        const diffPill = n.diffusion_online ? '<span class="badge badge-accent" style="font-size:10px;margin-left:4px;">Diffusion</span>' : '';
+        hwHtml = `<span>${cores}C · ${ram} GB</span>${gpuPill}${diffPill}`;
+      }
+
+      const models = Array.isArray(n.models) ? n.models : [];
+      let modelsHtml = '<span class="txt-muted">—</span>';
+      if (isOnline && models.length > 0) {
+        const shown = models.slice(0, 2).map(m => `<span class="badge badge-muted" style="font-size:10px;">${escHtml(m)}</span>`).join(' ');
+        const extra = models.length > 2 ? ` <span class="txt-muted" style="font-size:10.5px;" title="${escHtml(models.join(', '))}">+${models.length - 2}</span>` : '';
+        modelsHtml = `<div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">${shown}${extra}</div>`;
+      } else if (isOnline) {
+        modelsHtml = '<span class="txt-muted" style="font-size:11px;">default</span>';
+      }
+
+      const rtt = typeof n.latency_ms === 'number' ? ` · ${n.latency_ms} ms` : '';
+      const loadHtml = isOnline
+        ? `<span class="mono" style="font-size:11.5px;">${n.active_connections ?? 0} active · ${n.total_requests_served ?? 0} req${rtt}</span>`
+        : '<span class="txt-muted">—</span>';
+
+      const subMeta = [n.remote_ip, n.version ? `v${n.version}` : ''].filter(Boolean).join(' · ');
+
+      return `
       <tr>
-        <td style="font-weight:600;">${n.name}</td>
         <td>
-          <span class="badge ${n.status === 'online' ? 'badge-success' : 'badge-muted'}">${n.status === 'online' ? 'Online' : 'Offline'}</span>
+          <div style="font-weight:600;">${escHtml(n.name)}</div>
+          ${subMeta ? `<div class="mono txt-muted" style="font-size:10.5px;">${escHtml(subMeta)}</div>` : ''}
         </td>
-        <td class="mono" style="font-size:12px;">
-          ${n.hardware ? `${n.hardware.CpuCores} Cores, ${n.hardware.TotalRamGb.toFixed(1)} GB RAM, GPU: ${n.hardware.HasCuda ? 'CUDA' : 'None'}` : 'N/A'}
+        <td>
+          <span class="badge ${isOnline ? 'badge-success' : 'badge-muted'}">${isOnline ? 'Online' : 'Offline'}</span>
         </td>
-        <td>${n.active_connections ?? 0} active</td>
-        <td>${n.created_at ?? 'N/A'}</td>
-        <td class="actions">
-          <button class="btn btn-sm btn-danger" onclick="deleteGridNode('${n.id}')">Remove</button>
+        <td class="mono" style="font-size:11.5px;">${hwHtml}</td>
+        <td>${modelsHtml}</td>
+        <td>${loadHtml}</td>
+        <td class="mono txt-muted" style="font-size:11px;">${isOnline ? fmtRelativeTime(n.last_heartbeat) : escHtml(n.created_at || '—')}</td>
+        <td class="actions" style="display:flex;gap:5px;">
+          ${isOnline ? `<button class="btn btn-sm" onclick="pingGridNode('${escHtml(n.id)}','${escHtml(n.name)}')">Ping</button>` : ''}
+          <button class="btn btn-sm btn-danger" onclick="deleteGridNode('${escHtml(n.id)}')">Remove</button>
         </td>
-      </tr>
-    `).join('');
+      </tr>`;
+    }).join('');
   } catch (err) {
-    list.innerHTML = `<tr><td colspan="6" class="txt-center txt-error">Failed to load: ${err.message}</td></tr>`;
+    list.innerHTML = `<tr><td colspan="7" class="txt-center txt-error">Failed to load: ${escHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -4398,26 +4562,53 @@ async function addGridWorker() {
     const res = await fetch('/api/admin/grid/nodes/add', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    
-    const masterUrl = window.location.origin;
-    const command = `haven-server-cs --worker --master ${masterUrl} --token ${data.token}`;
-    
-    alert(`Pairing Token Generated!\n\nToken: ${data.token}\n\nTo link a worker node, run this command on the worker machine:\n\n${command}\n\n(Or paste the token into the 'Worker Mode' form below on that machine's admin panel).`);
+
+    const masterUrl = data.master_url || window.location.origin;
+    const command = data.cli_command || `haven-server-cs --worker --master ${masterUrl} --token ${data.token}`;
+
+    document.getElementById('grid-pair-token').textContent = data.token;
+    document.getElementById('grid-pair-master-url').textContent = masterUrl;
+    document.getElementById('grid-pair-cli').textContent = command;
+    document.getElementById('grid-pairing-box').style.display = 'block';
+    toast(`Pairing token ${data.token} generated (valid 15 min).`);
     loadGridNodes();
   } catch (err) {
-    alert(`Failed to generate pairing token: ${err.message}`);
+    toast(`Failed to generate pairing token: ${err.message}`, 'error');
+  }
+}
+
+function copyGridText(elId, label) {
+  const txt = document.getElementById(elId)?.textContent?.trim();
+  if (txt && txt !== '—') {
+    navigator.clipboard.writeText(txt);
+    toast(`${label} copied to clipboard!`);
+  }
+}
+
+async function pingGridNode(id, name) {
+  try {
+    const res = await fetch(`/api/admin/grid/nodes/${encodeURIComponent(id)}/ping`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Ping failed');
+    toast(`${name} pong: ${data.latency_ms} ms`);
+    loadGridNodes();
+  } catch (err) {
+    toast(`Ping failed: ${err.message}`, 'error');
   }
 }
 
 async function deleteGridNode(id) {
-  if (!confirm("Are you sure you want to remove this worker node? It will be disconnected immediately.")) return;
+  if (!confirm("Remove this worker node? Its active WebSocket tunnel will be disconnected immediately.")) return;
   try {
-    const res = await fetch(`/api/admin/grid/nodes/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch(`/api/admin/grid/nodes/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(await res.text());
-    toast('Worker node removed');
+    toast('Worker node disconnected and removed.');
     loadGridNodes();
   } catch (err) {
-    alert(`Failed to remove worker node: ${err.message}`);
+    toast(`Failed to remove worker node: ${err.message}`, 'error');
   }
 }
 
@@ -4427,7 +4618,7 @@ async function joinGrid() {
   const name = document.getElementById('join-worker-name').value.trim();
 
   if (!masterUrl || !pairingToken) {
-    alert("Master Server URL and Pairing Token are required.");
+    toast("Master Server URL and Pairing Token are required.", 'error');
     return;
   }
 
@@ -4440,11 +4631,30 @@ async function joinGrid() {
       },
       body: JSON.stringify({ master_url: masterUrl, pairing_token: pairingToken, name })
     });
-    if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    alert(data.note || "Successfully configured in Worker Mode! Restart the server to connect.");
+    if (!res.ok) throw new Error(data.error || 'Failed to join grid');
+    toast(data.note || "Connected to Compute Grid!");
+    if (data.worker_status) renderGridWorkerStatus(data.worker_status);
+    setTimeout(loadGridNodes, 1500);
   } catch (err) {
-    alert(`Failed to join grid: ${err.message}`);
+    toast(`Failed to join grid: ${err.message}`, 'error');
+  }
+}
+
+async function leaveGrid() {
+  if (!confirm("Disconnect from the Master coordinator and switch back to Coordinator Mode?")) return;
+  try {
+    const res = await fetch('/api/admin/grid/leave', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to leave grid');
+    toast(data.note || "Returned to Coordinator Mode.");
+    if (data.worker_status) renderGridWorkerStatus(data.worker_status);
+    loadGridNodes();
+  } catch (err) {
+    toast(`Failed to leave grid: ${err.message}`, 'error');
   }
 }
 
