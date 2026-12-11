@@ -129,13 +129,14 @@ public class ChatHandler
                     if (root.TryGetProperty("content", out var c)) userMessage = c.GetString()?.Trim() ?? "";
                     else if (root.TryGetProperty("message", out var mg)) userMessage = mg.GetString()?.Trim() ?? "";
                     var modelId = (root.TryGetProperty("model", out var m) ? m.GetString() : null) ?? _config["DefaultModel"] ?? "";
+                    var effort = root.TryGetProperty("effort", out var ef) && ef.ValueKind == JsonValueKind.String ? ef.GetString()?.Trim() : null;
 
                     // Gate: agent_mode
                     var agentMode = root.TryGetProperty("agent_mode", out var am) && am.GetBoolean();
                     if (agentMode && !HasPerm(AshServer.Auth.Permissions.AgentMode))
                     {
                         agentMode = false;
-                        await SendJson(ws, new { type = "warning", content = "Agent mode is not available for your account." }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "warning", content = "Agent mode is not available for your account." }, cts.Token);
                     }
 
                     // Images: base64 strings for vision models
@@ -177,7 +178,7 @@ public class ChatHandler
                     {
                         conversationId = await _db.CreateConversation(userId);
                         _convCache.Set(conversationId, new List<ChatMessage>(), CacheTtl);
-                        await SendJson(ws, new { type = "conversation_id", content = conversationId }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "conversation_id", content = conversationId }, cts.Token);
                     }
 
                     try
@@ -190,7 +191,7 @@ public class ChatHandler
                         conversationId = await _db.CreateConversation(userId);
                         _convCache.Remove(conversationId);
                         _convCache.Set(conversationId, new List<ChatMessage>(), CacheTtl);
-                        await SendJson(ws, new { type = "conversation_id", content = conversationId }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "conversation_id", content = conversationId }, cts.Token);
                         await _db.AddMessage(conversationId, "user", userMessage);
                     }
 
@@ -206,7 +207,7 @@ public class ChatHandler
                             history.RemoveRange(0, history.Count - MaxHistoryMessages);
                     }
 
-                    await SendJson(ws, new { type = "typing", content = true }, cts.Token);
+                    await SendJsonLocked(ws, sendLock, new { type = "typing", content = true }, cts.Token);
 
                     var systemPrompt = _personality.GetSystemPrompt(username);
                     var messages = new List<ChatMessage> { new("system", systemPrompt) };
@@ -228,7 +229,7 @@ public class ChatHandler
                                 throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
 
                             int agyToolIter = 0;
-                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, messages, cts.Token).WithCancellation(cts.Token))
+                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, messages, effort, cts.Token).WithCancellation(cts.Token))
                             {
                                 if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                                 {
@@ -259,19 +260,19 @@ public class ChatHandler
                                 {
                                     case "stream_token":
                                         responseText += evt.Content ?? "";
-                                        await SendJson(ws, new { type = "token", content = evt.Content }, cts.Token);
+                                        await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Content }, cts.Token);
                                         break;
                                     case "tool_call":
-                                        await SendJson(ws, new { type = "agent_tool_call", tool = evt.ToolName, args = evt.ToolArgs, iteration = evt.Iteration }, cts.Token);
+                                        await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = evt.ToolName, args = evt.ToolArgs, iteration = evt.Iteration }, cts.Token);
                                         break;
                                     case "tool_result":
-                                        await SendJson(ws, new { type = "agent_tool_result", tool = evt.ToolName, result = evt.ToolResult, iteration = evt.Iteration }, cts.Token);
+                                        await SendJsonLocked(ws, sendLock, new { type = "agent_tool_result", tool = evt.ToolName, result = evt.ToolResult, iteration = evt.Iteration }, cts.Token);
                                         break;
                                     case "final":
                                         // responseText already accumulated from stream_token events
                                         break;
                                     case "error":
-                                        await SendJson(ws, new { type = "error", content = evt.Content }, cts.Token);
+                                        await SendJsonLocked(ws, sendLock, new { type = "error", content = evt.Content }, cts.Token);
                                         break;
                                 }
                             }
@@ -281,12 +282,12 @@ public class ChatHandler
                             await foreach (var token in _backends.StreamChat(modelId, messages).WithCancellation(cts.Token))
                             {
                                 responseText += token;
-                                await SendJson(ws, new { type = "token", content = token }, cts.Token);
+                                await SendJsonLocked(ws, sendLock, new { type = "token", content = token }, cts.Token);
                             }
                         }
 
-                        await SendJson(ws, new { type = "typing", content = false }, cts.Token);
-                        await SendJson(ws, new { type = "done" }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "typing", content = false }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "done" }, cts.Token);
 
                         if (!string.IsNullOrEmpty(responseText))
                         {
@@ -299,14 +300,14 @@ public class ChatHandler
                     {
                         // Configuration errors (e.g. no backend configured) — surface the message directly.
                         _log.LogWarning("[chat] Configuration error for user {User}: {Message}", username, ex.Message);
-                        await SendJson(ws, new { type = "error", content = ex.Message }, cts.Token);
-                        await SendJson(ws, new { type = "typing", content = false }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "error", content = ex.Message }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "typing", content = false }, cts.Token);
                     }
                     catch (Exception ex)
                     {
                         _log.LogError(ex, "[chat] Error processing message for user {User}", username);
-                        await SendJson(ws, new { type = "error", content = "An error occurred while processing your message." }, cts.Token);
-                        await SendJson(ws, new { type = "typing", content = false }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "error", content = "An error occurred while processing your message." }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "typing", content = false }, cts.Token);
                     }
                 }
             }

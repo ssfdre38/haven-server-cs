@@ -356,6 +356,9 @@
           <option value="">Loading models…</option>
         </select>
       </div>
+      <div class="model-select-wrap" id="effort-select-wrap" style="display:none;margin-top:6px;">
+        <select class="model-select" id="effort-select" onchange="onEffortChange()" title="Thinking / Reasoning Effort"></select>
+      </div>
       <button class="new-chat-btn" onclick="newConversation()">
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 1v12M1 7h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         New conversation
@@ -873,24 +876,32 @@ function onAgentModeChange() {
 }
 
 // ── Models ─────────────────────────────────────────────────────────────────
+let modelMetaMap = {};
+let selectedEffort = localStorage.getItem('haven_thinking_effort') || 'high';
+
 async function loadModels() {
   const sel = document.getElementById('model-select');
+  const prevSelected = selectedModel || sel.value || '';
   try {
     const res = await fetch('/api/models', { headers: { Authorization: 'Bearer ' + token } });
     if (!res.ok) throw new Error();
     const data = await res.json();
     const models = Array.isArray(data) ? data : (data.models || []);
     sel.innerHTML = '';
+    modelMetaMap = {};
     const noModelsBanner = document.getElementById('no-models-banner');
     if (!models.length) {
       sel.innerHTML = '<option value="">No models — Open 📦 Model Hub</option>';
       if (noModelsBanner) noModelsBanner.style.display = '';
+      updateEffortPicker();
       return;
     }
     if (noModelsBanner) noModelsBanner.style.display = 'none';
     // Group by backend name
     const groups = {};
     models.forEach(m => {
+      const id = m.id || m.name || m;
+      modelMetaMap[id] = m;
       const backendName = m.backend_name || 'Models';
       if (!groups[backendName]) groups[backendName] = [];
       groups[backendName].push(m);
@@ -917,23 +928,66 @@ async function loadModels() {
         sel.appendChild(grp);
       });
     }
+    if (prevSelected && [...sel.options].some(o => o.value === prevSelected)) {
+      sel.value = prevSelected;
+    }
     selectedModel = sel.value;
+    updateEffortPicker();
     updateModelLabel();
   } catch {
     sel.innerHTML = '<option value="">Failed to load models</option>';
   }
 }
 
+function updateEffortPicker() {
+  const wrap = document.getElementById('effort-select-wrap');
+  const effSel = document.getElementById('effort-select');
+  if (!wrap || !effSel) return;
+  const meta = modelMetaMap[selectedModel];
+  const efforts = Array.isArray(meta?.efforts) ? meta.efforts : [];
+  if (!efforts.length) {
+    wrap.style.display = 'none';
+    return;
+  }
+  const labels = { none: 'None', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max' };
+  effSel.innerHTML = '';
+  efforts.forEach(e => {
+    const opt = document.createElement('option');
+    opt.value = e;
+    opt.textContent = '🧠 Thinking: ' + (labels[e] || e);
+    effSel.appendChild(opt);
+  });
+  if (efforts.includes(selectedEffort)) {
+    effSel.value = selectedEffort;
+  } else {
+    selectedEffort = efforts.includes('high') ? 'high' : (efforts.includes('medium') ? 'medium' : efforts[0]);
+    effSel.value = selectedEffort;
+  }
+  wrap.style.display = '';
+}
+
+function onEffortChange() {
+  selectedEffort = document.getElementById('effort-select').value;
+  localStorage.setItem('haven_thinking_effort', selectedEffort);
+  updateModelLabel();
+}
+
 function onModelChange() {
   selectedModel = document.getElementById('model-select').value;
+  updateEffortPicker();
   updateModelLabel();
 }
 
 function updateModelLabel() {
   const sel = document.getElementById('model-select');
   const opt = sel.options[sel.selectedIndex];
-  const label = opt ? (opt.textContent || selectedModel) : (selectedModel || 'No model selected');
-  document.getElementById('chat-model-label').textContent = label;
+  const baseLabel = opt ? (opt.textContent || selectedModel) : (selectedModel || 'No model selected');
+  const meta = modelMetaMap[selectedModel];
+  const hasEfforts = Array.isArray(meta?.efforts) && meta.efforts.length > 0;
+  const labels = { none: 'None', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max' };
+  document.getElementById('chat-model-label').textContent = hasEfforts
+    ? `${baseLabel} · 🧠 ${labels[selectedEffort] || selectedEffort}`
+    : baseLabel;
 }
 
 // ── Conversations ──────────────────────────────────────────────────────────
@@ -1128,6 +1182,10 @@ function sendMessage() {
   const fullContent = fileContext ? (text + fileContext) : text;
   const agentMode = document.getElementById('agent-mode-toggle')?.checked || false;
   const payload = { content: fullContent, model: selectedModel, conversation_id: activeConvId, agent_mode: agentMode };
+  const activeMeta = modelMetaMap[selectedModel];
+  if (Array.isArray(activeMeta?.efforts) && activeMeta.efforts.length > 0 && selectedEffort) {
+    payload.effort = selectedEffort;
+  }
   if (imageBase64List.length > 0) payload.images = imageBase64List;
   ws.send(JSON.stringify(payload));
 }

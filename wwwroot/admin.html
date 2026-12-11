@@ -1620,7 +1620,7 @@ async function loadHavenStackStatus() {
     const agy = st.agy || {};
     setBadge('stack-agy-badge', !!agy.active, agy.active ? 'ACTIVE' : (agy.detected ? 'PAUSED' : 'DORMANT'));
     document.getElementById('stack-agy-detail').textContent = agy.detected
-      ? `${agy.model_count ?? 0} model(s) · mode=${agy.permission_mode || 'sandbox'} · ${agy.active_workers ?? 0} warm worker(s)`
+      ? `${agy.model_count ?? 0} model(s) (${agy.raw_model_count ?? agy.model_count ?? 0} variants) · mode=${agy.permission_mode || 'sandbox'} · ${agy.active_workers ?? 0} warm worker(s)`
       : 'Not detected (install agy CLI to auto-activate)';
 
     const nd = document.getElementById('agy-not-detected');

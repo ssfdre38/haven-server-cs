@@ -10,11 +10,12 @@ namespace AshServer.AI;
 // ── Model descriptor ──────────────────────────────────────────────────────────
 
 public record ModelDescriptor(
-    string Id,          // "{backendId}:{modelName}"
+    string Id,          // "{backendId}:{modelName}" or "agy:{baseModel}"
     string Name,
     int BackendId,
     string BackendName,
-    string BackendType
+    string BackendType,
+    List<string>? Efforts = null
 );
 
 // ── Backend interface ─────────────────────────────────────────────────────────
@@ -840,17 +841,18 @@ public class BackendManager
             results.AddRange(perBackend.SelectMany(x => x));
         }
 
-        // Append auto-detected Antigravity CLI (agy) subsystem models when active
+        // Append auto-detected Antigravity CLI (agy) grouped base models with effort levels
         if (_agy?.IsActive == true)
         {
-            foreach (var m in _agy.GetModelsSnapshot())
+            foreach (var g in _agy.GetModelGroupsSnapshot())
             {
                 results.Add(new ModelDescriptor(
-                    Id: AgyCliSubsystem.ModelPrefix + m.Id,
-                    Name: $"⚡ {m.Label}",
+                    Id: AgyCliSubsystem.ModelPrefix + g.Id,
+                    Name: $"⚡ {g.Label}",
                     BackendId: AgyCliSubsystem.VirtualBackendId,
                     BackendName: "Antigravity CLI (AGY)",
-                    BackendType: "agy_cli"));
+                    BackendType: "agy_cli",
+                    Efforts: g.Efforts.Count > 0 ? g.Efforts : null));
             }
         }
 
