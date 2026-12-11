@@ -18,6 +18,9 @@ public static class Permissions
     /// <summary>Can set a custom system prompt.</summary>
     public const string SystemPrompt  = "system_prompt";
 
+    /// <summary>Can invoke the Antigravity CLI (agy) subsystem models when detected.</summary>
+    public const string AgyAccess     = "agy_access";
+
     // ── Administration ─────────────────────────────────────────────────────
     /// <summary>Can manage users (create, delete, assign roles).</summary>
     public const string ManageUsers    = "manage_users";
@@ -28,7 +31,7 @@ public static class Permissions
 
     public static readonly string[] All =
     [
-        ApiAccess, AgentMode, FileUpload, HistoryExport, SystemPrompt,
+        ApiAccess, AgentMode, FileUpload, HistoryExport, SystemPrompt, AgyAccess,
         ManageUsers, ManageBackends, ManagePlugins
     ];
 
@@ -39,6 +42,7 @@ public static class Permissions
         [FileUpload]     = "File Upload",
         [HistoryExport]  = "Export Conversations",
         [SystemPrompt]   = "Custom System Prompt",
+        [AgyAccess]      = "Antigravity CLI (AGY) Access",
         [ManageUsers]    = "Manage Users",
         [ManageBackends] = "Manage AI Backends",
         [ManagePlugins]  = "Manage Plugins",

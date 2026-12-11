@@ -31,6 +31,7 @@ public class HavenStackController : ControllerBase
     private readonly HavenModelHubService _modelHub;
     private readonly PersonalityLoader _personality;
     private readonly PromptGuard _promptGuard;
+    private readonly AgyCliSubsystem _agy;
 
     private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
 
@@ -41,7 +42,8 @@ public class HavenStackController : ControllerBase
         HavenHmbService hmb,
         HavenModelHubService modelHub,
         PersonalityLoader personality,
-        PromptGuard promptGuard)
+        PromptGuard promptGuard,
+        AgyCliSubsystem agy)
     {
         _profiler = profiler;
         _backends = backends;
@@ -50,6 +52,7 @@ public class HavenStackController : ControllerBase
         _modelHub = modelHub;
         _personality = personality;
         _promptGuard = promptGuard;
+        _agy = agy;
     }
 
     [AllowAnonymous]
@@ -98,8 +101,82 @@ public class HavenStackController : ControllerBase
             {
                 online = hmbOnline,
                 stats = hmbStatsTask.Result
-            }
+            },
+            agy = _agy.GetStatusSnapshot()
         });
+    }
+
+    // ── Auto-Detected Antigravity CLI (agy) Subsystem Routes ─────────────────
+
+    [AllowAnonymous]
+    [HttpGet("agy/status")]
+    public IActionResult GetAgyStatus()
+    {
+        return Ok(_agy.GetStatusSnapshot());
+    }
+
+    [Authorize]
+    [HttpPut("agy/config")]
+    public IActionResult UpdateAgyConfig([FromBody] JsonElement body)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges are required to configure the Antigravity CLI subsystem." });
+
+        static string? Str(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+                if (el.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String)
+                    return v.GetString();
+            return null;
+        }
+        static bool? Bool(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+                if (el.TryGetProperty(k, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False))
+                    return v.GetBoolean();
+            return null;
+        }
+        static int? Int(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+                if (el.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n))
+                    return n;
+            return null;
+        }
+
+        var (ok, message) = _agy.UpdateConfig(
+            enabled: Bool(body, "enabled"),
+            permissionMode: Str(body, "permission_mode", "permissionMode"),
+            effort: Str(body, "effort"),
+            workspaceDir: Str(body, "workspace_dir", "workspaceDir"),
+            adminOnly: Bool(body, "admin_only", "adminOnly"),
+            maxWorkers: Int(body, "max_workers", "maxWorkers"));
+
+        if (!ok) return BadRequest(new { ok = false, error = message });
+        return Ok(new { ok = true, message, status = _agy.GetStatusSnapshot() });
+    }
+
+    [Authorize]
+    [HttpPost("agy/refresh-models")]
+    public async Task<IActionResult> RefreshAgyModels(CancellationToken ct)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges required." });
+        var models = await _agy.RefreshModelsAsync(ct);
+        return Ok(new { ok = true, count = models.Count, status = _agy.GetStatusSnapshot() });
+    }
+
+    [Authorize]
+    [HttpPost("agy/workers/recycle")]
+    public IActionResult RecycleAgyWorkers()
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges required." });
+        var recycled = _agy.RecycleAllWorkers();
+        return Ok(new { ok = true, recycled, status = _agy.GetStatusSnapshot() });
     }
 
     // ── Diffusion Proxy Routes ────────────────────────────────────────────────

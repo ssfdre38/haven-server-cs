@@ -29,6 +29,16 @@
     "DiffusionModelsDir": "",
     "DiffusionLorasDir": ""
   },
+  "AgySubsystem": {
+    "Enabled": "auto",
+    "BinaryPath": "",
+    "PermissionMode": "sandbox",
+    "Effort": "default",
+    "WorkspaceDir": "",
+    "AdminOnly": true,
+    "MaxWorkers": 4,
+    "IdleTimeoutMinutes": 15
+  },
   "Mcp": {
     "Servers": []
   },

@@ -217,6 +217,7 @@ public class Program
         personality.Load();
         builder.Services.AddSingleton(personality);
         builder.Services.AddSingleton<GoogleOAuthService>();
+        builder.Services.AddSingleton<AgyCliSubsystem>();
         builder.Services.AddSingleton<BackendManager>();
         builder.Services.AddSingleton<HardwareProfiler>();
         builder.Services.AddSingleton<HavenDiffusionService>();
@@ -320,6 +321,11 @@ public class Program
         var profiler = app.Services.GetRequiredService<HardwareProfiler>();
         await profiler.InitializeLocalBackendAsync();
         app.Lifetime.ApplicationStopping.Register(() => profiler.StopLocalBackend());
+
+        // Auto-detect Antigravity CLI (agy) and activate optional AGY Subsystem if installed
+        var agySubsystem = app.Services.GetRequiredService<AgyCliSubsystem>();
+        await agySubsystem.InitializeAsync();
+        app.Lifetime.ApplicationStopping.Register(() => agySubsystem.Dispose());
 
         // ── WebSocket endpoint ──────────────────────────────────────────────
         app.Map("/ws/{sessionId}", async (HttpContext ctx, string sessionId, ChatHandler chat, Database dbSvc) =>

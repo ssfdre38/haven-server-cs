@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -48,6 +49,7 @@ public class OpenClawGatewayController : ControllerBase
     private readonly HardwareProfiler _profiler;
     private readonly HavenDiffusionService _diffusion;
     private readonly HavenHmbService _hmb;
+    private readonly AgyCliSubsystem _agy;
 
     public OpenClawGatewayController(
         BackendManager backends,
@@ -56,7 +58,8 @@ public class OpenClawGatewayController : ControllerBase
         McpManager mcp,
         HardwareProfiler profiler,
         HavenDiffusionService diffusion,
-        HavenHmbService hmb)
+        HavenHmbService hmb,
+        AgyCliSubsystem agy)
     {
         _backends = backends;
         _db = db;
@@ -65,6 +68,7 @@ public class OpenClawGatewayController : ControllerBase
         _profiler = profiler;
         _diffusion = diffusion;
         _hmb = hmb;
+        _agy = agy;
     }
 
     private static (string Text, List<string>? Images) ParseOpenAiContent(JsonElement content)
@@ -264,6 +268,14 @@ public class OpenClawGatewayController : ControllerBase
         }
 
         string targetModel = req.Model ?? "default";
+        if (BackendManager.IsAgyModel(targetModel))
+        {
+            if (!_agy.IsActive)
+                return StatusCode(503, new { error = "Antigravity CLI (agy) subsystem is not active on this server." });
+            var isAdmin = User.FindFirstValue("is_admin") == "true";
+            if (_agy.AdminOnly && !isAdmin)
+                return StatusCode(403, new { error = "Antigravity CLI (agy) models require Administrator privileges." });
+        }
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..10];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 

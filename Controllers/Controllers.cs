@@ -233,6 +233,7 @@ public class ModelsController : ControllerBase
     private readonly AshServer.Plugins.PluginManager _plugins;
     private readonly AshServer.Personality.PersonalityLoader _personality;
     private readonly AshServer.AI.RagService _ragService;
+    private readonly AshServer.AI.AgyCliSubsystem _agy;
 
     public ModelsController(
         AshServer.AI.BackendManager backends, 
@@ -241,7 +242,8 @@ public class ModelsController : ControllerBase
         Database db, 
         AshServer.Plugins.PluginManager plugins,
         AshServer.Personality.PersonalityLoader personality,
-        AshServer.AI.RagService ragService)
+        AshServer.AI.RagService ragService,
+        AshServer.AI.AgyCliSubsystem agy)
     {
         _backends = backends;
         _config = config;
@@ -250,6 +252,7 @@ public class ModelsController : ControllerBase
         _plugins = plugins;
         _personality = personality;
         _ragService = ragService;
+        _agy = agy;
     }
 
     private int UserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -270,6 +273,12 @@ public class ModelsController : ControllerBase
     public async Task Chat([FromBody] ChatRequest req)
     {
         var modelId = req.Model ?? _config["DefaultModel"] ?? "";
+        if (AshServer.AI.BackendManager.IsAgyModel(modelId) && _agy.AdminOnly && !IsAdmin)
+        {
+            Response.StatusCode = 403;
+            await Response.WriteAsync("[ERROR] Antigravity CLI (agy) models require Administrator privileges.\n");
+            return;
+        }
         
         Response.ContentType = "text/plain";
         Response.Headers["Cache-Control"] = "no-cache";

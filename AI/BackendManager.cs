@@ -747,15 +747,26 @@ public class BackendManager
     private readonly Database _db;
     private readonly GridManager _grid;
     private readonly GoogleOAuthService? _oauth;
+    private readonly AgyCliSubsystem? _agy;
     private List<(AiBackend Row, IAiBackend Instance)>? _cache;
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
-    public BackendManager(Database db, GridManager grid, GoogleOAuthService? oauth = null)
+    public BackendManager(Database db, GridManager grid, GoogleOAuthService? oauth = null, AgyCliSubsystem? agy = null)
     {
         _db = db;
         _grid = grid;
         _oauth = oauth;
+        _agy = agy;
+    }
+
+    public static bool IsAgyModel(string? modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId)) return false;
+        if (modelId.StartsWith(AgyCliSubsystem.ModelPrefix, StringComparison.OrdinalIgnoreCase))
+            return true;
+        var (bid, _) = ParseModelId(modelId);
+        return bid == AgyCliSubsystem.VirtualBackendId;
     }
 
     public void Invalidate()
@@ -798,37 +809,63 @@ public class BackendManager
     public async Task<List<ModelDescriptor>> ListAllModels(int perBackendTimeoutMs = 4000)
     {
         await EnsureLoaded();
-        if (_cache!.Count == 0) return new List<ModelDescriptor>();
+        var results = new List<ModelDescriptor>();
 
-        var tasks = _cache!.Select(async entry =>
+        if (_cache!.Count > 0)
         {
-            var (row, instance) = entry;
-            try
+            var tasks = _cache!.Select(async entry =>
             {
-                var listTask = instance.ListModels();
-                var completed = await Task.WhenAny(listTask, Task.Delay(perBackendTimeoutMs));
-                if (completed != listTask)
+                var (row, instance) = entry;
+                try
                 {
-                    Console.Error.WriteLine($"[backends] timed out ({perBackendTimeoutMs}ms) listing from '{row.Name}' ({row.BaseUrl})");
+                    var listTask = instance.ListModels();
+                    var completed = await Task.WhenAny(listTask, Task.Delay(perBackendTimeoutMs));
+                    if (completed != listTask)
+                    {
+                        Console.Error.WriteLine($"[backends] timed out ({perBackendTimeoutMs}ms) listing from '{row.Name}' ({row.BaseUrl})");
+                        return new List<ModelDescriptor>();
+                    }
+                    var names = await listTask;
+                    return names.Select(n => new ModelDescriptor(
+                        MakeModelId(row.Id, n), n, row.Id, row.Name, row.Type)).ToList();
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[backends] failed to list from '{row.Name}': {ex.Message}");
                     return new List<ModelDescriptor>();
                 }
-                var names = await listTask;
-                return names.Select(n => new ModelDescriptor(
-                    MakeModelId(row.Id, n), n, row.Id, row.Name, row.Type)).ToList();
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"[backends] failed to list from '{row.Name}': {ex.Message}");
-                return new List<ModelDescriptor>();
-            }
-        }).ToList();
+            }).ToList();
 
-        var perBackend = await Task.WhenAll(tasks);
-        return perBackend.SelectMany(x => x).ToList();
+            var perBackend = await Task.WhenAll(tasks);
+            results.AddRange(perBackend.SelectMany(x => x));
+        }
+
+        // Append auto-detected Antigravity CLI (agy) subsystem models when active
+        if (_agy?.IsActive == true)
+        {
+            foreach (var m in _agy.GetModelsSnapshot())
+            {
+                results.Add(new ModelDescriptor(
+                    Id: AgyCliSubsystem.ModelPrefix + m.Id,
+                    Name: $"⚡ {m.Label}",
+                    BackendId: AgyCliSubsystem.VirtualBackendId,
+                    BackendName: "Antigravity CLI (AGY)",
+                    BackendType: "agy_cli"));
+            }
+        }
+
+        return results;
     }
 
     public async Task<(IAiBackend backend, string modelName)> Resolve(string modelId)
     {
+        if (IsAgyModel(modelId))
+        {
+            if (_agy?.IsActive != true)
+                throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
+            return (_agy.Backend, AgyCliSubsystem.StripPrefix(modelId));
+        }
+
         if (string.IsNullOrEmpty(modelId) || modelId.Equals("default", StringComparison.OrdinalIgnoreCase))
         {
             var optimalWorker = _grid.GetOptimalWorker();

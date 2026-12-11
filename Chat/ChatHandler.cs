@@ -35,11 +35,13 @@ public class ChatHandler
     private readonly RagService _rag;
     private readonly HavenDiffusionService? _diffusion;
     private readonly HavenHmbService? _hmb;
+    private readonly AgyCliSubsystem? _agy;
 
     public ChatHandler(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp, IMemoryCache convCache,
         ILogger<ChatHandler> log, RagService rag,
-        HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null)
+        HavenDiffusionService? diffusion = null, HavenHmbService? hmb = null,
+        AgyCliSubsystem? agy = null)
     {
         _db = db;
         _backends = backends;
@@ -52,6 +54,7 @@ public class ChatHandler
         _rag = rag;
         _diffusion = diffusion;
         _hmb = hmb;
+        _agy = agy;
     }
 
     public async Task Handle(HttpContext context, WebSocket ws, int userId, string username, bool isAdmin = false, HashSet<string>? permissions = null)
@@ -188,7 +191,32 @@ public class ChatHandler
                     var responseText = "";
                     try
                     {
-                        if (agentMode)
+                        if (BackendManager.IsAgyModel(modelId))
+                        {
+                            if (_agy?.IsActive != true)
+                                throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
+                            if (_agy.AdminOnly && !isAdmin && !HasPerm(AshServer.Auth.Permissions.AgyAccess))
+                                throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
+
+                            int agyToolIter = 0;
+                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, messages, cts.Token).WithCancellation(cts.Token))
+                            {
+                                if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
+                                {
+                                    responseText += evt.Text;
+                                    await SendJson(ws, new { type = "token", content = evt.Text }, cts.Token);
+                                }
+                                else if (evt.Kind == "tool_call" && !string.IsNullOrEmpty(evt.ToolName))
+                                {
+                                    await SendJson(ws, new { type = "agent_tool_call", tool = $"agy:{evt.ToolName}", args = evt.ToolArgs ?? "", iteration = ++agyToolIter }, cts.Token);
+                                }
+                                else if (evt.Kind == "error")
+                                {
+                                    throw new InvalidOperationException(evt.Text);
+                                }
+                            }
+                        }
+                        else if (agentMode)
                         {
                             var (backend, modelName) = await _backends.Resolve(modelId);
                             var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, diffusion: _diffusion, hmb: _hmb);

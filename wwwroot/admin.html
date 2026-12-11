@@ -349,10 +349,85 @@ select.form-input{cursor:pointer}
               <td><span id="stack-hmb-badge" class="badge badge-muted">Checking…</span> <span id="stack-hmb-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
             </tr>
             <tr>
+              <td>Antigravity CLI Subsystem (agy)</td>
+              <td><span id="stack-agy-badge" class="badge badge-muted">Checking…</span> <span id="stack-agy-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
+            </tr>
+            <tr>
               <td>Unified OpenAI Gateway</td>
               <td class="mono txt-muted">/v1/chat/completions · /v1/images/generations · /v1/models</td>
             </tr>
           </table>
+        </div>
+        <div class="card" id="agy-subsystem-card" style="margin-bottom:20px;">
+          <div class="card-title" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span>⚡ Antigravity CLI Subsystem (agy)</span>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-sm" onclick="refreshAgyModels()">↻ Refresh Models</button>
+              <button class="btn btn-sm" onclick="recycleAgyWorkers()">♻ Recycle Workers</button>
+            </div>
+          </div>
+          <p class="txt-muted" style="font-size:12.5px; margin-bottom:12px;">
+            Automatically activates when <code>agy</code> / <code>agy.exe</code> is detected on this host, exposing warm persistent <code>stream-json</code> Antigravity models (<code>agy:*</code>) to Web UI, Haven AI Studio (Android), OpenAI <code>/v1</code>, and bots.
+          </p>
+          <div id="agy-not-detected" style="display:none; font-size:12.5px; color:var(--text-muted); padding:8px 10px; background:var(--surface2); border:1px solid var(--border); border-radius:8px;">
+            <code>agy</code> CLI not detected on PATH or standard install locations — subsystem stays dormant with zero overhead. Install Antigravity CLI and click Refresh Stack to activate.
+          </div>
+          <div id="agy-controls" style="display:none;">
+            <table class="kv-table" style="margin-bottom:12px;">
+              <tr><td>Detected Binary</td><td id="agy-binary-path" class="mono txt-muted">—</td></tr>
+              <tr><td>Warm Resident Workers</td><td id="agy-workers-summary" class="mono txt-muted">0 active</td></tr>
+            </table>
+            <div class="form-row" style="gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+              <div class="form-group" style="min-width:160px;">
+                <label class="form-label">Subsystem Enabled</label>
+                <select id="agy-enabled" class="form-input">
+                  <option value="true">Active (Auto-Hooked)</option>
+                  <option value="false">Paused</option>
+                </select>
+              </div>
+              <div class="form-group" style="min-width:170px;">
+                <label class="form-label">Permission Mode</label>
+                <select id="agy-perm-mode" class="form-input">
+                  <option value="sandbox">sandbox (Safest · Restricted)</option>
+                  <option value="plan">plan (Read-Only Planning)</option>
+                  <option value="accept-edits">accept-edits (Code Edits)</option>
+                  <option value="auto">auto (Standard Agent)</option>
+                  <option value="full">full (--dangerously-skip-permissions)</option>
+                </select>
+              </div>
+              <div class="form-group" style="min-width:130px;">
+                <label class="form-label">Reasoning Effort</label>
+                <select id="agy-effort" class="form-input">
+                  <option value="default">default</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                  <option value="max">max</option>
+                </select>
+              </div>
+              <div class="form-group" style="min-width:150px;">
+                <label class="form-label">Access Policy</label>
+                <select id="agy-admin-only" class="form-input">
+                  <option value="true">Admin / agy_access Only</option>
+                  <option value="false">All Authenticated Users</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row" style="gap:10px; align-items:flex-end; flex-wrap:wrap;">
+              <div class="form-group" style="flex:1; min-width:220px;">
+                <label class="form-label">Workspace Directory</label>
+                <input type="text" id="agy-workspace" class="form-input mono" placeholder="C:\Users\admin\source">
+              </div>
+              <div class="form-group" style="width:110px;">
+                <label class="form-label">Max Workers</label>
+                <input type="number" id="agy-max-workers" class="form-input" min="1" max="16" value="4">
+              </div>
+              <div class="form-group">
+                <button class="btn btn-primary" onclick="saveAgyConfig()">Save &amp; Apply</button>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="card">
           <div class="card-title">Server Info</div>
@@ -1535,8 +1610,87 @@ async function loadHavenStackStatus() {
     document.getElementById('stack-hmb-detail').textContent = hmb.online
       ? `${hs.total_memories ?? 0} anchor(s) · ${hs.binary_hmb_bytes ?? 0} bytes (.hmb)`
       : 'Standby — waiting for haven-cpp vault';
+
+    const agy = st.agy || {};
+    setBadge('stack-agy-badge', !!agy.active, agy.active ? 'ACTIVE' : (agy.detected ? 'PAUSED' : 'DORMANT'));
+    document.getElementById('stack-agy-detail').textContent = agy.detected
+      ? `${agy.model_count ?? 0} model(s) · mode=${agy.permission_mode || 'sandbox'} · ${agy.active_workers ?? 0} warm worker(s)`
+      : 'Not detected (install agy CLI to auto-activate)';
+
+    const nd = document.getElementById('agy-not-detected');
+    const ctrls = document.getElementById('agy-controls');
+    if (nd && ctrls) {
+      nd.style.display = agy.detected ? 'none' : 'block';
+      ctrls.style.display = agy.detected ? 'block' : 'none';
+      if (agy.detected) {
+        document.getElementById('agy-binary-path').textContent = agy.binary_path || '—';
+        document.getElementById('agy-workers-summary').textContent =
+          `${agy.active_workers ?? 0} warm / ${agy.max_workers ?? 4} max · ${agy.model_count ?? 0} models available`;
+        document.getElementById('agy-enabled').value = agy.enabled ? 'true' : 'false';
+        document.getElementById('agy-perm-mode').value = agy.permission_mode || 'sandbox';
+        document.getElementById('agy-effort').value = agy.effort || 'default';
+        document.getElementById('agy-admin-only').value = agy.admin_only === false ? 'false' : 'true';
+        document.getElementById('agy-workspace').value = agy.workspace_dir || '';
+        document.getElementById('agy-max-workers').value = agy.max_workers ?? 4;
+      }
+    }
   } catch (err) {
     console.error('loadHavenStackStatus:', err);
+  }
+}
+
+async function saveAgyConfig() {
+  try {
+    const body = {
+      enabled: document.getElementById('agy-enabled').value === 'true',
+      permission_mode: document.getElementById('agy-perm-mode').value,
+      effort: document.getElementById('agy-effort').value,
+      admin_only: document.getElementById('agy-admin-only').value === 'true',
+      workspace_dir: document.getElementById('agy-workspace').value.trim(),
+      max_workers: parseInt(document.getElementById('agy-max-workers').value || '4', 10)
+    };
+    const resp = await fetch('/api/agy/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body)
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(data.message || 'AGY Subsystem updated!');
+    loadHavenStackStatus();
+  } catch (err) {
+    toast('AGY update failed: ' + err.message, 'error');
+  }
+}
+
+async function refreshAgyModels() {
+  try {
+    toast('Refreshing live models from agy CLI…');
+    const resp = await fetch('/api/agy/refresh-models', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(`Loaded ${data.count} models from agy CLI!`);
+    loadHavenStackStatus();
+  } catch (err) {
+    toast('Refresh failed: ' + err.message, 'error');
+  }
+}
+
+async function recycleAgyWorkers() {
+  try {
+    const resp = await fetch('/api/agy/workers/recycle', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    toast(`Recycled ${data.recycled} warm AGY worker(s).`);
+    loadHavenStackStatus();
+  } catch (err) {
+    toast('Recycle failed: ' + err.message, 'error');
   }
 }
 
