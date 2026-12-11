@@ -3,7 +3,7 @@
 # Run from the repo root:  .\build\publish-all.ps1
 # Optional: pass -Version to stamp the assembly version.
 param(
-    [string]$Version = "2.0.6",
+    [string]$Version = "2.1.0",
     [string]$OutDir  = "build\dist"
 )
 

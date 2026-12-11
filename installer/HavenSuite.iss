@@ -9,7 +9,7 @@
 ;   iscc /DAppVersion=2.0.0 /DStageDir=..\build\suite-stage\win-x64 /DOutDir=..\build\dist installer\HavenSuite.iss
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.1.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\suite-stage\win-x64"
@@ -60,7 +60,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Messages]
 BeveledLabel=Barrer Software · haven.barrersoftware.com
 WelcomeLabel1=Welcome to Haven AI Suite Setup
-WelcomeLabel2=This installs the complete end-to-end Haven Sovereign Local AI Suite {#AppVersion} by Barrer Software in one single installer:%n%n• haven-server-cs — Unified Web UI, Built-In 1-Click Model Hub, Image Studio, Admin Control Plane, Discord/MCP & P2P Grid%n• haven-cpp — Bare-metal ISO C++20 LLM, SigLIP Vision & shared 64-bit HMB Memory Vault%n• haven-diffusion — Clean-room ISO C++20 SD1.5 / SDXL / FLUX / HavenBundle & Multi-LoRA engine%n%nZero Python, zero .NET install required, and 100% of your data, models, and outputs stay yours.
+WelcomeLabel2=This installs the complete end-to-end Haven Sovereign Local AI Suite {#AppVersion} by Barrer Software in one single installer:%n%n• haven-server-cs — Unified Web UI, Model Hub, Image Studio, AGY CLI, Mesh VPN, Compute Grid, WhatsApp/Discord/Telegram, Voice & Hybrid RAG%n• haven-cpp — Bare-metal ISO C++20 LLM, SigLIP Vision & shared 64-bit HMB Memory Vault%n• haven-diffusion — Clean-room ISO C++20 SD1.5 / SDXL / FLUX / HavenBundle & Multi-LoRA engine%n%nZero Python, zero .NET install required, and 100% of your data, models, and outputs stay yours.
 
 [Types]
 Name: "full"; Description: "Full Sovereign AI Suite (Recommended — All 3 Engines)"

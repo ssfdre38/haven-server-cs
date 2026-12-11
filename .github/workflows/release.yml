@@ -34,7 +34,7 @@ jobs:
               tag="$input_tag"
               publish="true"
             else
-              tag="v2.0.6-ci"
+              tag="v2.1.0-ci"
               publish="false"
             fi
           else
@@ -130,6 +130,16 @@ jobs:
             mkdir -p "$staging/build/macos"
             cp build/macos/install.sh "$staging/build/macos/install.sh"
             chmod +x "$staging/build/macos/install.sh"
+          fi
+
+          # Include optional WhatsApp QR bridge source (excluding node_modules / auth_state)
+          if [[ -d "scripts/whatsapp-bridge" ]]; then
+            mkdir -p "$staging/scripts/whatsapp-bridge"
+            for wf in index.js package.json README.md; do
+              if [[ -f "scripts/whatsapp-bridge/$wf" ]]; then
+                cp "scripts/whatsapp-bridge/$wf" "$staging/scripts/whatsapp-bridge/$wf"
+              fi
+            done
           fi
 
           # Normalise Plugins -> plugins for case-sensitive filesystems

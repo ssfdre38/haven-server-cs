@@ -42,6 +42,13 @@ dotnet publish "$BUILD_TMP/haven-server-cs/haven-server-cs.csproj" \
     -o "$BUILD_TMP/out-cs"
 sudo cp -r "$BUILD_TMP/out-cs/"* "$INSTALL_DIR/"
 sudo cp "$BUILD_TMP/haven-server-cs/scripts/haven-stack.sh" "$INSTALL_DIR/scripts/"
+if [[ -d "$BUILD_TMP/haven-server-cs/scripts/whatsapp-bridge" ]]; then
+    sudo mkdir -p "$INSTALL_DIR/scripts/whatsapp-bridge"
+    for wf in index.js package.json README.md; do
+        [[ -f "$BUILD_TMP/haven-server-cs/scripts/whatsapp-bridge/$wf" ]] && \
+            sudo cp "$BUILD_TMP/haven-server-cs/scripts/whatsapp-bridge/$wf" "$INSTALL_DIR/scripts/whatsapp-bridge/$wf"
+    done
+fi
 sudo chmod +x "$INSTALL_DIR/haven-server-cs" "$INSTALL_DIR/scripts/haven-stack.sh"
 
 # 2. Build haven-cpp (haven-server + haven-cli)

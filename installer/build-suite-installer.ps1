@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.6",
+    [string]$Version = "2.1.0",
     [string]$HavenCppDir = "C:\Users\admin\source\haven-cpp",
     [string]$HavenDiffDir = "C:\Users\admin\source\haven-diffusion-cpp",
     [switch]$SkipPublish
