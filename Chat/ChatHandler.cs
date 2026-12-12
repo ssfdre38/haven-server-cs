@@ -247,11 +247,13 @@ public class ChatHandler
                         e.SlidingExpiration = CacheTtl;
                         return new List<ChatMessage>();
                     })!;
+                    int conversationChars;
                     lock (history)
                     {
                         history.Add(new ChatMessage("user", userMessage, images));
                         if (history.Count > MaxHistoryMessages)
                             history.RemoveRange(0, history.Count - MaxHistoryMessages);
+                        conversationChars = history.Sum(m => m.Content?.Length ?? 0);
                     }
 
                     await SendJsonLocked(ws, sendLock, new { type = "typing", content = true }, cts.Token);
@@ -269,7 +271,8 @@ public class ChatHandler
                             hasImages,
                             isAdmin,
                             permissions ?? [],
-                            cts.Token);
+                            cts.Token,
+                            conversationChars);
                         effectiveModelId = activeAutoRoute.TargetModelId;
                         if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(activeAutoRoute.Effort))
                             effectiveEffort = activeAutoRoute.Effort;
@@ -309,6 +312,7 @@ public class ChatHandler
                     }
 
                     var responseText = "";
+                    var localFirstTokenTimeoutSec = Math.Clamp(_config.GetValue("AutoRouter:LocalFirstTokenTimeoutSeconds", 60), 10, 300);
                     try
                     {
                         bool attemptedFailover = false;
@@ -316,6 +320,30 @@ public class ChatHandler
 
                         while (true)
                         {
+                            // When Auto routes to a local engine (and is not /local-locked), enforce a first-token
+                            // deadline so slow CPU prefill or hung local loads fail over cleanly instead of stalling for 5+ min.
+                            bool useFirstTokenDeadline = activeAutoRoute != null
+                                && !activeAutoRoute.IsAgy
+                                && !activeAutoRoute.IsGrid
+                                && !attemptedFailover
+                                && !string.Equals(activeAutoRoute.Reason, "explicit_local_prefix", StringComparison.OrdinalIgnoreCase);
+
+                            using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                            if (useFirstTokenDeadline)
+                                turnCts.CancelAfter(TimeSpan.FromSeconds(localFirstTokenTimeoutSec));
+
+                            void MarkOutputEmitted()
+                            {
+                                if (!emittedAnyOutput)
+                                {
+                                    emittedAnyOutput = true;
+                                    if (useFirstTokenDeadline)
+                                    {
+                                        try { turnCts.CancelAfter(Timeout.InfiniteTimeSpan); } catch { }
+                                    }
+                                }
+                            }
+
                             try
                             {
                                 if (BackendManager.IsAgyModel(effectiveModelId))
@@ -326,11 +354,11 @@ public class ChatHandler
                                         throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
 
                                     int agyToolIter = 0;
-                                    await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, interactiveApprovals: true, ownerUserId: userId, ownerIsAdmin: isAdmin, cts.Token).WithCancellation(cts.Token))
+                                    await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, interactiveApprovals: true, ownerUserId: userId, ownerIsAdmin: isAdmin, turnCts.Token).WithCancellation(turnCts.Token))
                                     {
                                         if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                                         {
-                                            emittedAnyOutput = true;
+                                            MarkOutputEmitted();
                                             responseText += evt.Text;
                                             await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Text }, cts.Token);
                                         }
@@ -340,12 +368,12 @@ public class ChatHandler
                                         }
                                         else if (evt.Kind == "tool_call" && !string.IsNullOrEmpty(evt.ToolName))
                                         {
-                                            emittedAnyOutput = true;
+                                            MarkOutputEmitted();
                                             await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = $"agy:{evt.ToolName}", args = evt.ToolArgs ?? "", iteration = ++agyToolIter }, cts.Token);
                                         }
                                         else if (evt.Kind == "permission_request" && evt.Permission != null)
                                         {
-                                            emittedAnyOutput = true;
+                                            MarkOutputEmitted();
                                             var pr = evt.Permission;
                                             await SendJsonLocked(ws, sendLock, new
                                             {
@@ -382,21 +410,21 @@ public class ChatHandler
                                 {
                                     var (backend, modelName) = await _backends.Resolve(effectiveModelId);
                                     var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, diffusion: _diffusion, hmb: _hmb);
-                                    await foreach (var evt in runner.Run(messages).WithCancellation(cts.Token))
+                                    await foreach (var evt in runner.Run(messages, turnCts.Token).WithCancellation(turnCts.Token))
                                     {
                                         switch (evt.Type)
                                         {
                                             case "stream_token":
-                                                emittedAnyOutput = true;
+                                                MarkOutputEmitted();
                                                 responseText += evt.Content ?? "";
                                                 await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Content }, cts.Token);
                                                 break;
                                             case "tool_call":
-                                                emittedAnyOutput = true;
+                                                MarkOutputEmitted();
                                                 await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = evt.ToolName, args = evt.ToolArgs, iteration = evt.Iteration }, cts.Token);
                                                 break;
                                             case "tool_result":
-                                                emittedAnyOutput = true;
+                                                MarkOutputEmitted();
                                                 await SendJsonLocked(ws, sendLock, new { type = "agent_tool_result", tool = evt.ToolName, result = evt.ToolResult, iteration = evt.Iteration }, cts.Token);
                                                 break;
                                             case "final":
@@ -412,9 +440,9 @@ public class ChatHandler
                                 }
                                 else
                                 {
-                                    await foreach (var token in _backends.StreamChat(effectiveModelId, messages).WithCancellation(cts.Token))
+                                    await foreach (var token in _backends.StreamChat(effectiveModelId, messages, turnCts.Token).WithCancellation(turnCts.Token))
                                     {
-                                        emittedAnyOutput = true;
+                                        MarkOutputEmitted();
                                         responseText += token;
                                         await SendJsonLocked(ws, sendLock, new { type = "token", content = token }, cts.Token);
                                     }
@@ -422,7 +450,7 @@ public class ChatHandler
 
                                 break;
                             }
-                            catch (Exception ex) when (ex is not OperationCanceledException && activeAutoRoute != null && !attemptedFailover && !emittedAnyOutput)
+                            catch (Exception ex) when (!cts.Token.IsCancellationRequested && activeAutoRoute != null && !attemptedFailover && !emittedAnyOutput)
                             {
                                 attemptedFailover = true;
                                 var failover = await _autoRouter!.ResolveFailoverAsync(
@@ -434,14 +462,17 @@ public class ChatHandler
                                 if (failover == null)
                                     throw;
 
+                                var timedOut = ex is OperationCanceledException;
                                 _log.LogWarning(ex,
-                                    "[auto-router] Primary route '{Engine}' ({Model}) failed before output; failing over to '{FallbackEngine}' ({FallbackModel})",
-                                    activeAutoRoute.EngineLabel, activeAutoRoute.TargetModelId, failover.EngineLabel, failover.TargetModelId);
+                                    "[auto-router] Primary route '{Engine}' ({Model}) {FailureKind} before output; failing over to '{FallbackEngine}' ({FallbackModel})",
+                                    activeAutoRoute.EngineLabel, activeAutoRoute.TargetModelId, timedOut ? "timed out" : "failed", failover.EngineLabel, failover.TargetModelId);
 
                                 await SendJsonLocked(ws, sendLock, new
                                 {
                                     type = "warning",
-                                    content = $"⚡ {activeAutoRoute.EngineLabel} unavailable — failing over to {failover.EngineLabel}."
+                                    content = timedOut
+                                        ? $"⚡ {activeAutoRoute.EngineLabel} took too long to respond — failing over to {failover.EngineLabel}."
+                                        : $"⚡ {activeAutoRoute.EngineLabel} unavailable — failing over to {failover.EngineLabel}."
                                 }, cts.Token);
 
                                 activeAutoRoute = failover;
@@ -473,7 +504,14 @@ public class ChatHandler
                             lock (history) { history.Add(new ChatMessage("assistant", responseText)); }
                         }
                     }
-                    catch (OperationCanceledException) { break; }
+                    catch (OperationCanceledException) when (cts.Token.IsCancellationRequested) { break; }
+                    catch (OperationCanceledException ex)
+                    {
+                        // Backend HTTP timeout (TaskCanceledException) while WebSocket is still alive — never silently drop the socket!
+                        _log.LogWarning(ex, "[chat] Backend request timed out for user {User} on model {Model}", username, effectiveModelId);
+                        await SendJsonLocked(ws, sendLock, new { type = "error", content = $"Backend timed out waiting for '{effectiveModelId}'. Try a shorter chat or select AGY Frontier for long conversations." }, cts.Token);
+                        await SendJsonLocked(ws, sendLock, new { type = "typing", content = false }, cts.Token);
+                    }
                     catch (InvalidOperationException ex)
                     {
                         // Configuration errors (e.g. no backend configured) — surface the message directly.

@@ -399,11 +399,12 @@ public class OpenAiGatewayController : ControllerBase
 
         var lastMsgObj = chatMessages[^1];
         var hasImages = lastMsgObj.Images is { Count: > 0 };
+        var conversationChars = chatMessages.Sum(m => m.Content?.Length ?? 0);
         AutoRouteDecision? activeAutoRoute = null;
 
         if (SmartAutoRouter.IsAutoModel(targetModel))
         {
-            activeAutoRoute = await _autoRouter.RouteAsync(lastMessage, hasImages, isAdmin, permissions ?? [], ct);
+            activeAutoRoute = await _autoRouter.RouteAsync(lastMessage, hasImages, isAdmin, permissions ?? [], ct, conversationChars);
             targetModel = activeAutoRoute.TargetModelId;
             if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(activeAutoRoute.Effort))
                 effectiveEffort = activeAutoRoute.Effort;

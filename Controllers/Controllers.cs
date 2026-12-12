@@ -285,7 +285,7 @@ public class ModelsController : ControllerBase
 
         if (AshServer.AI.SmartAutoRouter.IsAutoModel(modelId))
         {
-            activeAutoRoute = await _autoRouter.RouteAsync(req.Prompt, hasImages, IsAdmin, permissions, ct);
+            activeAutoRoute = await _autoRouter.RouteAsync(req.Prompt, hasImages, IsAdmin, permissions, ct, req.Prompt.Length);
             modelId = activeAutoRoute.TargetModelId;
             effectivePrompt = activeAutoRoute.CleanPrompt;
             effectiveEffort = activeAutoRoute.Effort;

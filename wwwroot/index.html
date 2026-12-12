@@ -1378,6 +1378,15 @@ function connectWebSocket() {
 
   ws.onclose = () => {
     dot.className = 'status-dot error';
+    if (isStreaming) {
+      isStreaming = false;
+      streamBuffer = '';
+      streamBubble = null;
+      pendingRouteEngine = '';
+      agentStepsEl = null;
+      removeTyping();
+      toast('Connection interrupted while generating — reconnecting…', 'info');
+    }
     document.getElementById('send-btn').disabled = true;
     setTimeout(connectWebSocket, 3000);
   };

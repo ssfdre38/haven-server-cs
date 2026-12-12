@@ -657,4 +657,52 @@ public sealed class AgyAndRoutingTests
         Assert.True(gridToAgy!.IsAgy);
         Assert.Equal("grid_failover_agy", gridToAgy.Reason);
     }
+
+    [Fact]
+    public void SmartAutoRouter_LargeConversationHistory_EscalatesOffCpuLocalAndRespectsLocalPrefix()
+    {
+        var locals = new List<ModelDescriptor>
+        {
+            new("4:gemma4.5-e4b-iq4xs-mmproj", "gemma4.5-e4b-iq4xs-mmproj", 4, "Haven C++ Local", "haven_cpp", IsActive: true),
+            new("4:ava-4.5-26b-a4b-iq4xs", "ava-4.5-26b-a4b-iq4xs", 4, "Haven C++ Local", "haven_cpp", IsActive: false)
+        };
+        var grid = ("grid:rig-1/ava-26b", "Compute Grid (RTX-Node · ava-26b)");
+        const string agy = "agy:gemini-4-neon";
+
+        // 1. Short follow-up inside a 29KB thread (e.g. after pasting a source file) escalates to AGY on CPU hosts
+        var largeThreadAgy = SmartAutoRouter.RouteWithCandidates(
+            "ok let's see if this works", locals, null, agy, agyPermitted: true, agyQuotaHealthy: true,
+            configuredDefault: null, hasImages: false, conversationChars: 29254, localMaxContextChars: 6000);
+        Assert.True(largeThreadAgy.IsAgy);
+        Assert.Equal("large_context_auto_escalation", largeThreadAgy.Reason);
+
+        // 2. Normal small conversation stays fast local-first
+        var normalThread = SmartAutoRouter.RouteWithCandidates(
+            "ok let's see if this works", locals, null, agy, agyPermitted: true, agyQuotaHealthy: true,
+            configuredDefault: null, hasImages: false, conversationChars: 1200, localMaxContextChars: 6000);
+        Assert.False(normalThread.IsAgy);
+        Assert.Equal("local_first_default", normalThread.Reason);
+
+        // 3. Large thread without AGY escalates to Compute Grid GPU if available
+        var largeThreadGrid = SmartAutoRouter.RouteWithCandidates(
+            "ok let's see if this works", locals, grid, null, agyPermitted: false, agyQuotaHealthy: false,
+            configuredDefault: null, hasImages: false, conversationChars: 29254, localMaxContextChars: 6000);
+        Assert.True(largeThreadGrid.IsGrid);
+        Assert.Equal("large_context_grid_escalation", largeThreadGrid.Reason);
+
+        // 4. Large thread with ONLY local models keeps the fast hot-loaded model (never swaps to heavier/slower 26B for prefill!)
+        var largeThreadLocalOnly = SmartAutoRouter.RouteWithCandidates(
+            "ok let's see if this works", locals, null, null, agyPermitted: false, agyQuotaHealthy: false,
+            configuredDefault: null, hasImages: false, conversationChars: 29254, localMaxContextChars: 6000);
+        Assert.False(largeThreadLocalOnly.IsAgy);
+        Assert.Equal("4:gemma4.5-e4b-iq4xs-mmproj", largeThreadLocalOnly.TargetModelId);
+
+        // 5. Explicit /local still overrides large-context cloud escalation
+        var largeThreadLocked = SmartAutoRouter.RouteWithCandidates(
+            "/local ok let's see if this works", locals, grid, agy, agyPermitted: true, agyQuotaHealthy: true,
+            configuredDefault: null, hasImages: false, conversationChars: 29254, localMaxContextChars: 6000);
+        Assert.False(largeThreadLocked.IsAgy);
+        Assert.False(largeThreadLocked.IsGrid);
+        Assert.Equal("explicit_local_prefix", largeThreadLocked.Reason);
+    }
 }

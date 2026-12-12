@@ -70,18 +70,24 @@ public sealed class SmartAutoRouter
     private readonly AgyCliSubsystem _agy;
     private readonly IConfiguration _config;
     private readonly GridManager? _grid;
+    private readonly HardwareProfiler? _profiler;
+
+    public const int DefaultCpuLocalMaxContextChars = 6000;
+    public const int DefaultGpuLocalMaxContextChars = 24000;
 
     [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
     public SmartAutoRouter(
         BackendManager backends,
         AgyCliSubsystem agy,
         IConfiguration config,
-        GridManager? grid = null)
+        GridManager? grid = null,
+        HardwareProfiler? profiler = null)
     {
         _backends = backends;
         _agy = agy;
         _config = config;
         _grid = grid;
+        _profiler = profiler;
     }
 
     public static bool IsAutoModel(string? modelId) =>
@@ -153,7 +159,8 @@ public sealed class SmartAutoRouter
         bool hasImages,
         bool isAdmin,
         HashSet<string> permissions,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int conversationChars = 0)
     {
         // Discover local & Compute Grid models WITHOUT waking AGY
         var allDiscovered = await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false);
@@ -176,6 +183,11 @@ public sealed class SmartAutoRouter
         var bestAgyModel = agyPermitted ? PickBestAgyModel() : null;
         var bestGridTarget = PickBestGridTarget(gridModels);
 
+        var configuredMaxCtx = _config.GetValue("AutoRouter:LocalMaxContextChars", 0);
+        int localMaxContextChars = configuredMaxCtx > 0
+            ? configuredMaxCtx
+            : (_profiler?.LastProfile?.HasCuda == true ? DefaultGpuLocalMaxContextChars : DefaultCpuLocalMaxContextChars);
+
         return RouteWithCandidates(
             prompt,
             localModels,
@@ -184,7 +196,9 @@ public sealed class SmartAutoRouter
             agyPermitted,
             agyQuotaHealthy,
             _config["DefaultModel"],
-            hasImages);
+            hasImages,
+            conversationChars,
+            localMaxContextChars);
     }
 
     /// <summary>
@@ -390,7 +404,9 @@ public sealed class SmartAutoRouter
         bool agyPermitted,
         bool agyQuotaHealthy,
         string? configuredDefault,
-        bool hasImages = false)
+        bool hasImages = false,
+        int conversationChars = 0,
+        int localMaxContextChars = 0)
     {
         var cleanPrompt = prompt?.Trim() ?? "";
         bool forceFrontier = false;
@@ -447,20 +463,22 @@ public sealed class SmartAutoRouter
         bool explicitFrontierRequest = !forceLocal && !forceFrontier && ExplicitFrontierRequestRegex.IsMatch(cleanPrompt);
         bool agenticToolIntent = !forceLocal && !forceFrontier && AgenticToolIntentRegex.IsMatch(cleanPrompt);
         bool looksComplex = !forceLocal && IsComplexFrontierPrompt(cleanPrompt);
+        bool largeContext = !forceLocal && localMaxContextChars > 0 && conversationChars >= localMaxContextChars;
         bool visionNeedsFrontier = hasImages && !forceLocal && (preferredLocal == null || !IsVisionCapableLocalModel(preferredLocal.Name));
 
         bool wantFrontierDirect = forceFrontier || explicitFrontierRequest;
-        bool wantEscalation = wantFrontierDirect || looksComplex;
+        bool wantEscalation = wantFrontierDirect || looksComplex || largeContext;
         bool wantAgy = wantEscalation || agenticToolIntent || visionNeedsFrontier;
 
-        // 1. Escalate to AGY Frontier if explicitly requested, tool/MCP/vision-driven, or complex, permitted, and healthy
+        // 1. Escalate to AGY Frontier if explicitly requested, tool/MCP/vision/large-context-driven, or complex
         if (wantAgy && agyPermitted && !string.IsNullOrEmpty(bestAgyModel) && (wantFrontierDirect || agyQuotaHealthy))
         {
             var effort = explicitEffort ?? (cleanPrompt.Length > 800 || DeepReasoningRegex.IsMatch(cleanPrompt) ? "high" : "medium");
             var why = forceFrontier ? "explicit_frontier_prefix"
                 : explicitFrontierRequest ? "explicit_frontier_request"
                 : agenticToolIntent ? "agentic_tool_auto_escalation"
-                : (visionNeedsFrontier && !looksComplex) ? "vision_auto_escalation"
+                : (visionNeedsFrontier && !looksComplex && !largeContext) ? "vision_auto_escalation"
+                : (largeContext && !looksComplex) ? "large_context_auto_escalation"
                 : "complex_prompt_auto_escalation";
             return new AutoRouteDecision(
                 TargetModelId: bestAgyModel,
@@ -472,12 +490,13 @@ public sealed class SmartAutoRouter
                 IsGrid: false);
         }
 
-        // 2. Escalate to Compute Grid GPU worker when complex (or /think fallback when AGY unavailable/low quota)
+        // 2. Escalate to Compute Grid GPU worker when complex or large-context (or /think fallback when AGY unavailable/low quota)
         if (wantEscalation && bestGridTarget.HasValue)
         {
             var why = wantFrontierDirect
                 ? "frontier_fallback_compute_grid"
-                : (agyPermitted && !agyQuotaHealthy ? "grid_fallback_agy_quota_low" : "complex_prompt_grid_escalation");
+                : (agyPermitted && !agyQuotaHealthy ? "grid_fallback_agy_quota_low"
+                    : (largeContext && !looksComplex ? "large_context_grid_escalation" : "complex_prompt_grid_escalation"));
             return new AutoRouteDecision(
                 TargetModelId: bestGridTarget.Value.ModelId,
                 Effort: null,
@@ -489,7 +508,8 @@ public sealed class SmartAutoRouter
         }
 
         // 3. Escalate to heavier local model when multiple local models exist and complex prompt warrants it
-        if (wantEscalation
+        // (skip swapping to a larger local model purely for largeContext — a bigger local model prefills even slower!)
+        if ((wantFrontierDirect || looksComplex)
             && heavyLocal != null
             && preferredLocal != null
             && !string.Equals(heavyLocal.Id, preferredLocal.Id, StringComparison.OrdinalIgnoreCase)
