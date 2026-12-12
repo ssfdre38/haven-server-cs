@@ -495,6 +495,7 @@ public class Program
                Diffusion : {profiler.ActiveDiffusionEngine} ({profiler.ActiveDiffusionUrl})
                64-bit HMB: {(string.IsNullOrEmpty(profiler.SharedHmbVaultPath) ? "auto" : profiler.SharedHmbVaultPath)}
                Mesh VPN  : {(detectedMeshIp != null ? $"{detectedMeshProv} ({detectedMeshIp}){(isMeshOnly ? " [Mesh-Only Lock]" : "")}" : "none detected")}
+               Docs      : https://haven.barrersoftware.com/docs/
             """);
 
         app.Run();

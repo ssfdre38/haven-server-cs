@@ -54,6 +54,10 @@ html,body{height:100%;font-family:'Inter',sans-serif;background:var(--bg);color:
 .nav-item.active{background:var(--accent-dim);color:var(--text);border:1px solid var(--accent-glow)}
 .nav-item svg{width:15px;height:15px;flex-shrink:0;opacity:.75}
 .nav-item.active svg{opacity:1}
+.nav-ext{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:var(--radius-sm);color:var(--text-muted);font-size:13px;font-family:inherit;font-weight:500;text-decoration:none;width:100%;transition:background .15s,color .15s}
+.nav-ext:hover{background:var(--surface2);color:var(--text)}
+.nav-ext svg{width:15px;height:15px;flex-shrink:0;opacity:.75}
+.nav-ext .ext-arrow{margin-left:auto;font-size:11px;opacity:.65}
 .sidebar-foot{padding:12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:9px}
 .user-avatar{width:28px;height:28px;border-radius:50%;flex-shrink:0;background:linear-gradient(135deg,#374151,#4b5563);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#d1d5db}
 .user-meta{flex:1;min-width:0}
@@ -266,6 +270,17 @@ select.form-input{cursor:pointer}
         Update Center
         <span id="nav-update-badge" class="badge badge-accent" style="display:none; margin-left:auto; font-size:9.5px; padding:1px 6px;">New</span>
       </button>
+      <div class="nav-section">Resources</div>
+      <a class="nav-ext" href="https://haven.barrersoftware.com/docs/" target="_blank" rel="noopener noreferrer" title="Haven AI Suite Documentation &amp; Guides">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        Documentation
+        <span class="ext-arrow">↗</span>
+      </a>
+      <a class="nav-ext" href="https://haven.barrersoftware.com/api.html" target="_blank" rel="noopener noreferrer" title="Haven AI Suite REST &amp; OpenAI /v1/* API Reference">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        API Reference
+        <span class="ext-arrow">↗</span>
+      </a>
     </nav>
     <div class="sidebar-foot">
       <div class="user-avatar" id="sidebar-avatar">A</div>
@@ -316,6 +331,7 @@ select.form-input{cursor:pointer}
                 <button class="btn btn-sm" onclick="adminHubStarterPack()">🚀 Install Recommended Starter Pack</button>
                 <button class="btn btn-sm" onclick="switchTab('backends')">→ Configure Backends</button>
                 <button class="btn btn-sm" onclick="checkBackendDetection()">↺ Check Again</button>
+                <a class="btn btn-sm" href="https://haven.barrersoftware.com/docs/" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📖 Setup Docs ↗</a>
               </div>
             </div>
           </div>

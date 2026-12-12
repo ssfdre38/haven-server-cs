@@ -10,7 +10,11 @@
 
 [![License: AGPLv3 / Commercial](https://img.shields.io/badge/License-AGPLv3%20%2F%20Commercial-blue.svg)](LICENSE)
 [![.NET 10](https://img.shields.io/badge/.NET-10-purple)](https://dotnet.microsoft.com/download)
-[![Haven Stack](https://img.shields.io/badge/Haven%20Stack-End--to--End%20Sovereign-06b6d4)](https://barrersoftware.com/products.html)
+[![Haven Stack](https://img.shields.io/badge/Haven%20Stack-End--to--End%20Sovereign-06b6d4)](https://haven.barrersoftware.com/)
+[![Documentation](https://img.shields.io/badge/Docs-Haven%20AI%20Suite%20Guides-ec4899)](https://haven.barrersoftware.com/docs/)
+[![API Reference](https://img.shields.io/badge/API-OpenAI%20%2Fv1%2F*%20%26%20REST-8b5cf6)](https://haven.barrersoftware.com/api.html)
+
+**Quick Links:** [Official Portal](https://haven.barrersoftware.com/) · [Documentation & Guides](https://haven.barrersoftware.com/docs/) · [Full REST & OpenAI API Reference](https://haven.barrersoftware.com/api.html) · [Latest Releases](https://github.com/ssfdre38/haven-server-cs/releases/latest)
 
 ---
 
