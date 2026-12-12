@@ -34,7 +34,7 @@ jobs:
               tag="$input_tag"
               publish="true"
             else
-              tag="v2.1.0-ci"
+              tag="v2.1.1-ci"
               publish="false"
             fi
           else
