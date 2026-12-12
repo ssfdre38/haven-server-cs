@@ -341,6 +341,17 @@ public sealed class SmartAutoRouter
         return true;
     }
 
+    private static int EstimateQuantCostScore(string? modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName)) return 0;
+        var lower = modelName.ToLowerInvariant();
+        if (lower.Contains("fp32") || lower.Contains("f32")) return 12;
+        if (lower.Contains("bf16") || lower.Contains("fp16") || lower.Contains("f16")) return 10;
+        if (lower.Contains("q8")) return 4;
+        if (lower.Contains("q6") || lower.Contains("q5")) return 2;
+        return 0;
+    }
+
     private static ModelDescriptor? PickBestLocalModel(List<ModelDescriptor> localModels, string? configuredDefault)
     {
         if (localModels.Count == 0) return null;
@@ -359,8 +370,15 @@ public sealed class SmartAutoRouter
             if (match != null) return match;
         }
 
-        // For everyday local-first chat, pick the fastest (smallest) chat-capable local model when multiple exist
-        return chatPool.OrderBy(m => EstimateModelSizeScore(m.Name)).First();
+        // Prefer a model that is ALREADY hot-loaded in RAM/VRAM to avoid unnecessary cold hot-swaps
+        var hotLoaded = chatPool.FirstOrDefault(m => m.IsActive);
+        if (hotLoaded != null) return hotLoaded;
+
+        // Otherwise pick the fastest (smallest, preferring quantized over BF16/FP16) local chat model
+        return chatPool
+            .OrderBy(m => EstimateModelSizeScore(m.Name))
+            .ThenBy(m => EstimateQuantCostScore(m.Name))
+            .First();
     }
 
     private static ModelDescriptor? PickHeaviestLocalModel(List<ModelDescriptor> localModels)

@@ -15,7 +15,8 @@ public record ModelDescriptor(
     int BackendId,
     string BackendName,
     string BackendType,
-    List<string>? Efforts = null
+    List<string>? Efforts = null,
+    bool IsActive = false
 );
 
 // ── Backend interface ─────────────────────────────────────────────────────────
@@ -870,10 +871,16 @@ public class BackendManager
                         return new List<ModelDescriptor>();
                     }
                     var names = await listTask;
+                    var activeModel = instance is HavenCppBackend hcb ? hcb.ActiveModel : null;
                     return names
                         .Where(n => !IsNonChatHelperModel(n))
                         .Select(n => new ModelDescriptor(
-                            MakeModelId(row.Id, n), n, row.Id, row.Name, row.Type)).ToList();
+                            MakeModelId(row.Id, n),
+                            n,
+                            row.Id,
+                            row.Name,
+                            row.Type,
+                            IsActive: !string.IsNullOrEmpty(activeModel) && string.Equals(activeModel, n, StringComparison.OrdinalIgnoreCase))).ToList();
                 }
                 catch (Exception ex)
                 {

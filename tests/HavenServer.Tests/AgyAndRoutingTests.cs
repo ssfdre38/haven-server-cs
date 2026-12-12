@@ -310,6 +310,27 @@ public sealed class AgyAndRoutingTests
             "/think architect a distributed SQL query optimizer with C++ benchmark",
             locals, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
         Assert.Equal("1:ava-26b-q4", complex.TargetModelId);
+
+        // Prefer already hot-loaded (IsActive) local model over forcing a cold swap
+        var withHot = new List<ModelDescriptor>
+        {
+            new("1:gemma4-e2b-bf16", "gemma4-e2b-bf16", 1, "haven-cpp", "haven_cpp", IsActive: false),
+            new("1:gemma4-e2b-iq4xs-turbo", "gemma4-e2b-iq4xs-turbo", 1, "haven-cpp", "haven_cpp", IsActive: false),
+            new("1:gemma4-12b-q3ks-nano", "gemma4-12b-q3ks-nano", 1, "haven-cpp", "haven_cpp", IsActive: true)
+        };
+        var hotPick = SmartAutoRouter.RouteWithCandidates(
+            "hi", withHot, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.Equal("1:gemma4-12b-q3ks-nano", hotPick.TargetModelId);
+
+        // When none is hot-loaded, prefer quantized (IQ4) over unquantized BF16 of same param size
+        var coldOnly = new List<ModelDescriptor>
+        {
+            new("1:gemma4-e2b-bf16", "gemma4-e2b-bf16", 1, "haven-cpp", "haven_cpp", IsActive: false),
+            new("1:gemma4-e2b-iq4xs-turbo", "gemma4-e2b-iq4xs-turbo", 1, "haven-cpp", "haven_cpp", IsActive: false)
+        };
+        var quantPick = SmartAutoRouter.RouteWithCandidates(
+            "hi", coldOnly, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.Equal("1:gemma4-e2b-iq4xs-turbo", quantPick.TargetModelId);
     }
 
     [Fact]
