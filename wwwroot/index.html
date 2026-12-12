@@ -312,6 +312,27 @@
   #scroll-btn { position: fixed; bottom: 100px; right: 24px; width: 36px; height: 36px; background: var(--surface); border: 1px solid var(--border); border-radius: 50%; color: var(--text-muted); cursor: pointer; display: none; align-items: center; justify-content: center; box-shadow: var(--shadow); transition: background 0.15s, color 0.15s; z-index: 50; }
   #scroll-btn.show { display: flex; }
   #scroll-btn:hover { background: var(--surface2); color: var(--text); }
+
+  /* AGY Interactive Permission Approval Card */
+  .agy-perm-card { margin: 12px 0; padding: 14px 16px; border-radius: 12px; background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.45); display: flex; flex-direction: column; gap: 10px; }
+  .agy-perm-card.approved { background: rgba(16, 185, 129, 0.08); border-color: rgba(16, 185, 129, 0.4); }
+  .agy-perm-card.denied { background: rgba(239, 68, 68, 0.08); border-color: rgba(239, 68, 68, 0.4); }
+  .agy-perm-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .agy-perm-title { font-size: 13.5px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 8px; }
+  .agy-perm-badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: rgba(245, 158, 11, 0.2); color: #fcd34d; text-transform: uppercase; letter-spacing: 0.04em; }
+  .agy-perm-card.approved .agy-perm-badge { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+  .agy-perm-card.denied .agy-perm-badge { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+  .agy-perm-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #c4b5fd; word-break: break-all; }
+  .agy-perm-pre { background: #0a0c12; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #e2e8f0; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
+  .agy-perm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .agy-perm-btn { padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; font-family: inherit; cursor: pointer; border: 1px solid var(--border); background: var(--surface2); color: var(--text); transition: all 0.15s; }
+  .agy-perm-btn.allow { background: rgba(16, 185, 129, 0.18); border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; }
+  .agy-perm-btn.allow:hover:not(:disabled) { background: rgba(16, 185, 129, 0.32); }
+  .agy-perm-btn.always { background: rgba(139, 92, 246, 0.18); border-color: rgba(139, 92, 246, 0.5); color: #d8b4fe; }
+  .agy-perm-btn.always:hover:not(:disabled) { background: rgba(139, 92, 246, 0.32); }
+  .agy-perm-btn.deny { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+  .agy-perm-btn.deny:hover:not(:disabled) { background: rgba(239, 68, 68, 0.3); }
+  .agy-perm-btn:disabled { opacity: 0.5; cursor: default; }
 </style>
 </head>
 <body>
@@ -1430,6 +1451,10 @@ function connectWebSocket() {
       if (document.getElementById('voice-speak-toggle')?.checked && body) {
         speakAssistantReply(body);
       }
+    } else if (msg.type === 'agy_permission_request') {
+      renderAgyPermissionCard(msg);
+    } else if (msg.type === 'agy_permission_resolved') {
+      updateAgyPermissionCard(msg.approval_id, msg.decision === 'approved', null);
     } else if (msg.type === 'models_updated') {
       const added = Array.isArray(msg.added) ? msg.added.length : 0;
       const removed = Array.isArray(msg.removed) ? msg.removed.length : 0;
@@ -1443,6 +1468,83 @@ function connectWebSocket() {
 }
 
 // ── Sending ────────────────────────────────────────────────────────────────
+function renderAgyPermissionCard(req) {
+  const container = document.getElementById('messages-inner');
+  if (!container) return;
+  const card = document.createElement('div');
+  card.className = 'agy-perm-card';
+  card.id = 'agy-perm-' + req.approval_id;
+
+  const esc = s => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  let preview = '';
+  if (req.diff_old || req.diff_new) {
+    const parts = [];
+    if (req.diff_old) parts.push('--- BEFORE ---\n' + req.diff_old);
+    if (req.diff_new) parts.push('+++ AFTER +++\n' + req.diff_new);
+    preview = parts.join('\n\n');
+  } else if (req.args) {
+    preview = req.args;
+  }
+
+  const allowOpt = (req.options || []).find(o => (o.kind || '').includes('allow'))?.option_id || 'allow';
+  const denyOpt = (req.options || []).find(o => (o.kind || '').includes('reject') || o.option_id === 'deny')?.option_id || 'deny';
+  const hasSuggested = !!req.suggested_rule;
+
+  card.innerHTML = `
+    <div class="agy-perm-head">
+      <div class="agy-perm-title">🛡️ AGY Permission Request — <span>${esc(req.tool_name || 'tool')}</span>${req.title ? ' · ' + esc(req.title) : ''}</div>
+      <span class="agy-perm-badge" data-role="badge">Awaiting Approval</span>
+    </div>
+    ${req.path ? `<div class="agy-perm-path">📄 ${esc(req.path)}</div>` : ''}
+    ${preview ? `<pre class="agy-perm-pre">${esc(preview)}</pre>` : ''}
+    <div class="agy-perm-actions">
+      <button type="button" class="agy-perm-btn allow" data-act="allow">✅ Allow Once</button>
+      ${hasSuggested ? `<button type="button" class="agy-perm-btn always" data-act="always" title="Save ${esc(req.suggested_rule)} to Haven AGY Allow rules">⭐ Always Allow (${esc(req.suggested_rule)})</button>` : ''}
+      <button type="button" class="agy-perm-btn deny" data-act="deny">⛔ Deny</button>
+    </div>
+  `;
+
+  card.querySelector('[data-act="allow"]')?.addEventListener('click', () => submitAgyApproval(req.approval_id, allowOpt, true, false));
+  card.querySelector('[data-act="always"]')?.addEventListener('click', () => submitAgyApproval(req.approval_id, allowOpt, true, true));
+  card.querySelector('[data-act="deny"]')?.addEventListener('click', () => submitAgyApproval(req.approval_id, denyOpt, false, false));
+
+  container.appendChild(card);
+  scrollBottom();
+  toast(`🛡️ AGY wants permission: ${req.tool_name || 'tool'}`, 'info');
+}
+
+async function submitAgyApproval(approvalId, optionId, approve, rememberRule) {
+  const card = document.getElementById('agy-perm-' + approvalId);
+  if (card) card.querySelectorAll('button').forEach(b => b.disabled = true);
+  try {
+    const resp = await fetch('/api/agy/approvals/' + encodeURIComponent(approvalId), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+      body: JSON.stringify({ approve, option_id: optionId, remember_rule: rememberRule })
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    updateAgyPermissionCard(approvalId, approve, data.saved_rule || null);
+  } catch (err) {
+    toast('Approval error: ' + err.message, 'error');
+    if (card) card.querySelectorAll('button').forEach(b => b.disabled = false);
+  }
+}
+
+function updateAgyPermissionCard(approvalId, approved, savedRule) {
+  const card = document.getElementById('agy-perm-' + approvalId);
+  if (!card) return;
+  card.classList.remove('approved', 'denied');
+  card.classList.add(approved ? 'approved' : 'denied');
+  const badge = card.querySelector('[data-role="badge"]');
+  if (badge) {
+    badge.textContent = approved
+      ? (savedRule ? `Approved · Saved ${savedRule}` : 'Approved')
+      : 'Denied';
+  }
+  card.querySelectorAll('button').forEach(b => b.disabled = true);
+}
+
 function buildFileContext(attachments) {
   const textFiles = attachments.filter(a => !a.isImage && a.textContent);
   if (!textFiles.length) return '';

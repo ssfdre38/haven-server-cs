@@ -398,10 +398,11 @@ select.form-input{cursor:pointer}
               <tr><td>Login Auth &amp; Quota</td><td id="agy-auth-summary" class="mono txt-muted">—</td></tr>
               <tr><td>Warm Resident Workers</td><td id="agy-workers-summary" class="mono txt-muted">0 active</td></tr>
               <tr><td>Catalog Cache &amp; Wake TTL</td><td id="agy-catalog-summary" class="mono txt-muted">—</td></tr>
+              <tr><td>Isolated Policy File</td><td id="agy-policy-path" class="mono txt-muted" style="font-size:11px;">—</td></tr>
               <tr id="agy-changes-row" style="display:none;"><td>Latest Model Diff</td><td id="agy-changes-detail" class="mono txt-muted">—</td></tr>
             </table>
             <div class="form-row" style="gap:10px; flex-wrap:wrap; margin-bottom:10px;">
-              <div class="form-group" style="min-width:160px;">
+              <div class="form-group" style="min-width:150px;">
                 <label class="form-label">Subsystem Enabled</label>
                 <select id="agy-enabled" class="form-input">
                   <option value="true">Active (Auto-Hooked)</option>
@@ -409,16 +410,24 @@ select.form-input{cursor:pointer}
                 </select>
               </div>
               <div class="form-group" style="min-width:170px;">
+                <label class="form-label">Transport Engine</label>
+                <select id="agy-transport" class="form-input">
+                  <option value="acp">acp (Interactive Approvals + Diffs)</option>
+                  <option value="print">print (Legacy Headless Stream)</option>
+                </select>
+              </div>
+              <div class="form-group" style="min-width:190px;">
                 <label class="form-label">Permission Mode</label>
                 <select id="agy-perm-mode" class="form-input">
-                  <option value="sandbox">sandbox (Safest · Restricted)</option>
+                  <option value="ask">ask (Prompt Every Edit &amp; Cmd)</option>
+                  <option value="sandbox">sandbox (Sandboxed · Ask Outside)</option>
                   <option value="plan">plan (Read-Only Planning)</option>
-                  <option value="accept-edits">accept-edits (Code Edits)</option>
-                  <option value="auto">auto (Standard Agent)</option>
+                  <option value="accept-edits">accept-edits (Auto Workspace Edits)</option>
+                  <option value="auto">auto (Sandbox + Smart Auto)</option>
                   <option value="full">full (--dangerously-skip-permissions)</option>
                 </select>
               </div>
-              <div class="form-group" style="min-width:130px;">
+              <div class="form-group" style="min-width:120px;">
                 <label class="form-label">Reasoning Effort</label>
                 <select id="agy-effort" class="form-input">
                   <option value="default">default</option>
@@ -429,18 +438,25 @@ select.form-input{cursor:pointer}
                   <option value="max">max</option>
                 </select>
               </div>
-              <div class="form-group" style="min-width:150px;">
+              <div class="form-group" style="min-width:155px;">
                 <label class="form-label">Access Policy</label>
                 <select id="agy-admin-only" class="form-input">
                   <option value="true">Admin / agy_access Only</option>
                   <option value="false">All Authenticated Users</option>
                 </select>
               </div>
+              <div class="form-group" style="min-width:175px;">
+                <label class="form-label">Haven Self-Protection</label>
+                <select id="agy-protect-haven" class="form-input">
+                  <option value="true">Enabled (Shield config.json &amp; DB)</option>
+                  <option value="false">Disabled (Unrestricted)</option>
+                </select>
+              </div>
             </div>
-            <div class="form-row" style="gap:10px; align-items:flex-end; flex-wrap:wrap;">
+            <div class="form-row" style="gap:10px; align-items:flex-end; flex-wrap:wrap; margin-bottom:10px;">
               <div class="form-group" style="flex:1; min-width:220px;">
                 <label class="form-label">Workspace Directory</label>
-                <input type="text" id="agy-workspace" class="form-input mono" placeholder="C:\Users\admin\source">
+                <input type="text" id="agy-workspace" class="form-input mono" placeholder="C:\Users\admin\HavenSuite\agy-workspace">
               </div>
               <div class="form-group" style="width:110px;">
                 <label class="form-label">Max Workers</label>
@@ -454,6 +470,30 @@ select.form-input{cursor:pointer}
                 <button class="btn btn-primary" onclick="saveAgyConfig()">Save &amp; Apply</button>
               </div>
             </div>
+            <details style="border:1px solid var(--border); border-radius:8px; padding:10px 12px; background:rgba(255,255,255,0.02);">
+              <summary style="cursor:pointer; font-size:12px; font-weight:600; color:var(--text);">🛡️ Fine-Grained Permission Rules (Deny &gt; Ask &gt; Allow) &amp; Extra Workspace Dirs</summary>
+              <p style="font-size:11.5px; color:var(--text-muted); margin:8px 0 10px 0;">
+                One rule per line using Antigravity syntax: <code class="mono">read_file(path)</code>, <code class="mono">write_file(path)</code>, <code class="mono">command(git)</code>, <code class="mono">read_url(domain)</code>, <code class="mono">mcp(server/*)</code>. Isolated from your personal CLI settings.
+              </p>
+              <div class="form-row" style="gap:10px; flex-wrap:wrap;">
+                <div class="form-group" style="flex:1; min-width:200px;">
+                  <label class="form-label" style="color:#6ee7b7;">Allow Rules (Auto-Approved)</label>
+                  <textarea id="agy-allow-rules" class="form-input mono" rows="3" placeholder="command(git)&#10;command(dotnet)"></textarea>
+                </div>
+                <div class="form-group" style="flex:1; min-width:200px;">
+                  <label class="form-label" style="color:#fcd34d;">Ask Rules (Prompt in Chat UI)</label>
+                  <textarea id="agy-ask-rules" class="form-input mono" rows="3" placeholder="write_file(*)&#10;command(*)"></textarea>
+                </div>
+                <div class="form-group" style="flex:1; min-width:200px;">
+                  <label class="form-label" style="color:#fca5a5;">Deny Rules (Hard Blocked)</label>
+                  <textarea id="agy-deny-rules" class="form-input mono" rows="3" placeholder="command(rm -rf)&#10;command(sudo)"></textarea>
+                </div>
+              </div>
+              <div class="form-group" style="margin-top:8px;">
+                <label class="form-label">Additional Workspace Directories (<code>--add-dir</code>, one per line)</label>
+                <textarea id="agy-add-dirs" class="form-input mono" rows="2" placeholder="C:\Users\admin\source\my-project"></textarea>
+              </div>
+            </details>
           </div>
         </div>
         <div class="card">
@@ -2047,18 +2087,35 @@ function renderAgyStatus(agy, syncFormInputs = false) {
         }
       }
 
-      const formIds = ['agy-enabled', 'agy-perm-mode', 'agy-effort', 'agy-admin-only', 'agy-workspace', 'agy-max-workers', 'agy-sync-min'];
+      const polEl = document.getElementById('agy-policy-path');
+      if (polEl) {
+        const protectTag = agy.protect_haven_files === false ? 'unprotected' : 'Haven self-protection ON';
+        const pendTag = (agy.pending_approvals || 0) > 0 ? ` · ${agy.pending_approvals} pending approval(s)` : '';
+        polEl.textContent = `${agy.policy_settings_path || 'haven-policy/settings.json'} · ${agy.transport_mode || 'acp'} · ${protectTag}${pendTag}`;
+      }
+
+      const formIds = [
+        'agy-enabled', 'agy-transport', 'agy-perm-mode', 'agy-effort', 'agy-admin-only',
+        'agy-protect-haven', 'agy-workspace', 'agy-max-workers', 'agy-sync-min',
+        'agy-allow-rules', 'agy-ask-rules', 'agy-deny-rules', 'agy-add-dirs'
+      ];
       const activeId = document.activeElement?.id || '';
       const userEditingForm = formIds.includes(activeId);
       if ((syncFormInputs || !_agyFormInitialized) && !userEditingForm) {
         _agyFormInitialized = true;
         document.getElementById('agy-enabled').value = agy.enabled ? 'true' : 'false';
+        document.getElementById('agy-transport').value = agy.transport_mode || 'acp';
         document.getElementById('agy-perm-mode').value = agy.permission_mode || 'sandbox';
         document.getElementById('agy-effort').value = agy.effort || 'default';
         document.getElementById('agy-admin-only').value = agy.admin_only === false ? 'false' : 'true';
+        document.getElementById('agy-protect-haven').value = agy.protect_haven_files === false ? 'false' : 'true';
         document.getElementById('agy-workspace').value = agy.workspace_dir || '';
         document.getElementById('agy-max-workers').value = agy.max_workers ?? 4;
         document.getElementById('agy-sync-min').value = agy.sync_interval_minutes ?? 30;
+        document.getElementById('agy-allow-rules').value = (agy.allow_rules || []).join('\n');
+        document.getElementById('agy-ask-rules').value = (agy.ask_rules || []).join('\n');
+        document.getElementById('agy-deny-rules').value = (agy.deny_rules || []).join('\n');
+        document.getElementById('agy-add-dirs').value = (agy.additional_dirs || []).join('\n');
       }
     }
   }
@@ -2141,14 +2198,22 @@ async function loadHavenStackStatus(syncFormInputs = false) {
 
 async function saveAgyConfig() {
   try {
+    const parseLines = (id) => (document.getElementById(id)?.value || '')
+      .split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     const body = {
       enabled: document.getElementById('agy-enabled').value === 'true',
+      transport_mode: document.getElementById('agy-transport').value,
       permission_mode: document.getElementById('agy-perm-mode').value,
       effort: document.getElementById('agy-effort').value,
       admin_only: document.getElementById('agy-admin-only').value === 'true',
+      protect_haven_files: document.getElementById('agy-protect-haven').value === 'true',
       workspace_dir: document.getElementById('agy-workspace').value.trim(),
       max_workers: parseInt(document.getElementById('agy-max-workers').value || '4', 10),
-      sync_interval_minutes: parseInt(document.getElementById('agy-sync-min').value || '30', 10)
+      sync_interval_minutes: parseInt(document.getElementById('agy-sync-min').value || '30', 10),
+      allow_rules: parseLines('agy-allow-rules'),
+      ask_rules: parseLines('agy-ask-rules'),
+      deny_rules: parseLines('agy-deny-rules'),
+      additional_dirs: parseLines('agy-add-dirs')
     };
     const resp = await fetch('/api/agy/config', {
       method: 'PUT',

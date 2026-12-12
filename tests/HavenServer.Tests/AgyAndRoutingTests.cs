@@ -203,4 +203,69 @@ public sealed class AgyAndRoutingTests
         Assert.True(noLocal.IsGrid);
         Assert.Equal("no_local_model_grid_fallback", noLocal.Reason);
     }
+
+    [Theory]
+    [InlineData("command(git)", true)]
+    [InlineData("write_file(C:/Users/admin/source)", true)]
+    [InlineData("read_file(*)", true)]
+    [InlineData("mcp(github/*)", true)]
+    [InlineData("invalid_action(foo)", false)]
+    [InlineData("command()", false)]
+    [InlineData("rm -rf /", false)]
+    public void AgyPolicyBuilder_IsValidRule_ValidatesAntigravitySyntax(string rule, bool expected)
+    {
+        Assert.Equal(expected, AgyPolicyBuilder.IsValidRule(rule));
+    }
+
+    [Fact]
+    public void AgyPolicyBuilder_BuildPolicySettingsJson_EnforcesAskModeAndHavenSelfProtection()
+    {
+        var tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "haven_policy_test_root");
+        var json = AgyPolicyBuilder.BuildPolicySettingsJson(
+            permissionMode: "ask",
+            protectHavenFiles: true,
+            allowRules: ["command(git)", "bogus_rule"],
+            askRules: ["read_url(*)"],
+            denyRules: ["command(rm -rf)"],
+            extraProtectedRoots: [tempRoot]);
+
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        Assert.Equal("request-review", root.GetProperty("toolPermission").GetString());
+        Assert.True(root.GetProperty("enableTerminalSandbox").GetBoolean());
+        Assert.False(root.GetProperty("allowNonWorkspaceAccess").GetBoolean());
+
+        var perms = root.GetProperty("permissions");
+        var allow = perms.GetProperty("allow").EnumerateArray().Select(e => e.GetString()).ToList();
+        var ask = perms.GetProperty("ask").EnumerateArray().Select(e => e.GetString()).ToList();
+        var deny = perms.GetProperty("deny").EnumerateArray().Select(e => e.GetString()).ToList();
+
+        Assert.Contains("command(git)", allow);
+        Assert.DoesNotContain("bogus_rule", allow);
+        Assert.Contains("write_file(*)", ask);
+        Assert.Contains("command(*)", ask);
+        Assert.Contains("read_url(*)", ask);
+        Assert.Contains("command(rm -rf)", deny);
+        Assert.Contains(deny, d => d != null && d.StartsWith("read_file(") && d.EndsWith("/config.json)"));
+        Assert.Contains(deny, d => d != null && d.StartsWith("write_file(") && d.EndsWith("/haven_server.db)"));
+    }
+
+    [Fact]
+    public void AgyPolicyBuilder_SuggestRuleForRequest_ScopesWritesAndCommandsSafely()
+    {
+        var writeReq = new AgyPermissionRequest(
+            "apr_1", "conv_1", 1, "call_1", "write_file", "edit", "File app.cs",
+            System.IO.Path.Combine(System.IO.Path.GetTempPath(), "app.cs"),
+            null, "hello", null, [], System.DateTimeOffset.UtcNow);
+        var writeRule = AgyPolicyBuilder.SuggestRuleForRequest(writeReq);
+        Assert.NotNull(writeRule);
+        Assert.StartsWith("write_file(", writeRule);
+        Assert.EndsWith("/app.cs)", writeRule);
+
+        var cmdReq = new AgyPermissionRequest(
+            "apr_2", "conv_1", 1, "call_2", "run_command", "execute", "git status",
+            null, null, null, """{"CommandLine":"git status --short"}""", [], System.DateTimeOffset.UtcNow);
+        Assert.Equal("command(git)", AgyPolicyBuilder.SuggestRuleForRequest(cmdReq));
+    }
 }

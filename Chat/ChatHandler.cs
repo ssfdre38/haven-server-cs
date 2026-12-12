@@ -316,7 +316,7 @@ public class ChatHandler
                                 throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
 
                             int agyToolIter = 0;
-                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, cts.Token).WithCancellation(cts.Token))
+                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, interactiveApprovals: true, ownerUserId: userId, cts.Token).WithCancellation(cts.Token))
                             {
                                 if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                                 {
@@ -330,6 +330,34 @@ public class ChatHandler
                                 else if (evt.Kind == "tool_call" && !string.IsNullOrEmpty(evt.ToolName))
                                 {
                                     await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = $"agy:{evt.ToolName}", args = evt.ToolArgs ?? "", iteration = ++agyToolIter }, cts.Token);
+                                }
+                                else if (evt.Kind == "permission_request" && evt.Permission != null)
+                                {
+                                    var pr = evt.Permission;
+                                    await SendJsonLocked(ws, sendLock, new
+                                    {
+                                        type = "agy_permission_request",
+                                        approval_id = pr.ApprovalId,
+                                        tool_name = pr.ToolName,
+                                        kind = pr.Kind,
+                                        title = pr.Title,
+                                        path = pr.Path,
+                                        diff_old = pr.DiffOld,
+                                        diff_new = pr.DiffNew,
+                                        args = pr.ArgsJson,
+                                        suggested_rule = AgyPolicyBuilder.SuggestRuleForRequest(pr),
+                                        options = pr.Options.Select(o => new { option_id = o.OptionId, name = o.Name, kind = o.Kind }).ToList()
+                                    }, cts.Token);
+                                }
+                                else if (evt.Kind == "permission_resolved" && evt.Permission != null)
+                                {
+                                    await SendJsonLocked(ws, sendLock, new
+                                    {
+                                        type = "agy_permission_resolved",
+                                        approval_id = evt.Permission.ApprovalId,
+                                        decision = evt.Text,
+                                        option_id = evt.ToolArgs
+                                    }, cts.Token);
                                 }
                                 else if (evt.Kind == "error")
                                 {

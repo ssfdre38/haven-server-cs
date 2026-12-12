@@ -44,10 +44,11 @@ public sealed record AgyCatalogDiff(
 );
 
 public sealed record AgyStreamEvent(
-    string Kind, // "delta" | "tool_call" | "warning" | "error"
+    string Kind, // "delta" | "tool_call" | "warning" | "error" | "permission_request" | "permission_resolved"
     string Text,
     string? ToolName = null,
-    string? ToolArgs = null
+    string? ToolArgs = null,
+    AgyPermissionRequest? Permission = null
 );
 
 public sealed record AgyWorkerSnapshot(
@@ -58,7 +59,8 @@ public sealed record AgyWorkerSnapshot(
     string PermissionMode,
     bool IsBusy,
     int TurnCount,
-    double IdleSeconds
+    double IdleSeconds,
+    string Transport = "acp"
 );
 
 /// <summary>
@@ -102,7 +104,12 @@ public sealed class AgyCliSubsystem : IDisposable
 
     private static readonly HashSet<string> ValidPermissionModes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "sandbox", "plan", "accept-edits", "auto", "full"
+        "ask", "sandbox", "plan", "accept-edits", "auto", "full"
+    };
+
+    private static readonly HashSet<string> ValidTransportModes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "acp", "print"
     };
 
     private static readonly HashSet<string> ValidEfforts = new(StringComparer.OrdinalIgnoreCase)
@@ -119,7 +126,8 @@ public sealed class AgyCliSubsystem : IDisposable
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly IConfiguration _config;
-    private readonly ConcurrentDictionary<string, AgyResidentWorker> _workers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, IAgyWorker> _workers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (AgyPermissionRequest Request, TaskCompletionSource<string> Tcs)> _pendingApprovals = new(StringComparer.Ordinal);
     private readonly Timer _maintenanceTimer;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private readonly object _refreshSync = new();
@@ -154,10 +162,17 @@ public sealed class AgyCliSubsystem : IDisposable
     public bool IsDetected { get; private set; }
     public string? BinaryPath { get; private set; }
     public bool Enabled { get; private set; }
+    public string TransportMode { get; private set; } = "acp";
     public string PermissionMode { get; private set; } = "sandbox";
     public string DefaultEffort { get; private set; } = "default";
-    public string WorkspaceDir { get; private set; } = AppContext.BaseDirectory;
+    public string WorkspaceDir { get; private set; } = AgyPolicyBuilder.GetDefaultWorkspaceDir();
     public bool AdminOnly { get; private set; } = true;
+    public bool ProtectHavenFiles { get; private set; } = true;
+    public List<string> AdditionalDirs { get; private set; } = [];
+    public List<string> AllowRules { get; private set; } = [];
+    public List<string> AskRules { get; private set; } = [];
+    public List<string> DenyRules { get; private set; } = [];
+    public string PolicySettingsPath { get; private set; } = AgyPolicyBuilder.GetPolicySettingsPath();
     public int MaxWorkers { get; private set; } = 4;
     public int IdleTimeoutMinutes { get; private set; } = 15;
     public int ModelSyncIntervalMinutes { get; private set; } = 30;
@@ -217,6 +232,10 @@ public sealed class AgyCliSubsystem : IDisposable
 
     private void LoadSettingsFromConfig()
     {
+        var transport = _config["AgySubsystem:TransportMode"]?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(transport) && ValidTransportModes.Contains(transport))
+            TransportMode = transport;
+
         var perm = _config["AgySubsystem:PermissionMode"]?.Trim().ToLowerInvariant();
         if (!string.IsNullOrEmpty(perm) && ValidPermissionModes.Contains(perm))
             PermissionMode = perm;
@@ -230,9 +249,135 @@ public sealed class AgyCliSubsystem : IDisposable
             WorkspaceDir = ws;
 
         AdminOnly = _config.GetValue("AgySubsystem:AdminOnly", true);
+        ProtectHavenFiles = _config.GetValue("AgySubsystem:ProtectHavenFiles", true);
         MaxWorkers = Math.Clamp(_config.GetValue("AgySubsystem:MaxWorkers", 4), 1, 16);
         IdleTimeoutMinutes = Math.Clamp(_config.GetValue("AgySubsystem:IdleTimeoutMinutes", 15), 2, 120);
         ModelSyncIntervalMinutes = Math.Clamp(_config.GetValue("AgySubsystem:ModelSyncIntervalMinutes", 30), 5, 1440);
+
+        AdditionalDirs = ReadConfigStringList("AgySubsystem:AdditionalDirs")
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Select(d => d.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        AllowRules = AgyPolicyBuilder.NormalizeRules(ReadConfigStringList("AgySubsystem:AllowRules"));
+        AskRules = AgyPolicyBuilder.NormalizeRules(ReadConfigStringList("AgySubsystem:AskRules"));
+        DenyRules = AgyPolicyBuilder.NormalizeRules(ReadConfigStringList("AgySubsystem:DenyRules"));
+
+        SyncIsolatedPolicyFile();
+    }
+
+    private List<string> ReadConfigStringList(string key)
+    {
+        var sec = _config.GetSection(key);
+        var vals = sec.GetChildren().Select(c => c.Value).Where(v => !string.IsNullOrWhiteSpace(v)).Cast<string>().ToList();
+        if (vals.Count > 0) return vals;
+        var raw = _config[key];
+        if (!string.IsNullOrWhiteSpace(raw))
+            return raw.Split(['\r', '\n', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        return [];
+    }
+
+    public void SyncIsolatedPolicyFile()
+    {
+        try
+        {
+            var json = AgyPolicyBuilder.BuildPolicySettingsJson(
+                PermissionMode,
+                ProtectHavenFiles,
+                AllowRules,
+                AskRules,
+                DenyRules);
+            PolicySettingsPath = AgyPolicyBuilder.WriteIsolatedPolicyFile(json);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[agy-subsystem] Failed writing isolated policy file: {ex.Message}");
+        }
+    }
+
+    public List<object> GetPendingApprovalsSnapshot(int? ownerUserId = null, bool isAdmin = false)
+    {
+        return _pendingApprovals.Values
+            .Select(v => v.Request)
+            .Where(r => isAdmin || (ownerUserId.HasValue && r.OwnerUserId == ownerUserId.Value))
+            .OrderBy(r => r.CreatedAtUtc)
+            .Select(r => (object)new
+            {
+                approval_id = r.ApprovalId,
+                conversation_id = r.ConversationId,
+                owner_user_id = r.OwnerUserId,
+                tool_call_id = r.ToolCallId,
+                tool_name = r.ToolName,
+                kind = r.Kind,
+                title = r.Title,
+                path = r.Path,
+                diff_old = r.DiffOld,
+                diff_new = r.DiffNew,
+                args = r.ArgsJson,
+                suggested_rule = AgyPolicyBuilder.SuggestRuleForRequest(r),
+                options = r.Options.Select(o => new { option_id = o.OptionId, name = o.Name, kind = o.Kind }).ToList(),
+                created_at_utc = r.CreatedAtUtc.ToString("o")
+            })
+            .ToList();
+    }
+
+    public (bool Ok, string Message, string? SavedRule) ResolvePermission(
+        string approvalId,
+        string? optionId,
+        bool approve,
+        int actorUserId,
+        bool actorIsAdmin,
+        bool rememberRule = false)
+    {
+        if (!_pendingApprovals.TryGetValue(approvalId, out var entry))
+            return (false, $"Pending approval '{approvalId}' was not found or already resolved.", null);
+
+        if (!actorIsAdmin && entry.Request.OwnerUserId != actorUserId)
+            return (false, "You are not authorized to resolve this permission request.", null);
+
+        if (!_pendingApprovals.TryRemove(approvalId, out entry))
+            return (false, $"Pending approval '{approvalId}' was already resolved.", null);
+
+        var req = entry.Request;
+        string chosen;
+        if (!string.IsNullOrWhiteSpace(optionId) &&
+            req.Options.Any(o => o.OptionId.Equals(optionId, StringComparison.OrdinalIgnoreCase)))
+        {
+            chosen = req.Options.First(o => o.OptionId.Equals(optionId, StringComparison.OrdinalIgnoreCase)).OptionId;
+        }
+        else if (approve)
+        {
+            chosen = req.Options.FirstOrDefault(o => o.Kind.Contains("allow", StringComparison.OrdinalIgnoreCase))?.OptionId
+                ?? req.Options.FirstOrDefault()?.OptionId ?? "allow";
+        }
+        else
+        {
+            chosen = req.Options.FirstOrDefault(o => o.Kind.Contains("reject", StringComparison.OrdinalIgnoreCase) || o.OptionId.Equals("deny", StringComparison.OrdinalIgnoreCase))?.OptionId
+                ?? req.Options.LastOrDefault()?.OptionId ?? "deny";
+        }
+
+        string? savedRule = null;
+        if (rememberRule)
+        {
+            var suggested = AgyPolicyBuilder.SuggestRuleForRequest(req);
+            if (!string.IsNullOrEmpty(suggested))
+            {
+                if (approve)
+                {
+                    AllowRules = AgyPolicyBuilder.NormalizeRules(AllowRules.Append(suggested));
+                }
+                else
+                {
+                    DenyRules = AgyPolicyBuilder.NormalizeRules(DenyRules.Append(suggested));
+                }
+                SyncIsolatedPolicyFile();
+                PersistSettingsToConfigJson();
+                savedRule = suggested;
+            }
+        }
+
+        entry.Tcs.TrySetResult(chosen);
+        return (true, approve ? $"Approved '{req.ToolName}' ({chosen})." : $"Denied '{req.ToolName}' ({chosen}).", savedRule);
     }
 
     /// <summary>
@@ -1316,11 +1461,19 @@ public sealed class AgyCliSubsystem : IDisposable
             authenticated = IsAuthenticated,
             auth_message = _authMessage,
             sync_mode = "on_demand_wake",
+            transport_mode = TransportMode,
             binary_path = BinaryPath ?? "",
             permission_mode = PermissionMode,
             effort = DefaultEffort,
             workspace_dir = WorkspaceDir,
             admin_only = AdminOnly,
+            protect_haven_files = ProtectHavenFiles,
+            policy_settings_path = PolicySettingsPath,
+            additional_dirs = AdditionalDirs,
+            allow_rules = AllowRules,
+            ask_rules = AskRules,
+            deny_rules = DenyRules,
+            pending_approvals = _pendingApprovals.Count,
             max_workers = MaxWorkers,
             idle_timeout_minutes = IdleTimeoutMinutes,
             sync_interval_minutes = ModelSyncIntervalMinutes,
@@ -1357,6 +1510,7 @@ public sealed class AgyCliSubsystem : IDisposable
                 model = w.Model,
                 agy_conversation_id = w.AgyConversationId,
                 permission_mode = w.PermissionMode,
+                transport = w.Transport,
                 is_busy = w.IsBusy,
                 turn_count = w.TurnCount,
                 idle_seconds = Math.Round(w.IdleSeconds, 1)
@@ -1381,19 +1535,39 @@ public sealed class AgyCliSubsystem : IDisposable
         string? workspaceDir,
         bool? adminOnly,
         int? maxWorkers,
-        int? syncIntervalMinutes = null)
+        int? syncIntervalMinutes = null,
+        string? transportMode = null,
+        bool? protectHavenFiles = null,
+        List<string>? additionalDirs = null,
+        List<string>? allowRules = null,
+        List<string>? askRules = null,
+        List<string>? denyRules = null)
     {
         bool recycleNeeded = false;
+        bool policyChanged = false;
+
+        if (transportMode != null)
+        {
+            var tm = transportMode.Trim().ToLowerInvariant();
+            if (!ValidTransportModes.Contains(tm))
+                return (false, $"Invalid transport_mode '{transportMode}'. Allowed: acp, print.");
+            if (!string.Equals(TransportMode, tm, StringComparison.OrdinalIgnoreCase))
+            {
+                TransportMode = tm;
+                recycleNeeded = true;
+            }
+        }
 
         if (permissionMode != null)
         {
             var pm = permissionMode.Trim().ToLowerInvariant();
             if (!ValidPermissionModes.Contains(pm))
-                return (false, $"Invalid permission_mode '{permissionMode}'. Allowed: sandbox, plan, accept-edits, auto, full.");
+                return (false, $"Invalid permission_mode '{permissionMode}'. Allowed: ask, sandbox, plan, accept-edits, auto, full.");
             if (!string.Equals(PermissionMode, pm, StringComparison.OrdinalIgnoreCase))
             {
                 PermissionMode = pm;
                 recycleNeeded = true;
+                policyChanged = true;
             }
         }
 
@@ -1422,6 +1596,59 @@ public sealed class AgyCliSubsystem : IDisposable
                     recycleNeeded = true;
                 }
             }
+        }
+
+        if (protectHavenFiles.HasValue && ProtectHavenFiles != protectHavenFiles.Value)
+        {
+            ProtectHavenFiles = protectHavenFiles.Value;
+            policyChanged = true;
+            recycleNeeded = true;
+        }
+
+        if (additionalDirs != null)
+        {
+            var cleanDirs = additionalDirs
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(d => d.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            foreach (var d in cleanDirs)
+            {
+                if (!Directory.Exists(d))
+                    return (false, $"Additional directory does not exist: '{d}'.");
+            }
+            AdditionalDirs = cleanDirs;
+            recycleNeeded = true;
+        }
+
+        if (allowRules != null)
+        {
+            foreach (var r in allowRules.Where(x => !string.IsNullOrWhiteSpace(x)))
+                if (!AgyPolicyBuilder.IsValidRule(r))
+                    return (false, $"Invalid Allow rule '{r}'. Expected action(target) e.g. command(git), write_file(C:/src).");
+            AllowRules = AgyPolicyBuilder.NormalizeRules(allowRules);
+            policyChanged = true;
+            recycleNeeded = true;
+        }
+
+        if (askRules != null)
+        {
+            foreach (var r in askRules.Where(x => !string.IsNullOrWhiteSpace(x)))
+                if (!AgyPolicyBuilder.IsValidRule(r))
+                    return (false, $"Invalid Ask rule '{r}'. Expected action(target) e.g. command(*), write_file(*).");
+            AskRules = AgyPolicyBuilder.NormalizeRules(askRules);
+            policyChanged = true;
+            recycleNeeded = true;
+        }
+
+        if (denyRules != null)
+        {
+            foreach (var r in denyRules.Where(x => !string.IsNullOrWhiteSpace(x)))
+                if (!AgyPolicyBuilder.IsValidRule(r))
+                    return (false, $"Invalid Deny rule '{r}'. Expected action(target) e.g. command(rm -rf), read_file(C:/secrets).");
+            DenyRules = AgyPolicyBuilder.NormalizeRules(denyRules);
+            policyChanged = true;
+            recycleNeeded = true;
         }
 
         if (adminOnly.HasValue) AdminOnly = adminOnly.Value;
@@ -1459,10 +1686,11 @@ public sealed class AgyCliSubsystem : IDisposable
             }
         }
 
+        if (policyChanged) SyncIsolatedPolicyFile();
         if (recycleNeeded) RecycleAllWorkers();
         PersistSettingsToConfigJson();
 
-        return (true, $"AGY Subsystem updated (active={IsActive}, state={_lifecycleState}, mode={PermissionMode}, effort={DefaultEffort}, wake_ttl={ModelSyncIntervalMinutes}m, admin_only={AdminOnly}).");
+        return (true, $"AGY Subsystem updated (active={IsActive}, transport={TransportMode}, mode={PermissionMode}, protect={ProtectHavenFiles}, allow={AllowRules.Count}, ask={AskRules.Count}, deny={DenyRules.Count}).");
     }
 
     private void PersistSettingsToConfigJson()
@@ -1481,14 +1709,27 @@ public sealed class AgyCliSubsystem : IDisposable
                 root = new JsonObject();
             }
 
+            static JsonArray ToJsonArr(IEnumerable<string> items)
+            {
+                var arr = new JsonArray();
+                foreach (var it in items) arr.Add(it);
+                return arr;
+            }
+
             root["AgySubsystem"] = new JsonObject
             {
                 ["Enabled"] = Enabled ? "true" : "false",
                 ["BinaryPath"] = BinaryPath ?? "",
+                ["TransportMode"] = TransportMode,
                 ["PermissionMode"] = PermissionMode,
                 ["Effort"] = DefaultEffort,
                 ["WorkspaceDir"] = WorkspaceDir,
                 ["AdminOnly"] = AdminOnly,
+                ["ProtectHavenFiles"] = ProtectHavenFiles,
+                ["AdditionalDirs"] = ToJsonArr(AdditionalDirs),
+                ["AllowRules"] = ToJsonArr(AllowRules),
+                ["AskRules"] = ToJsonArr(AskRules),
+                ["DenyRules"] = ToJsonArr(DenyRules),
                 ["MaxWorkers"] = MaxWorkers,
                 ["IdleTimeoutMinutes"] = IdleTimeoutMinutes,
                 ["ModelSyncIntervalMinutes"] = ModelSyncIntervalMinutes
@@ -1653,16 +1894,26 @@ public sealed class AgyCliSubsystem : IDisposable
         CancellationToken ct = default) =>
         StreamTurnAsync(conversationKey, rawModel, messages, null, ct);
 
+    public IAsyncEnumerable<AgyStreamEvent> StreamTurnAsync(
+        string? conversationKey,
+        string rawModel,
+        List<ChatMessage> messages,
+        string? requestedEffort,
+        CancellationToken ct = default) =>
+        StreamTurnAsync(conversationKey, rawModel, messages, requestedEffort, interactiveApprovals: false, ownerUserId: 0, ct);
+
     /// <summary>
     /// Streams a chat turn through a warm persistent agy worker bound to (conversationKey, resolvedRawModel).
-    /// Supports grouped base models + per-turn thinking effort, image attachments, discontinued fallback,
-    /// and runtime self-healing re-sync.
+    /// Supports ACP interactive Approve/Deny permission callbacks, isolated fine-grained settings.json policies,
+    /// grouped base models + per-turn thinking effort, image attachments, and self-healing catalog sync.
     /// </summary>
     public async IAsyncEnumerable<AgyStreamEvent> StreamTurnAsync(
         string? conversationKey,
         string rawModel,
         List<ChatMessage> messages,
         string? requestedEffort,
+        bool interactiveApprovals,
+        int ownerUserId,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         if (!IsActive || string.IsNullOrWhiteSpace(BinaryPath))
@@ -1672,6 +1923,8 @@ public sealed class AgyCliSubsystem : IDisposable
         await WakeAsync("chat_turn", forceRecheck: _authState == "unauthenticated", ct);
         if (_authState == "unauthenticated")
             throw new InvalidOperationException("Antigravity CLI (agy) is not signed in on this host. Run 'agy login' in a terminal, then try again.");
+
+        SyncIsolatedPolicyFile();
 
         var (model, passEffortFlag, discontinuedNotice) = ResolveModelWithFallback(rawModel, requestedEffort);
         if (!string.IsNullOrEmpty(discontinuedNotice))
@@ -1683,12 +1936,13 @@ public sealed class AgyCliSubsystem : IDisposable
             ? (!string.IsNullOrWhiteSpace(requestedEffort) ? requestedEffort.Trim().ToLowerInvariant() : DefaultEffort)
             : "default";
 
+        var useAcp = string.Equals(TransportMode, "acp", StringComparison.OrdinalIgnoreCase);
         var isPersistent = !string.IsNullOrWhiteSpace(conversationKey);
         var workerKey = isPersistent
-            ? $"{conversationKey}::{model}"
-            : $"ephemeral::{Guid.NewGuid():N}::{model}";
+            ? $"{TransportMode}::{conversationKey}::{model}"
+            : $"ephemeral::{TransportMode}::{Guid.NewGuid():N}::{model}";
 
-        AgyResidentWorker? worker = null;
+        IAgyWorker? worker = null;
         bool createdFresh = false;
 
         if (isPersistent && _workers.TryGetValue(workerKey, out var existing) && !existing.IsClosed)
@@ -1702,18 +1956,52 @@ public sealed class AgyCliSubsystem : IDisposable
 
             EvictIfOverCapacity(workerKey);
 
-            worker = new AgyResidentWorker(
-                key: workerKey,
-                binaryPath: BinaryPath!,
-                model: model,
-                effort: effectiveEffort,
-                permissionMode: PermissionMode,
-                workspaceDir: Directory.Exists(WorkspaceDir) ? WorkspaceDir : AppContext.BaseDirectory);
+            var resolvedWs = Directory.Exists(WorkspaceDir) ? WorkspaceDir : AgyPolicyBuilder.GetDefaultWorkspaceDir();
+            worker = useAcp
+                ? new AgyAcpWorker(
+                    key: workerKey,
+                    binaryPath: BinaryPath!,
+                    model: model,
+                    effort: effectiveEffort,
+                    permissionMode: PermissionMode,
+                    workspaceDir: resolvedWs,
+                    additionalDirs: AdditionalDirs)
+                : new AgyResidentWorker(
+                    key: workerKey,
+                    binaryPath: BinaryPath!,
+                    model: model,
+                    effort: effectiveEffort,
+                    permissionMode: PermissionMode,
+                    workspaceDir: resolvedWs,
+                    policySettingsPath: PolicySettingsPath,
+                    additionalDirs: AdditionalDirs);
 
             if (isPersistent)
                 _workers[workerKey] = worker;
 
             createdFresh = true;
+        }
+
+        Func<AgyPermissionRequest, Action, CancellationToken, Task<string>>? approvalHandler = null;
+        if (interactiveApprovals && useAcp)
+        {
+            approvalHandler = async (req, emitEvent, turnCt) =>
+            {
+                var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pendingApprovals[req.ApprovalId] = (req, tcs);
+                emitEvent();
+                try
+                {
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(turnCt);
+                    timeoutCts.CancelAfter(TimeSpan.FromSeconds(180));
+                    using var reg = timeoutCts.Token.Register(() => tcs.TrySetResult("deny"));
+                    return await tcs.Task;
+                }
+                finally
+                {
+                    _pendingApprovals.TryRemove(req.ApprovalId, out _);
+                }
+            };
         }
 
         var lastUser = messages.LastOrDefault(m => m.Role.Equals("user", StringComparison.OrdinalIgnoreCase));
@@ -1722,7 +2010,7 @@ public sealed class AgyCliSubsystem : IDisposable
 
         try
         {
-            await foreach (var evt in worker.ExecuteTurnAsync(prompt, ct).WithCancellation(ct))
+            await foreach (var evt in worker.ExecuteTurnAsync(prompt, approvalHandler, conversationKey, ownerUserId, ct).WithCancellation(ct))
             {
                 if (evt.Kind == "error")
                 {
@@ -1867,7 +2155,7 @@ public sealed class AgyCliBackend : IAiBackend
 /// Persistent resident `agy --print= --input-format stream-json --output-format stream-json` process.
 /// Keeps a warm CLI session alive across turns via stdin/stdout NDJSON.
 /// </summary>
-internal sealed class AgyResidentWorker : IDisposable
+internal sealed class AgyResidentWorker : IAgyWorker
 {
     private readonly string _key;
     private readonly string _binaryPath;
@@ -1875,6 +2163,8 @@ internal sealed class AgyResidentWorker : IDisposable
     private readonly string _effort;
     private readonly string _permissionMode;
     private readonly string _workspaceDir;
+    private readonly string? _policySettingsPath;
+    private readonly List<string> _additionalDirs;
 
     private readonly SemaphoreSlim _turnLock = new(1, 1);
     private readonly TaskCompletionSource<bool> _initTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1893,9 +2183,12 @@ internal sealed class AgyResidentWorker : IDisposable
     private volatile bool _isBusy;
     private int _turnCount;
 
+    public string Key => _key;
     public int Pid { get; private set; }
     public string Model => _model;
     public string? AgyConversationId { get; private set; }
+    public string PermissionMode => _permissionMode;
+    public string Transport => "print";
     public bool IsClosed => _isClosed || (_proc?.HasExited ?? true);
     public bool IsBusy => _isBusy;
     public int TurnCount => _turnCount;
@@ -1907,7 +2200,9 @@ internal sealed class AgyResidentWorker : IDisposable
         string model,
         string effort,
         string permissionMode,
-        string workspaceDir)
+        string workspaceDir,
+        string? policySettingsPath = null,
+        IEnumerable<string>? additionalDirs = null)
     {
         _key = key;
         _binaryPath = binaryPath;
@@ -1915,6 +2210,12 @@ internal sealed class AgyResidentWorker : IDisposable
         _effort = effort;
         _permissionMode = permissionMode;
         _workspaceDir = workspaceDir;
+        _policySettingsPath = policySettingsPath;
+        _additionalDirs = (additionalDirs ?? [])
+            .Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d.Trim()))
+            .Select(d => d.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
         StartProcess();
     }
 
@@ -1926,7 +2227,8 @@ internal sealed class AgyResidentWorker : IDisposable
         PermissionMode: _permissionMode,
         IsBusy: IsBusy,
         TurnCount: _turnCount,
-        IdleSeconds: IdleSeconds
+        IdleSeconds: IdleSeconds,
+        Transport: Transport
     );
 
     private void StartProcess()
@@ -1952,6 +2254,18 @@ internal sealed class AgyResidentWorker : IDisposable
         psi.ArgumentList.Add("--model");
         psi.ArgumentList.Add(_model);
 
+        if (!string.IsNullOrWhiteSpace(_policySettingsPath) && File.Exists(_policySettingsPath))
+        {
+            psi.ArgumentList.Add("--settings");
+            psi.ArgumentList.Add(_policySettingsPath);
+        }
+
+        foreach (var dir in _additionalDirs)
+        {
+            psi.ArgumentList.Add("--add-dir");
+            psi.ArgumentList.Add(dir);
+        }
+
         if (!string.IsNullOrEmpty(_effort) && !_effort.Equals("default", StringComparison.OrdinalIgnoreCase))
         {
             psi.ArgumentList.Add("--effort");
@@ -1960,6 +2274,7 @@ internal sealed class AgyResidentWorker : IDisposable
 
         switch (_permissionMode.ToLowerInvariant())
         {
+            case "ask":
             case "sandbox":
                 psi.ArgumentList.Add("--sandbox");
                 break;
@@ -2159,6 +2474,14 @@ internal sealed class AgyResidentWorker : IDisposable
             }
         }
     }
+
+    public IAsyncEnumerable<AgyStreamEvent> ExecuteTurnAsync(
+        string prompt,
+        Func<AgyPermissionRequest, Action, CancellationToken, Task<string>>? approvalHandler,
+        string? conversationId,
+        int ownerUserId,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(prompt, ct);
 
     public async IAsyncEnumerable<AgyStreamEvent> ExecuteTurnAsync(
         string prompt,

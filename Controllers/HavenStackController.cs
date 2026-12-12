@@ -153,6 +153,28 @@ public class HavenStackController : ControllerBase
                     return n;
             return null;
         }
+        static List<string>? StrList(JsonElement el, params string[] keys)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in keys)
+            {
+                if (!el.TryGetProperty(k, out var v)) continue;
+                if (v.ValueKind == JsonValueKind.Array)
+                {
+                    var list = new List<string>();
+                    foreach (var item in v.EnumerateArray())
+                        if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                            list.Add(item.GetString()!.Trim());
+                    return list;
+                }
+                if (v.ValueKind == JsonValueKind.String)
+                {
+                    var raw = v.GetString() ?? "";
+                    return raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                }
+            }
+            return null;
+        }
 
         var (ok, message) = _agy.UpdateConfig(
             enabled: Bool(body, "enabled"),
@@ -161,10 +183,59 @@ public class HavenStackController : ControllerBase
             workspaceDir: Str(body, "workspace_dir", "workspaceDir"),
             adminOnly: Bool(body, "admin_only", "adminOnly"),
             maxWorkers: Int(body, "max_workers", "maxWorkers"),
-            syncIntervalMinutes: Int(body, "sync_interval_minutes", "syncIntervalMinutes"));
+            syncIntervalMinutes: Int(body, "sync_interval_minutes", "syncIntervalMinutes"),
+            transportMode: Str(body, "transport_mode", "transportMode"),
+            protectHavenFiles: Bool(body, "protect_haven_files", "protectHavenFiles"),
+            additionalDirs: StrList(body, "additional_dirs", "additionalDirs"),
+            allowRules: StrList(body, "allow_rules", "allowRules"),
+            askRules: StrList(body, "ask_rules", "askRules"),
+            denyRules: StrList(body, "deny_rules", "denyRules"));
 
         if (!ok) return BadRequest(new { ok = false, error = message });
         return Ok(new { ok = true, message, status = _agy.GetStatusSnapshot() });
+    }
+
+    [Authorize]
+    [HttpGet("agy/approvals")]
+    public IActionResult GetPendingAgyApprovals()
+    {
+        int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid);
+        return Ok(new
+        {
+            ok = true,
+            approvals = _agy.GetPendingApprovalsSnapshot(uid, IsAdmin)
+        });
+    }
+
+    [Authorize]
+    [HttpPost("agy/approvals/{approvalId}")]
+    public IActionResult ResolveAgyApproval(string approvalId, [FromBody] JsonElement body)
+    {
+        int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid);
+        bool approve = false;
+        string? optionId = null;
+        bool rememberRule = false;
+
+        if (body.ValueKind == JsonValueKind.Object)
+        {
+            if (body.TryGetProperty("approve", out var aEl) && (aEl.ValueKind == JsonValueKind.True || aEl.ValueKind == JsonValueKind.False))
+                approve = aEl.GetBoolean();
+            if (body.TryGetProperty("option_id", out var oEl) && oEl.ValueKind == JsonValueKind.String)
+                optionId = oEl.GetString();
+            else if (body.TryGetProperty("optionId", out var oEl2) && oEl2.ValueKind == JsonValueKind.String)
+                optionId = oEl2.GetString();
+            if (body.TryGetProperty("remember_rule", out var rEl) && (rEl.ValueKind == JsonValueKind.True || rEl.ValueKind == JsonValueKind.False))
+                rememberRule = rEl.GetBoolean();
+            else if (body.TryGetProperty("rememberRule", out var rEl2) && (rEl2.ValueKind == JsonValueKind.True || rEl2.ValueKind == JsonValueKind.False))
+                rememberRule = rEl2.GetBoolean();
+        }
+
+        if (string.Equals(optionId, "allow", StringComparison.OrdinalIgnoreCase))
+            approve = true;
+
+        var (ok, message, savedRule) = _agy.ResolvePermission(approvalId, optionId, approve, uid, IsAdmin, rememberRule);
+        if (!ok) return BadRequest(new { ok = false, error = message });
+        return Ok(new { ok = true, message, saved_rule = savedRule });
     }
 
     [Authorize]
