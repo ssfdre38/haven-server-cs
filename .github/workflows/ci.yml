@@ -38,10 +38,11 @@ jobs:
         with:
           dotnet-version: '10.x'
 
-      - name: Restore & Build (Release)
+      - name: Restore, Build & Test (Release)
         run: |
           dotnet restore haven-server-cs.csproj
           dotnet build haven-server-cs.csproj -c Release --no-restore
+          dotnet test tests/HavenServer.Tests/HavenServer.Tests.csproj -c Release --verbosity normal
 
   build-windows:
     runs-on: windows-latest
@@ -54,7 +55,8 @@ jobs:
         with:
           dotnet-version: '10.x'
 
-      - name: Restore & Build (Release)
+      - name: Restore, Build & Test (Release)
         run: |
           dotnet restore haven-server-cs.csproj
           dotnet build haven-server-cs.csproj -c Release --no-restore
+          dotnet test tests/HavenServer.Tests/HavenServer.Tests.csproj -c Release --verbosity normal
