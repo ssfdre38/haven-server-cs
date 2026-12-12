@@ -2424,8 +2424,6 @@ public class ChatProvidersController : ControllerBase
 [Route("health")]
 public class HealthController : ControllerBase
 {
-    private static readonly DateTimeOffset _startTime = DateTimeOffset.UtcNow;
-
     private readonly Database _db;
     private readonly BackendManager _backends;
     private readonly IConfiguration _config;
@@ -2440,7 +2438,7 @@ public class HealthController : ControllerBase
     [AllowAnonymous]
     public async Task<IActionResult> Get()
     {
-        var uptime = (DateTimeOffset.UtcNow - _startTime).TotalSeconds;
+        var uptime = Math.Max(0, (DateTimeOffset.UtcNow - Program.StartedAtUtc).TotalSeconds);
 
         // DB check
         bool dbOk;

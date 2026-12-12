@@ -116,6 +116,8 @@ public class Program
                     Console.WriteLine($"[startup] BindInterface '{bindInterface}' is configured. Binding Kestrel to: {targetIp}:{port}");
                     StartupBoundSummary = $"{targetIp}:{port} (interface: {bindInterface})";
                     StartupBoundPublicly = !IsPrivateIp(targetIp);
+                    StartupLocalIp = targetIp;
+                    StartupLocalBaseUrl = $"http://{targetIp}:{port}";
                     options.Listen(targetIp, port);
                     return;
                 }
@@ -126,6 +128,8 @@ public class Program
                     Console.ResetColor();
                     StartupBoundSummary = $"127.0.0.1:{port} (fallback)";
                     StartupBoundPublicly = false;
+                    StartupLocalIp = System.Net.IPAddress.Loopback;
+                    StartupLocalBaseUrl = $"http://127.0.0.1:{port}";
                     options.ListenLocalhost(port);
                     return;
                 }
@@ -143,6 +147,8 @@ public class Program
                     Console.WriteLine($"[startup] MeshOnly is enabled ({meshProvider}). Binding Kestrel to Mesh IP {meshIp}:{port} + localhost:{port}");
                     StartupBoundSummary = $"{meshIp}:{port} ({meshProvider}) + 127.0.0.1:{port}";
                     StartupBoundPublicly = false;
+                    StartupLocalIp = System.Net.IPAddress.Loopback;
+                    StartupLocalBaseUrl = $"http://127.0.0.1:{port}";
                     options.Listen(meshIp, port);
                     options.ListenLocalhost(port);
                     return;
@@ -154,6 +160,8 @@ public class Program
                     Console.ResetColor();
                     StartupBoundSummary = $"127.0.0.1:{port} (mesh fallback)";
                     StartupBoundPublicly = false;
+                    StartupLocalIp = System.Net.IPAddress.Loopback;
+                    StartupLocalBaseUrl = $"http://127.0.0.1:{port}";
                     options.ListenLocalhost(port);
                     return;
                 }
@@ -165,12 +173,16 @@ public class Program
             {
                 StartupBoundSummary = $"0.0.0.0:{port}";
                 StartupBoundPublicly = true;
+                StartupLocalIp = System.Net.IPAddress.Loopback;
+                StartupLocalBaseUrl = $"http://127.0.0.1:{port}";
                 options.ListenAnyIP(port);
             }
             else if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || host == "127.0.0.1" || host == "::1")
             {
                 StartupBoundSummary = $"127.0.0.1:{port}";
                 StartupBoundPublicly = false;
+                StartupLocalIp = System.Net.IPAddress.Loopback;
+                StartupLocalBaseUrl = $"http://127.0.0.1:{port}";
                 options.ListenLocalhost(port);
             }
             else
@@ -179,6 +191,8 @@ public class Program
                 {
                     StartupBoundSummary = $"{ip}:{port}";
                     StartupBoundPublicly = !IsPrivateIp(ip);
+                    StartupLocalIp = ip;
+                    StartupLocalBaseUrl = $"http://{ip}:{port}";
                     options.Listen(ip, port);
                 }
                 else
@@ -187,6 +201,8 @@ public class Program
                     Console.WriteLine($"[startup] Warning: Unrecognized Host config '{host}'. Falling back to ListenAnyIP.");
                     StartupBoundSummary = $"0.0.0.0:{port}";
                     StartupBoundPublicly = true;
+                    StartupLocalIp = System.Net.IPAddress.Loopback;
+                    StartupLocalBaseUrl = $"http://127.0.0.1:{port}";
                     options.ListenAnyIP(port);
                 }
             }
@@ -250,6 +266,7 @@ public class Program
 
         builder.Services.AddSingleton<AshServer.Plugins.PluginManager>();
         builder.Services.AddSingleton<McpManager>();
+        builder.Services.AddSingleton<HavenMcpServer>();
         builder.Services.AddSingleton<UpdateManager>();
         builder.Services.AddSingleton<AuthService>();
         builder.Services.AddSingleton<RagService>();
@@ -354,6 +371,9 @@ public class Program
 
         // Auto-detect Antigravity CLI (agy) and activate optional AGY Subsystem if installed
         var agySubsystem = app.Services.GetRequiredService<AgyCliSubsystem>();
+        var havenMcpServer = app.Services.GetRequiredService<HavenMcpServer>();
+        StartupLocalBaseUrl = $"http://127.0.0.1:{builder.Configuration.GetValue("Port", 18799)}";
+        agySubsystem.AttachHavenMcp(havenMcpServer, () => StartupLocalBaseUrl);
         await agySubsystem.InitializeAsync();
         app.Lifetime.ApplicationStopping.Register(() => agySubsystem.Dispose());
 
@@ -494,6 +514,7 @@ public class Program
                LLM Engine: {profiler.ActiveLlmEngine} ({profiler.ActiveLlmUrl})
                Diffusion : {profiler.ActiveDiffusionEngine} ({profiler.ActiveDiffusionUrl})
                64-bit HMB: {(string.IsNullOrEmpty(profiler.SharedHmbVaultPath) ? "auto" : profiler.SharedHmbVaultPath)}
+               MCP Server: {StartupLocalBaseUrl}/mcp (Streamable HTTP)
                Mesh VPN  : {(detectedMeshIp != null ? $"{detectedMeshProv} ({detectedMeshIp}){(isMeshOnly ? " [Mesh-Only Lock]" : "")}" : "none detected")}
                Docs      : https://haven.barrersoftware.com/docs/
             """);
@@ -501,9 +522,12 @@ public class Program
         app.Run();
     }
 
+    public static DateTimeOffset StartedAtUtc { get; } = DateTimeOffset.UtcNow;
     public static bool PublicExposureDetected { get; private set; }
     public static bool StartupBoundPublicly { get; private set; }
     public static string StartupBoundSummary { get; private set; } = "0.0.0.0:18799";
+    public static string StartupLocalBaseUrl { get; private set; } = "http://127.0.0.1:18799";
+    public static System.Net.IPAddress? StartupLocalIp { get; private set; } = System.Net.IPAddress.Loopback;
 
     public static bool IsPublicIpExposureDetected(string host)
     {

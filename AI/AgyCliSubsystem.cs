@@ -126,6 +126,8 @@ public sealed class AgyCliSubsystem : IDisposable
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly IConfiguration _config;
+    private AshServer.Mcp.HavenMcpServer? _havenMcpServer;
+    private Func<string>? _havenLocalBaseUrlProvider;
     private readonly ConcurrentDictionary<string, IAgyWorker> _workers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (AgyPermissionRequest Request, TaskCompletionSource<string> Tcs)> _pendingApprovals = new(StringComparer.Ordinal);
     private readonly Timer _maintenanceTimer;
@@ -180,6 +182,15 @@ public sealed class AgyCliSubsystem : IDisposable
     public string UploadsDirPath { get; private set; }
 
     public bool IsActive => IsDetected && Enabled && !string.IsNullOrWhiteSpace(BinaryPath);
+    public bool IsHavenMcpAttached => _havenMcpServer != null && _havenLocalBaseUrlProvider != null;
+    public string? HavenMcpUrl
+    {
+        get
+        {
+            var baseUrl = _havenLocalBaseUrlProvider?.Invoke()?.TrimEnd('/');
+            return _havenMcpServer != null && !string.IsNullOrWhiteSpace(baseUrl) ? $"{baseUrl}/mcp" : null;
+        }
+    }
     public string LifecycleState => _lifecycleState;
     public bool IsChecking => _isChecking;
     public bool IsSleeping => _lifecycleState == "sleeping";
@@ -275,6 +286,16 @@ public sealed class AgyCliSubsystem : IDisposable
         if (!string.IsNullOrWhiteSpace(raw))
             return raw.Split(['\r', '\n', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         return [];
+    }
+
+    public void AttachHavenMcp(AshServer.Mcp.HavenMcpServer mcpServer, string localBaseUrl) =>
+        AttachHavenMcp(mcpServer, () => localBaseUrl);
+
+    public void AttachHavenMcp(AshServer.Mcp.HavenMcpServer mcpServer, Func<string> localBaseUrlProvider)
+    {
+        _havenMcpServer = mcpServer;
+        _havenLocalBaseUrlProvider = localBaseUrlProvider;
+        Console.WriteLine($"[agy-subsystem] Attached native Haven MCP bridge ({HavenMcpUrl}) for resident ACP workers.");
     }
 
     public void SyncIsolatedPolicyFile()
@@ -1469,6 +1490,9 @@ public sealed class AgyCliSubsystem : IDisposable
             admin_only = AdminOnly,
             protect_haven_files = ProtectHavenFiles,
             policy_settings_path = PolicySettingsPath,
+            haven_mcp_attached = IsHavenMcpAttached,
+            haven_mcp_url = HavenMcpUrl ?? "",
+            haven_mcp = _havenMcpServer?.GetSummarySnapshot(),
             additional_dirs = AdditionalDirs,
             allow_rules = AllowRules,
             ask_rules = AskRules,
@@ -1900,12 +1924,13 @@ public sealed class AgyCliSubsystem : IDisposable
         List<ChatMessage> messages,
         string? requestedEffort,
         CancellationToken ct = default) =>
-        StreamTurnAsync(conversationKey, rawModel, messages, requestedEffort, interactiveApprovals: false, ownerUserId: 0, ct);
+        StreamTurnAsync(conversationKey, rawModel, messages, requestedEffort, interactiveApprovals: false, ownerUserId: 0, ownerIsAdmin: false, ct);
 
     /// <summary>
     /// Streams a chat turn through a warm persistent agy worker bound to (conversationKey, resolvedRawModel).
     /// Supports ACP interactive Approve/Deny permission callbacks, isolated fine-grained settings.json policies,
-    /// grouped base models + per-turn thinking effort, image attachments, and self-healing catalog sync.
+    /// attached native Haven MCP server tools, grouped base models + per-turn thinking effort, image attachments,
+    /// and self-healing catalog sync.
     /// </summary>
     public async IAsyncEnumerable<AgyStreamEvent> StreamTurnAsync(
         string? conversationKey,
@@ -1914,6 +1939,7 @@ public sealed class AgyCliSubsystem : IDisposable
         string? requestedEffort,
         bool interactiveApprovals,
         int ownerUserId,
+        bool ownerIsAdmin = false,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         if (!IsActive || string.IsNullOrWhiteSpace(BinaryPath))
@@ -1939,7 +1965,7 @@ public sealed class AgyCliSubsystem : IDisposable
         var useAcp = string.Equals(TransportMode, "acp", StringComparison.OrdinalIgnoreCase);
         var isPersistent = !string.IsNullOrWhiteSpace(conversationKey);
         var workerKey = isPersistent
-            ? $"{TransportMode}::{conversationKey}::{model}"
+            ? $"{TransportMode}::{conversationKey}::{model}::u{ownerUserId}{(ownerIsAdmin ? "a" : "")}"
             : $"ephemeral::{TransportMode}::{Guid.NewGuid():N}::{model}";
 
         IAgyWorker? worker = null;
@@ -1957,6 +1983,16 @@ public sealed class AgyCliSubsystem : IDisposable
             EvictIfOverCapacity(workerKey);
 
             var resolvedWs = Directory.Exists(WorkspaceDir) ? WorkspaceDir : AgyPolicyBuilder.GetDefaultWorkspaceDir();
+            var localBase = _havenLocalBaseUrlProvider?.Invoke()?.TrimEnd('/');
+            var systemPromptAppend = _havenMcpServer != null && !string.IsNullOrWhiteSpace(localBase)
+                ? _havenMcpServer.BuildAgySystemPromptAppend(
+                    localBase!,
+                    resolvedWs,
+                    PermissionMode,
+                    ProtectHavenFiles,
+                    AdditionalDirs)
+                : null;
+
             worker = useAcp
                 ? new AgyAcpWorker(
                     key: workerKey,
@@ -1965,7 +2001,12 @@ public sealed class AgyCliSubsystem : IDisposable
                     effort: effectiveEffort,
                     permissionMode: PermissionMode,
                     workspaceDir: resolvedWs,
-                    additionalDirs: AdditionalDirs)
+                    additionalDirs: AdditionalDirs,
+                    havenMcpUrl: HavenMcpUrl,
+                    havenMcpToken: _havenMcpServer?.InternalAcpToken,
+                    ownerUserId: ownerUserId,
+                    ownerIsAdmin: ownerIsAdmin,
+                    systemPromptAppend: systemPromptAppend)
                 : new AgyResidentWorker(
                     key: workerKey,
                     binaryPath: BinaryPath!,

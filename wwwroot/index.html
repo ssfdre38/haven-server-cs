@@ -1706,20 +1706,28 @@ function renderMarkdown(el, text) {
 function parseMarkdown(text) {
   let html = escHtml(text);
 
-  // Inline Haven Diffusion gallery markdown images: ![alt](/api/diffusion/gallery/...)
-  html = html.replace(/!\[([^\]]*)\]\((\/api\/diffusion\/gallery\/[A-Za-z0-9._%-]+)\)/g, (_, alt, url) =>
-    `<div style="margin:8px 0;"><img class="msg-image" alt="${alt}" data-haven-gallery="${url}" style="max-width:420px;border-radius:10px;cursor:zoom-in;" onclick="viewImageFull(this)"></div>`
-  );
+  // Stash fenced code blocks & inline code spans so *, _, #, and [] inside code never get formatted
+  const codeTokens = [];
+  const stashCode = rendered => {
+    const idx = codeTokens.length;
+    codeTokens.push(rendered);
+    return `\x00CODETOK${idx}\x00`;
+  };
 
   // Code blocks (``` lang \n code ```)
   html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
     const l = lang || 'text';
     const id = 'cb-' + Math.random().toString(36).slice(2,8);
-    return `<div class="code-block"><div class="code-block-header"><span class="code-lang">${escHtml(l)}</span><button class="copy-btn" id="${id}" onclick="copyCode('${id}')">Copy</button></div><pre><code class="language-${escHtml(l)}">${code}</code></pre></div>`;
+    return stashCode(`<div class="code-block"><div class="code-block-header"><span class="code-lang">${escHtml(l)}</span><button class="copy-btn" id="${id}" onclick="copyCode('${id}')">Copy</button></div><pre><code class="language-${escHtml(l)}">${code}</code></pre></div>`);
   });
 
   // Inline code
-  html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  html = html.replace(/`([^`\n]+)`/g, (_, code) => stashCode(`<code>${code}</code>`));
+
+  // Inline Haven Diffusion gallery markdown images: ![alt](/api/diffusion/gallery/...)
+  html = html.replace(/!\[([^\]]*)\]\((\/api\/diffusion\/gallery\/[A-Za-z0-9._%-]+)\)/g, (_, alt, url) =>
+    `<div style="margin:8px 0;"><img class="msg-image" alt="${alt}" data-haven-gallery="${url}" style="max-width:420px;border-radius:10px;cursor:zoom-in;" onclick="viewImageFull(this)"></div>`
+  );
 
   // Headers
   html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
@@ -1731,7 +1739,7 @@ function parseMarkdown(text) {
   html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
   html = html.replace(/__(.+?)__/g, '<strong>$1</strong>');
-  html = html.replace(/_(.+?)_/g, '<em>$1</em>');
+  html = html.replace(/(^|[^A-Za-z0-9])_([^_\n]+?)_(?=[^A-Za-z0-9]|$)/g, '$1<em>$2</em>');
 
   // Blockquotes
   html = html.replace(/^&gt; (.+)$/gm, '<blockquote>$1</blockquote>');
@@ -1755,6 +1763,9 @@ function parseMarkdown(text) {
 
   // Single newlines → br (outside block elements)
   html = html.replace(/(?<!<\/(?:h[123]|ul|ol|li|blockquote|pre|hr|p)>)\n(?!<(?:h[123]|ul|ol|li|blockquote|pre|hr|p)>)/g, '<br>');
+
+  // Restore stashed code blocks & inline code
+  html = html.replace(/\x00CODETOK(\d+)\x00/g, (_, idx) => codeTokens[Number(idx)] ?? '');
 
   // Clean up empty paragraphs
   html = html.replace(/<p>\s*<\/p>/g, '');

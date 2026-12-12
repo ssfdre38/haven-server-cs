@@ -317,7 +317,7 @@ public class ChatHandler
                                 throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
 
                             int agyToolIter = 0;
-                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, interactiveApprovals: true, ownerUserId: userId, cts.Token).WithCancellation(cts.Token))
+                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, interactiveApprovals: true, ownerUserId: userId, ownerIsAdmin: isAdmin, cts.Token).WithCancellation(cts.Token))
                             {
                                 if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                                 {

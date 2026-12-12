@@ -816,6 +816,30 @@ public class BackendManager
         _                              => new OllamaBackend(row.BaseUrl)
     };
 
+    private static readonly System.Text.RegularExpressions.Regex SplitShardRegex = new(
+        @"-(\d{5})-of-(\d{5})(?:\.gguf)?$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Filters out auxiliary GGUF weights that are not standalone chat models:
+    /// multimodal vision projectors (*mmproj*), importance matrices (*imatrix*),
+    /// and trailing multi-part split shards (*-00002-of-00002, etc.; shard 1 is kept).
+    /// </summary>
+    public static bool IsNonChatHelperModel(string? modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName)) return true;
+        var s = modelName.Trim();
+        if (s.Contains("mmproj", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("imatrix", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var m = SplitShardRegex.Match(s);
+        if (m.Success && int.TryParse(m.Groups[1].Value, out var shardIdx) && shardIdx > 1)
+            return true;
+
+        return false;
+    }
+
     public static string MakeModelId(int backendId, string modelName) => $"{backendId}:{modelName}";
 
     public static (int? backendId, string modelName) ParseModelId(string modelId)
@@ -846,8 +870,10 @@ public class BackendManager
                         return new List<ModelDescriptor>();
                     }
                     var names = await listTask;
-                    return names.Select(n => new ModelDescriptor(
-                        MakeModelId(row.Id, n), n, row.Id, row.Name, row.Type)).ToList();
+                    return names
+                        .Where(n => !IsNonChatHelperModel(n))
+                        .Select(n => new ModelDescriptor(
+                            MakeModelId(row.Id, n), n, row.Id, row.Name, row.Type)).ToList();
                 }
                 catch (Exception ex)
                 {
@@ -945,7 +971,7 @@ public class BackendManager
 
         var all = await Task.WhenAll(tasks);
         return all.SelectMany(x => x)
-            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .Where(m => !string.IsNullOrWhiteSpace(m) && !IsNonChatHelperModel(m))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
     }

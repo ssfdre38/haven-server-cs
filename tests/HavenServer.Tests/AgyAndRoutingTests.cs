@@ -242,6 +242,8 @@ public sealed class AgyAndRoutingTests
         var deny = perms.GetProperty("deny").EnumerateArray().Select(e => e.GetString()).ToList();
 
         Assert.Contains("command(git)", allow);
+        Assert.Contains("mcp(haven-server/haven_get_stack_status)", allow);
+        Assert.DoesNotContain("mcp(haven-server/haven_reminders_create)", allow);
         Assert.DoesNotContain("bogus_rule", allow);
         Assert.Contains("write_file(*)", ask);
         Assert.Contains("command(*)", ask);
@@ -267,5 +269,150 @@ public sealed class AgyAndRoutingTests
             "apr_2", "conv_1", 1, "call_2", "run_command", "execute", "git status",
             null, null, null, """{"CommandLine":"git status --short"}""", [], System.DateTimeOffset.UtcNow);
         Assert.Equal("command(git)", AgyPolicyBuilder.SuggestRuleForRequest(cmdReq));
+
+        var mcpReq = new AgyPermissionRequest(
+            "apr_3", "conv_1", 1, "call_3", "call_mcp_tool", "execute", "MCP Tool haven_reminders_create",
+            null, null, null, """{"ServerName":"haven-server","ToolName":"haven_reminders_create","Arguments":{}}""", [], System.DateTimeOffset.UtcNow);
+        Assert.Equal("mcp(haven-server/haven_reminders_create)", AgyPolicyBuilder.SuggestRuleForRequest(mcpReq));
+    }
+
+    [Theory]
+    [InlineData("gemma4-mmproj-bf16.gguf", true)]
+    [InlineData("mmproj-model-f16.gguf", true)]
+    [InlineData("ava-imatrix.gguf", true)]
+    [InlineData("gemma4-26b-bf16-00002-of-00002.gguf", true)]
+    [InlineData("qwen3-72b-00003-of-00004", true)]
+    [InlineData("gemma4-26b-bf16-00001-of-00002.gguf", false)]
+    [InlineData("ava-4.5-26b-q4_k_m.gguf", false)]
+    [InlineData("gemma4-e2b-it", false)]
+    public void BackendManager_IsNonChatHelperModel_FiltersProjectorsImatrixAndTrailingShards(string modelName, bool expected)
+    {
+        Assert.Equal(expected, BackendManager.IsNonChatHelperModel(modelName));
+    }
+
+    [Fact]
+    public void SmartAutoRouter_SkipsHelperAndEmbeddingLocalModels()
+    {
+        var locals = new List<ModelDescriptor>
+        {
+            new("1:gemma4-mmproj-bf16.gguf", "gemma4-mmproj-bf16.gguf", 1, "haven-cpp", "haven_cpp"),
+            new("1:nomic-embed-text-v1.5", "nomic-embed-text-v1.5", 1, "haven-cpp", "haven_cpp"),
+            new("1:gemma4-26b-00002-of-00002", "gemma4-26b-00002-of-00002", 1, "haven-cpp", "haven_cpp"),
+            new("1:gemma4-e4b-it", "gemma4-e4b-it", 1, "haven-cpp", "haven_cpp"),
+            new("1:ava-26b-q4", "ava-26b-q4", 1, "haven-cpp", "haven_cpp")
+        };
+
+        var normal = SmartAutoRouter.RouteWithCandidates(
+            "hello!", locals, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.Equal("1:gemma4-e4b-it", normal.TargetModelId);
+
+        var complex = SmartAutoRouter.RouteWithCandidates(
+            "/think architect a distributed SQL query optimizer with C++ benchmark",
+            locals, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.Equal("1:ava-26b-q4", complex.TargetModelId);
+    }
+
+    [Fact]
+    public async Task HavenMcpServer_HandshakeToolsResourcesAndReminders_WorkEndToEnd()
+    {
+        var tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "haven_mcp_test_" + Guid.NewGuid().ToString("N")[..8]);
+        System.IO.Directory.CreateDirectory(tmpDir);
+        var dbPath = System.IO.Path.Combine(tmpDir, "test.db");
+
+        try
+        {
+            var db = new AshServer.Data.Database(dbPath);
+            db.Initialize();
+            var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Port"] = "18799",
+                ["AgySubsystem:ModelCachePath"] = System.IO.Path.Combine(tmpDir, "agy_cache.json")
+            }).Build();
+            var personality = new AshServer.Personality.PersonalityLoader(System.IO.Path.Combine(tmpDir, "personality"));
+            personality.Load();
+            var agy = new AgyCliSubsystem(cfg);
+            var mcp = new AshServer.Mcp.HavenMcpServer(db, cfg, personality: personality, agy: agy);
+            agy.AttachHavenMcp(mcp, "http://127.0.0.1:18799");
+
+            Assert.True(agy.IsHavenMcpAttached);
+            Assert.Equal("http://127.0.0.1:18799/mcp", agy.HavenMcpUrl);
+            Assert.True(mcp.VerifyInternalToken(mcp.InternalAcpToken));
+            Assert.False(mcp.VerifyInternalToken("wrong-token"));
+
+            var ctx = new AshServer.Mcp.HavenMcpCallContext(UserId: 1, IsAdmin: true, IsInternalAcp: true);
+
+            // 1. server/discover -> -32601
+            var disc = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}""", ctx);
+            Assert.Equal(200, disc.StatusCode);
+            Assert.Contains("-32601", disc.JsonBody);
+
+            // 2. initialize -> negotiated version + sessionId + instructions
+            var init = await mcp.HandleJsonRpcAsync(
+                """{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"antigravity-client","version":"1.0"}}}""",
+                ctx);
+            Assert.Equal(200, init.StatusCode);
+            Assert.False(string.IsNullOrWhiteSpace(init.SessionId));
+            using (var d = System.Text.Json.JsonDocument.Parse(init.JsonBody!))
+            {
+                var res = d.RootElement.GetProperty("result");
+                Assert.Equal("2025-11-25", res.GetProperty("protocolVersion").GetString());
+                Assert.Equal("haven-server", res.GetProperty("serverInfo").GetProperty("name").GetString());
+            }
+
+            // 3. notifications/initialized -> 202 Accepted
+            var notif = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""", ctx);
+            Assert.Equal(202, notif.StatusCode);
+            Assert.Null(notif.JsonBody);
+
+            // 4. tools/list -> 17 native tools
+            var tlist = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}""", ctx);
+            using (var d = System.Text.Json.JsonDocument.Parse(tlist.JsonBody!))
+            {
+                var names = d.RootElement.GetProperty("result").GetProperty("tools")
+                    .EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToList();
+                Assert.Contains("haven_get_stack_status", names);
+                Assert.Contains("haven_list_models", names);
+                Assert.Contains("haven_hmb_search", names);
+                Assert.Contains("haven_generate_image", names);
+                Assert.Contains("haven_rag_search", names);
+                Assert.Contains("haven_grid_status", names);
+                Assert.Contains("haven_reminders_create", names);
+                Assert.True(names.Count >= 17);
+            }
+
+            // 5. tools/call: stack status + reminder create/list/cancel
+            var statusRes = await mcp.HandleJsonRpcAsync(
+                """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"haven_get_stack_status","arguments":{}}}""", ctx);
+            Assert.Contains("haven-server-cs", statusRes.JsonBody);
+            Assert.Contains("\"isError\":false", statusRes.JsonBody);
+
+            var remCreate = await mcp.HandleJsonRpcAsync(
+                """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"haven_reminders_create","arguments":{"when":"in 15m","message":"Check Haven MCP"}}}""", ctx);
+            Assert.Contains("Check Haven MCP", remCreate.JsonBody);
+            Assert.Contains("\"isError\":false", remCreate.JsonBody);
+
+            var remList = await mcp.HandleJsonRpcAsync(
+                """{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"haven_reminders_list","arguments":{}}}""", ctx);
+            Assert.Contains("Check Haven MCP", remList.JsonBody);
+
+            // 6. resources/list & resources/read
+            var rlist = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","id":7,"method":"resources/list","params":{}}""", ctx);
+            Assert.Contains("haven://status", rlist.JsonBody);
+            var rread = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"haven://companion"}}""", ctx);
+            Assert.Contains("Haven", rread.JsonBody);
+
+            // 7. System prompt append contains MCP server & tools
+            var sysAppend = mcp.BuildAgySystemPromptAppend("http://127.0.0.1:18799", tmpDir, "ask", protectHavenFiles: true);
+            Assert.Contains("haven-server", sysAppend);
+            Assert.Contains("haven_get_stack_status", sysAppend);
+            Assert.Contains("haven_hmb_search", sysAppend);
+
+            agy.Dispose();
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try { System.IO.Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
     }
 }

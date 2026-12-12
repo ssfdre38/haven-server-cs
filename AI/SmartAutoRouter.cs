@@ -332,29 +332,42 @@ public sealed class SmartAutoRouter
             IsGrid: def.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase));
     }
 
+    private static bool IsChatCapableLocalModel(ModelDescriptor m)
+    {
+        if (BackendManager.IsNonChatHelperModel(m.Name)) return false;
+        var lower = (m.Name ?? "").ToLowerInvariant();
+        if (lower.Contains("embed") || lower.StartsWith("bge-") || lower.StartsWith("e5-") || lower.Contains("rerank"))
+            return false;
+        return true;
+    }
+
     private static ModelDescriptor? PickBestLocalModel(List<ModelDescriptor> localModels, string? configuredDefault)
     {
         if (localModels.Count == 0) return null;
+        var chatPool = localModels.Where(IsChatCapableLocalModel).ToList();
+        if (chatPool.Count == 0) chatPool = localModels;
+
         var def = configuredDefault?.Trim() ?? "";
         if (!string.IsNullOrEmpty(def) &&
             !IsAutoModel(def) &&
             !BackendManager.IsAgyModel(def) &&
             !def.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            var match = localModels.FirstOrDefault(m =>
+            var match = chatPool.FirstOrDefault(m =>
                 m.Id.Equals(def, StringComparison.OrdinalIgnoreCase) ||
                 m.Name.Equals(def, StringComparison.OrdinalIgnoreCase));
             if (match != null) return match;
         }
 
-        // For everyday local-first chat, pick the fastest (smallest) local model when multiple exist
-        return localModels.OrderBy(m => EstimateModelSizeScore(m.Name)).First();
+        // For everyday local-first chat, pick the fastest (smallest) chat-capable local model when multiple exist
+        return chatPool.OrderBy(m => EstimateModelSizeScore(m.Name)).First();
     }
 
     private static ModelDescriptor? PickHeaviestLocalModel(List<ModelDescriptor> localModels)
     {
-        if (localModels.Count < 2) return null;
-        return localModels.OrderByDescending(m => EstimateModelSizeScore(m.Name)).First();
+        var chatPool = localModels.Where(IsChatCapableLocalModel).ToList();
+        if (chatPool.Count < 2) return null;
+        return chatPool.OrderByDescending(m => EstimateModelSizeScore(m.Name)).First();
     }
 
     private (string ModelId, string Label)? PickBestGridTarget(List<ModelDescriptor> gridModels)

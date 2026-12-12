@@ -399,6 +399,7 @@ select.form-input{cursor:pointer}
               <tr><td>Warm Resident Workers</td><td id="agy-workers-summary" class="mono txt-muted">0 active</td></tr>
               <tr><td>Catalog Cache &amp; Wake TTL</td><td id="agy-catalog-summary" class="mono txt-muted">—</td></tr>
               <tr><td>Isolated Policy File</td><td id="agy-policy-path" class="mono txt-muted" style="font-size:11px;">—</td></tr>
+              <tr><td>Haven MCP Bridge</td><td id="agy-mcp-bridge" class="mono txt-muted" style="font-size:11px;">—</td></tr>
               <tr id="agy-changes-row" style="display:none;"><td>Latest Model Diff</td><td id="agy-changes-detail" class="mono txt-muted">—</td></tr>
             </table>
             <div class="form-row" style="gap:10px; flex-wrap:wrap; margin-bottom:10px;">
@@ -2092,6 +2093,22 @@ function renderAgyStatus(agy, syncFormInputs = false) {
         const protectTag = agy.protect_haven_files === false ? 'unprotected' : 'Haven self-protection ON';
         const pendTag = (agy.pending_approvals || 0) > 0 ? ` · ${agy.pending_approvals} pending approval(s)` : '';
         polEl.textContent = `${agy.policy_settings_path || 'haven-policy/settings.json'} · ${agy.transport_mode || 'acp'} · ${protectTag}${pendTag}`;
+      }
+
+      const mcpEl = document.getElementById('agy-mcp-bridge');
+      if (mcpEl) {
+        if (agy.haven_mcp_attached && agy.haven_mcp) {
+          const hm = agy.haven_mcp;
+          const extras = [];
+          if ((hm.plugin_tool_count || 0) > 0) extras.push(`${hm.plugin_tool_count} plugin`);
+          if ((hm.external_mcp_tool_count || 0) > 0) extras.push(`${hm.external_mcp_tool_count} ext MCP`);
+          const extraStr = extras.length ? ` (${extras.join(', ')})` : '';
+          mcpEl.textContent = `🔌 Connected · ${agy.haven_mcp_url || '/mcp'} · ${hm.tool_count || 0} tools${extraStr} · ${hm.resource_count || 0} resources`;
+          mcpEl.style.color = '#6ee7b7';
+        } else {
+          mcpEl.textContent = 'Not attached';
+          mcpEl.style.color = '';
+        }
       }
 
       const formIds = [

@@ -47,7 +47,7 @@ public static class AgyPolicyBuilder
     public const string HavenCliDirName = "haven-policy";
 
     private static readonly Regex ValidRuleRegex = new(
-        @"^(read_file|write_file|command|read_url|execute_url|mcp|unsandboxed)\(.+\)$",
+        @"^(read_file|write_file|command|read_url|execute_url|download_url|mcp|unsandboxed)\(.+\)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly string[] ProtectedRelativeFiles =
@@ -205,7 +205,11 @@ public static class AgyPolicyBuilder
                 break;
         }
 
-        var mergedAllow = NormalizeRules(allowRules);
+        var defaultAllow = AshServer.Mcp.HavenMcpServer.ReadOnlyToolNames
+            .Select(t => $"mcp({AshServer.Mcp.HavenMcpServer.ServerName}/{t})")
+            .ToList();
+
+        var mergedAllow = NormalizeRules(defaultAllow.Concat(allowRules ?? []));
         var mergedAsk = NormalizeRules(defaultAsk.Concat(askRules ?? []));
         var mergedDeny = NormalizeRules(
             (protectHavenFiles ? BuildHavenSelfProtectionDenyRules(extraProtectedRoots) : [])
@@ -294,8 +298,47 @@ public static class AgyPolicyBuilder
             catch { }
         }
 
+        if (tool.Equals("call_mcp_tool", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(req.ArgsJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(req.ArgsJson);
+                string? srv = null;
+                string? tname = null;
+                foreach (var k in new[] { "ServerName", "serverName", "server_name", "server" })
+                {
+                    if (doc.RootElement.TryGetProperty(k, out var el) && el.ValueKind == JsonValueKind.String)
+                    {
+                        srv = el.GetString()?.Trim();
+                        break;
+                    }
+                }
+                foreach (var k in new[] { "ToolName", "toolName", "tool_name", "tool", "name" })
+                {
+                    if (doc.RootElement.TryGetProperty(k, out var el) && el.ValueKind == JsonValueKind.String)
+                    {
+                        tname = el.GetString()?.Trim();
+                        break;
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(srv) && !srv.Contains(')') && !srv.Contains('('))
+                {
+                    if (!string.IsNullOrWhiteSpace(tname) && !tname.Contains(')') && !tname.Contains('('))
+                        return $"mcp({srv}/{tname})";
+                    return $"mcp({srv}/*)";
+                }
+            }
+            catch { }
+        }
+
         if (tool.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase) && !tool.Contains(')'))
-            return $"mcp({tool})";
+        {
+            var rest = tool[4..];
+            var idx = rest.IndexOf('_');
+            if (idx > 0 && idx < rest.Length - 1)
+                return $"mcp({rest[..idx]}/{rest[(idx + 1)..]})";
+            return $"mcp({rest}/*)";
+        }
 
         return null;
     }
@@ -338,6 +381,11 @@ internal sealed class AgyAcpWorker : IAgyWorker
     private readonly string _permissionMode;
     private readonly string _workspaceDir;
     private readonly List<string> _additionalDirs;
+    private readonly string? _havenMcpUrl;
+    private readonly string? _havenMcpToken;
+    private readonly int _sessionOwnerUserId;
+    private readonly bool _sessionOwnerIsAdmin;
+    private readonly string? _systemPromptAppend;
     private readonly SemaphoreSlim _turnLock = new(1, 1);
     private readonly SemaphoreSlim _stdinLock = new(1, 1);
     private readonly object _stateLock = new();
@@ -378,7 +426,12 @@ internal sealed class AgyAcpWorker : IAgyWorker
         string effort,
         string permissionMode,
         string workspaceDir,
-        IEnumerable<string>? additionalDirs = null)
+        IEnumerable<string>? additionalDirs = null,
+        string? havenMcpUrl = null,
+        string? havenMcpToken = null,
+        int ownerUserId = 0,
+        bool ownerIsAdmin = false,
+        string? systemPromptAppend = null)
     {
         _key = key;
         _binaryPath = binaryPath;
@@ -391,6 +444,11 @@ internal sealed class AgyAcpWorker : IAgyWorker
             .Select(d => d.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
+        _havenMcpUrl = string.IsNullOrWhiteSpace(havenMcpUrl) ? null : havenMcpUrl.Trim();
+        _havenMcpToken = string.IsNullOrWhiteSpace(havenMcpToken) ? null : havenMcpToken.Trim();
+        _sessionOwnerUserId = ownerUserId;
+        _sessionOwnerIsAdmin = ownerIsAdmin;
+        _systemPromptAppend = string.IsNullOrWhiteSpace(systemPromptAppend) ? null : systemPromptAppend.Trim();
 
         StartProcess();
     }
@@ -449,7 +507,7 @@ internal sealed class AgyAcpWorker : IAgyWorker
             AutoFlush = true
         };
 
-        Console.WriteLine($"[agy-subsystem] Spawned resident ACP worker PID={Pid} model={_model} mode={_permissionMode} ws={_workspaceDir}");
+        Console.WriteLine($"[agy-subsystem] Spawned resident ACP worker PID={Pid} model={_model} mode={_permissionMode} mcp={(_havenMcpUrl != null ? "haven-server" : "none")} ws={_workspaceDir}");
 
         _ = Task.Run(ReadStdoutLoopAsync);
         _ = Task.Run(ReadStderrLoopAsync);
@@ -518,11 +576,47 @@ internal sealed class AgyAcpWorker : IAgyWorker
             clientInfo = new { name = "haven-server-cs", version = Service.UpdateManager.CurrentVersion }
         }, initCts.Token);
 
-        var sessionRes = await SendRpcAsync("session/new", new
-        {
-            cwd = _workspaceDir,
-            mcpServers = Array.Empty<object>()
-        }, initCts.Token);
+        var mcpServers = !string.IsNullOrWhiteSpace(_havenMcpUrl) && !string.IsNullOrWhiteSpace(_havenMcpToken)
+            ? new object[]
+            {
+                new
+                {
+                    type = "http",
+                    name = AshServer.Mcp.HavenMcpServer.ServerName,
+                    url = _havenMcpUrl,
+                    headers = new object[]
+                    {
+                        new { name = "Authorization", value = $"Bearer {_havenMcpToken}" },
+                        new { name = "X-Haven-User-Id", value = _sessionOwnerUserId.ToString() },
+                        new { name = "X-Haven-Is-Admin", value = _sessionOwnerIsAdmin ? "true" : "false" }
+                    }
+                }
+            }
+            : Array.Empty<object>();
+
+        object sessionNewParams = !string.IsNullOrWhiteSpace(_systemPromptAppend)
+            ? new
+            {
+                cwd = _workspaceDir,
+                mcpServers,
+                _meta = new
+                {
+                    antigravity = new
+                    {
+                        systemPrompt = new
+                        {
+                            append = _systemPromptAppend
+                        }
+                    }
+                }
+            }
+            : new
+            {
+                cwd = _workspaceDir,
+                mcpServers
+            };
+
+        var sessionRes = await SendRpcAsync("session/new", sessionNewParams, initCts.Token);
 
         if (!sessionRes.TryGetProperty("sessionId", out var sidEl) || string.IsNullOrWhiteSpace(sidEl.GetString()))
             throw new InvalidOperationException("agy ACP session/new did not return a sessionId.");
