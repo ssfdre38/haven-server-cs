@@ -646,12 +646,13 @@ public class Database
         return MapBackend(r);
     });
 
-    public Task UpdateBackend(int id, string? name, string? baseUrl, string? apiKey) => Task.Run(() =>
+    public Task UpdateBackend(int id, string? name, string? baseUrl, string? apiKey, string? type = null) => Task.Run(() =>
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         var sets = new List<string>();
         if (name != null) { sets.Add("name = $n"); cmd.Parameters.AddWithValue("$n", name); }
+        if (type != null) { sets.Add("type = $t"); cmd.Parameters.AddWithValue("$t", type); }
         if (baseUrl != null) { sets.Add("base_url = $u"); cmd.Parameters.AddWithValue("$u", baseUrl); }
         if (apiKey != null) { sets.Add("api_key = $k"); cmd.Parameters.AddWithValue("$k", apiKey); }
         if (sets.Count == 0) return;

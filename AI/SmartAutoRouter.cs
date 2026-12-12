@@ -28,7 +28,7 @@ public sealed class SmartAutoRouter
     public const int VirtualBackendId = -101;
 
     private static readonly Regex FrontierPrefixRegex = new(
-        @"^/(think|deep|frontier|code)\b\s*",
+        @"^/(think|deep|frontier|code|agy|agent)\b\s*",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex GridPrefixRegex = new(
@@ -39,8 +39,27 @@ public sealed class SmartAutoRouter
         @"^/local\b\s*",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // Explicit natural-language request to escalate/hand off to AGY / Antigravity / Frontier models
+    private static readonly Regex ExplicitFrontierRequestRegex = new(
+        @"\b(use|switch\s+to|escalate\s+to|hand\s*(?:this|it)?\s*(?:off|over)\s+to|route\s+(?:this|it)?\s*to|push\s+(?:this|it)?\s*(?:over\s+)?to|ask|run\s+(?:this|it)\s+(?:on|with|in|via))\s+(?:the\s+)?(agy(?:-?cli)?|antigravity|frontier(?:\s+model)?|gemini\s*(?:4|pro|ultra)?|claude(?:\s+(?:opus|sonnet))?)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // Agentic / Haven MCP / workspace / image / web tasks that require AGY tool calling
+    private static readonly Regex AgenticToolIntentRegex = new(
+        @"\b((?:generate|create|make|draw|render|paint)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|illustration|artwork|wallpaper|logo|icon)|search\s+the\s+web|web\s+search|look\s+up\s+online|browse\s+(?:to|the\s+web)|(?:read|edit|modify|inspect|open|check|list|search)\s+(?:the\s+|my\s+)?(?:files?|folder|directory|workspace|repo|repository|codebase)|run\s+(?:the\s+|a\s+)?(?:command|shell|tests?|build|script)|git\s+(?:status|diff|log|commit|push|branch)|(?:check|show|list|search|inspect|query|get)\s+(?:my\s+|the\s+)?(?:haven\s+)?(?:stack\s+status|hmb|memory\s+vault|memories|reminders?|compute\s+grid|mesh\s+network|gallery|installed\s+models|loaded\s+models)|(?:set|create|add|schedule)\s+(?:me\s+)?a\s+reminder|(?:save|remember|commit)\s+(?:this\s+)?(?:to|in)\s+(?:hmb|memory|vault))\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // Deep reasoning / explicit engineering deliverable prompts even when concise
+    private static readonly Regex DeepReasoningRegex = new(
+        @"\b(think\s+(?:harder|deeper|deeply|carefully|step\s+by\s+step)|dig\s+deeper|deep\s+dive|in[\s-]depth|comprehensive\s+analysis|step[\s-]by[\s-]step\s+(?:proof|derivation|analysis|breakdown)|root\s+cause|troubleshoot|diagnose|trade[\s-]?offs?|compare\s+and\s+contrast|write\s+(?:a\s+|an\s+|me\s+a\s+)?(?:script|program|function|class|unit\s+test|test\s+suite|sql\s+query|regex|shader|kernel|patch|migration|api\s+endpoint))\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex EngineeringVerbRegex = new(
+        @"\b(write|build|implement|refactor|debug|fix|optimize|architect|design|audit|benchmark|review|analyze|compare|prove|derive|explain|port|migrate)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex ComplexKeywordRegex = new(
-        @"\b(architect|architecture|refactor|debug|stack\s*trace|implement|algorithm|optimize|benchmark|security\s+audit|design\s+doc|sql\s+query|regex|compile\s+error|exception|c\+\+|csharp|kotlin|python|typescript|dockerfile|kubernetes|systemd)\b",
+        @"\b(architect|architecture|refactor|debug|stack\s*trace|implement|algorithm|optimize|benchmark|security\s+audit|design\s+doc|sql\s+query|regex|compile\s+error|exception|c\+\+|c#|csharp|kotlin|python|typescript|javascript|rust|golang|dockerfile|kubernetes|systemd|nginx|database|schema|concurrency|memory\s+leak|unit\s+test|async|deadlock)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ParamSizeRegex = new(
@@ -164,7 +183,203 @@ public sealed class SmartAutoRouter
             bestAgyModel,
             agyPermitted,
             agyQuotaHealthy,
-            _config["DefaultModel"]);
+            _config["DefaultModel"],
+            hasImages);
+    }
+
+    /// <summary>
+    /// Computes an automatic single-hop failover target when the primary Auto-routed backend
+    /// fails before emitting any output (e.g., local haven-cpp offline/503 -> Grid/AGY, or AGY failure -> Grid/Local).
+    /// Respects explicit /local privacy locks by never escalating /local prompts to cloud AGY.
+    /// </summary>
+    public async Task<AutoRouteDecision?> ResolveFailoverAsync(
+        AutoRouteDecision failedDecision,
+        bool hasImages,
+        bool isAdmin,
+        HashSet<string> permissions,
+        CancellationToken ct = default)
+    {
+        var allDiscovered = await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false);
+
+        var localModels = allDiscovered
+            .Where(m => !BackendManager.IsAgyModel(m.Id)
+                        && !IsAutoModel(m.Id)
+                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var gridModels = allDiscovered
+            .Where(m => m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        bool agyPermitted = _agy.IsActive &&
+                            _agy.CanServeModels &&
+                            (!_agy.AdminOnly || isAdmin || permissions.Contains(Permissions.AgyAccess));
+
+        var bestAgyModel = agyPermitted ? PickBestAgyModel() : null;
+        var bestGridTarget = PickBestGridTarget(gridModels);
+
+        return ResolveFailoverWithCandidates(
+            failedDecision,
+            localModels,
+            bestGridTarget,
+            bestAgyModel,
+            agyPermitted,
+            _config["DefaultModel"],
+            hasImages);
+    }
+
+    public static AutoRouteDecision? ResolveFailoverWithCandidates(
+        AutoRouteDecision failedDecision,
+        List<ModelDescriptor> localModels,
+        (string ModelId, string Label)? bestGridTarget,
+        string? bestAgyModel,
+        bool agyPermitted,
+        string? configuredDefault,
+        bool hasImages = false)
+    {
+        bool hasFailedBackendId = TryParseLocalBackendId(failedDecision.TargetModelId, out var failedBackendId);
+        var altLocalModels = localModels
+            .Where(m => !string.Equals(m.Id, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)
+                        && (!hasFailedBackendId || m.BackendId != failedBackendId))
+            .ToList();
+
+        var altLocal = PickBestLocalModel(altLocalModels, configuredDefault, hasImages);
+        var anyLocal = PickBestLocalModel(
+            localModels.Where(m => !string.Equals(m.Id, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)).ToList(),
+            configuredDefault,
+            hasImages);
+
+        var validGrid = bestGridTarget.HasValue &&
+                        !string.Equals(bestGridTarget.Value.ModelId, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)
+            ? bestGridTarget
+            : null;
+
+        var validAgy = agyPermitted &&
+                       !string.IsNullOrEmpty(bestAgyModel) &&
+                       !string.Equals(bestAgyModel, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)
+            ? bestAgyModel
+            : null;
+
+        // 1. Local failed -> Grid (private) -> AGY Frontier -> alternate local backend
+        if (!failedDecision.IsAgy && !failedDecision.IsGrid)
+        {
+            // Respect explicit /local privacy lock: only fail over to another local backend, never cloud AGY
+            if (string.Equals(failedDecision.Reason, "explicit_local_prefix", StringComparison.OrdinalIgnoreCase))
+            {
+                if (altLocal == null) return null;
+                return new AutoRouteDecision(
+                    TargetModelId: altLocal.Id,
+                    Effort: null,
+                    EngineLabel: $"Local Failover ({altLocal.Name})",
+                    Reason: "local_failover_alt_local",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: false);
+            }
+
+            if (validGrid.HasValue)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: validGrid.Value.ModelId,
+                    Effort: null,
+                    EngineLabel: $"Failover → {validGrid.Value.Label}",
+                    Reason: "local_failover_compute_grid",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: true);
+            }
+
+            if (!string.IsNullOrEmpty(validAgy))
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: validAgy,
+                    Effort: failedDecision.Effort ?? "medium",
+                    EngineLabel: $"AGY Frontier Failover ({AgyCliSubsystem.StripPrefix(validAgy)})",
+                    Reason: "local_failover_agy",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: true,
+                    IsGrid: false);
+            }
+
+            if (altLocal != null)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: altLocal.Id,
+                    Effort: null,
+                    EngineLabel: $"Local Failover ({altLocal.Name})",
+                    Reason: "local_failover_alt_local",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: false);
+            }
+
+            return null;
+        }
+
+        // 2. Compute Grid failed -> Local -> AGY Frontier
+        if (failedDecision.IsGrid)
+        {
+            if (anyLocal != null)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: anyLocal.Id,
+                    Effort: null,
+                    EngineLabel: $"Local Failover ({anyLocal.Name})",
+                    Reason: "grid_failover_local",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: false);
+            }
+
+            if (!string.IsNullOrEmpty(validAgy))
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: validAgy,
+                    Effort: failedDecision.Effort ?? "medium",
+                    EngineLabel: $"AGY Frontier Failover ({AgyCliSubsystem.StripPrefix(validAgy)})",
+                    Reason: "grid_failover_agy",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: true,
+                    IsGrid: false);
+            }
+
+            return null;
+        }
+
+        // 3. AGY Frontier failed -> Compute Grid -> Local
+        if (validGrid.HasValue)
+        {
+            return new AutoRouteDecision(
+                TargetModelId: validGrid.Value.ModelId,
+                Effort: null,
+                EngineLabel: $"Failover → {validGrid.Value.Label}",
+                Reason: "agy_failover_compute_grid",
+                CleanPrompt: failedDecision.CleanPrompt,
+                IsAgy: false,
+                IsGrid: true);
+        }
+
+        if (anyLocal != null)
+        {
+            return new AutoRouteDecision(
+                TargetModelId: anyLocal.Id,
+                Effort: null,
+                EngineLabel: $"Local Failover ({anyLocal.Name})",
+                Reason: "agy_failover_local",
+                CleanPrompt: failedDecision.CleanPrompt,
+                IsAgy: false,
+                IsGrid: false);
+        }
+
+        return null;
+    }
+
+    private static bool TryParseLocalBackendId(string? modelId, out int backendId)
+    {
+        backendId = 0;
+        if (string.IsNullOrWhiteSpace(modelId)) return false;
+        var colon = modelId.IndexOf(':');
+        return colon > 0 && int.TryParse(modelId[..colon], out backendId) && backendId > 0;
     }
 
     public static AutoRouteDecision RouteWithCandidates(
@@ -174,7 +389,8 @@ public sealed class SmartAutoRouter
         string? bestAgyModel,
         bool agyPermitted,
         bool agyQuotaHealthy,
-        string? configuredDefault)
+        string? configuredDefault,
+        bool hasImages = false)
     {
         var cleanPrompt = prompt?.Trim() ?? "";
         bool forceFrontier = false;
@@ -212,7 +428,7 @@ public sealed class SmartAutoRouter
             }
         }
 
-        var preferredLocal = PickBestLocalModel(localModels, configuredDefault);
+        var preferredLocal = PickBestLocalModel(localModels, configuredDefault, hasImages);
         var heavyLocal = PickHeaviestLocalModel(localModels);
 
         // 0. Explicit /grid override
@@ -228,14 +444,24 @@ public sealed class SmartAutoRouter
                 IsGrid: true);
         }
 
+        bool explicitFrontierRequest = !forceLocal && !forceFrontier && ExplicitFrontierRequestRegex.IsMatch(cleanPrompt);
+        bool agenticToolIntent = !forceLocal && !forceFrontier && AgenticToolIntentRegex.IsMatch(cleanPrompt);
         bool looksComplex = !forceLocal && IsComplexFrontierPrompt(cleanPrompt);
-        bool wantEscalation = forceFrontier || looksComplex;
+        bool visionNeedsFrontier = hasImages && !forceLocal && (preferredLocal == null || !IsVisionCapableLocalModel(preferredLocal.Name));
 
-        // 1. Escalate to AGY Frontier if requested or complex, permitted, and healthy
-        if (wantEscalation && agyPermitted && !string.IsNullOrEmpty(bestAgyModel) && (forceFrontier || agyQuotaHealthy))
+        bool wantFrontierDirect = forceFrontier || explicitFrontierRequest;
+        bool wantEscalation = wantFrontierDirect || looksComplex;
+        bool wantAgy = wantEscalation || agenticToolIntent || visionNeedsFrontier;
+
+        // 1. Escalate to AGY Frontier if explicitly requested, tool/MCP/vision-driven, or complex, permitted, and healthy
+        if (wantAgy && agyPermitted && !string.IsNullOrEmpty(bestAgyModel) && (wantFrontierDirect || agyQuotaHealthy))
         {
-            var effort = explicitEffort ?? (cleanPrompt.Length > 800 ? "high" : "medium");
-            var why = forceFrontier ? "explicit_frontier_prefix" : "complex_prompt_auto_escalation";
+            var effort = explicitEffort ?? (cleanPrompt.Length > 800 || DeepReasoningRegex.IsMatch(cleanPrompt) ? "high" : "medium");
+            var why = forceFrontier ? "explicit_frontier_prefix"
+                : explicitFrontierRequest ? "explicit_frontier_request"
+                : agenticToolIntent ? "agentic_tool_auto_escalation"
+                : (visionNeedsFrontier && !looksComplex) ? "vision_auto_escalation"
+                : "complex_prompt_auto_escalation";
             return new AutoRouteDecision(
                 TargetModelId: bestAgyModel,
                 Effort: effort,
@@ -249,7 +475,7 @@ public sealed class SmartAutoRouter
         // 2. Escalate to Compute Grid GPU worker when complex (or /think fallback when AGY unavailable/low quota)
         if (wantEscalation && bestGridTarget.HasValue)
         {
-            var why = forceFrontier
+            var why = wantFrontierDirect
                 ? "frontier_fallback_compute_grid"
                 : (agyPermitted && !agyQuotaHealthy ? "grid_fallback_agy_quota_low" : "complex_prompt_grid_escalation");
             return new AutoRouteDecision(
@@ -341,6 +567,21 @@ public sealed class SmartAutoRouter
         return true;
     }
 
+    public static bool IsVisionCapableLocalModel(string? modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName)) return false;
+        var lower = modelName.Trim().ToLowerInvariant();
+        return lower.Contains("mmproj")
+            || lower.Contains("vision")
+            || lower.Contains("-vl")
+            || lower.Contains("_vl")
+            || lower.Contains("llava")
+            || lower.Contains("pixtral")
+            || lower.Contains("minicpm-v")
+            || lower.Contains("internvl")
+            || lower.Contains("multimodal");
+    }
+
     /// <summary>
     /// Scores local model reliability/suitability for everyday Smart Auto-Routing so experimental
     /// test builds, ablations, and ultra-low-bit 2-bit quants (which can emit garbage tokens)
@@ -385,11 +626,26 @@ public sealed class SmartAutoRouter
         return 0;
     }
 
-    private static ModelDescriptor? PickBestLocalModel(List<ModelDescriptor> localModels, string? configuredDefault)
+    private static ModelDescriptor? PickBestLocalModel(List<ModelDescriptor> localModels, string? configuredDefault, bool hasImages = false)
     {
         if (localModels.Count == 0) return null;
         var chatPool = localModels.Where(IsChatCapableLocalModel).ToList();
         if (chatPool.Count == 0) chatPool = localModels;
+
+        // When images are attached, strongly prefer reliable multimodal/vision-capable local checkpoints
+        if (hasImages)
+        {
+            var visionPool = chatPool.Where(m => IsVisionCapableLocalModel(m.Name) && EstimateLocalReliabilityPenalty(m.Name) < 100).ToList();
+            if (visionPool.Count > 0)
+            {
+                var hotVision = visionPool.FirstOrDefault(m => m.IsActive);
+                if (hotVision != null) return hotVision;
+                return visionPool
+                    .OrderBy(m => EstimateLocalReliabilityPenalty(m.Name))
+                    .ThenBy(m => EstimateModelSizeScore(m.Name))
+                    .First();
+            }
+        }
 
         var def = configuredDefault?.Trim() ?? "";
         if (!string.IsNullOrEmpty(def) &&
@@ -486,7 +742,7 @@ public sealed class SmartAutoRouter
         foreach (var q in geminiQuotas)
         {
             var numStr = q.Remaining.Trim().TrimEnd('%');
-            if (int.TryParse(numStr, out var pct) && pct <= minPct)
+            if (double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pct) && pct <= minPct)
                 return false;
         }
         return true;
@@ -496,8 +752,10 @@ public sealed class SmartAutoRouter
     {
         if (string.IsNullOrWhiteSpace(prompt)) return false;
         if (prompt.Contains("```", StringComparison.Ordinal)) return true;
-        if (prompt.Length >= 550) return true;
-        if (prompt.Length >= 100 && ComplexKeywordRegex.IsMatch(prompt)) return true;
+        if (prompt.Length >= 450) return true;
+        if (DeepReasoningRegex.IsMatch(prompt)) return true;
+        if (prompt.Length >= 25 && EngineeringVerbRegex.IsMatch(prompt) && ComplexKeywordRegex.IsMatch(prompt)) return true;
+        if (prompt.Length >= 80 && ComplexKeywordRegex.IsMatch(prompt)) return true;
         return false;
     }
 }

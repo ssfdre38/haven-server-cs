@@ -260,26 +260,28 @@ public class ChatHandler
                     var effectiveModelId = modelId;
                     var effectiveEffort = effort;
                     var effectivePrompt = userMessage;
+                    var hasImages = images is { Count: > 0 };
+                    AutoRouteDecision? activeAutoRoute = null;
                     if (_autoRouter != null && SmartAutoRouter.IsAutoModel(modelId))
                     {
-                        var route = await _autoRouter.RouteAsync(
+                        activeAutoRoute = await _autoRouter.RouteAsync(
                             userMessage,
-                            images is { Count: > 0 },
+                            hasImages,
                             isAdmin,
                             permissions ?? [],
                             cts.Token);
-                        effectiveModelId = route.TargetModelId;
-                        if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(route.Effort))
-                            effectiveEffort = route.Effort;
-                        effectivePrompt = route.CleanPrompt;
+                        effectiveModelId = activeAutoRoute.TargetModelId;
+                        if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(activeAutoRoute.Effort))
+                            effectiveEffort = activeAutoRoute.Effort;
+                        effectivePrompt = activeAutoRoute.CleanPrompt;
                         await SendJsonLocked(ws, sendLock, new
                         {
                             type = "route_info",
-                            engine = route.EngineLabel,
-                            target_model = route.TargetModelId,
-                            reason = route.Reason,
-                            is_agy = route.IsAgy,
-                            is_grid = route.IsGrid
+                            engine = activeAutoRoute.EngineLabel,
+                            target_model = activeAutoRoute.TargetModelId,
+                            reason = activeAutoRoute.Reason,
+                            is_agy = activeAutoRoute.IsAgy,
+                            is_grid = activeAutoRoute.IsGrid
                         }, cts.Token);
                     }
 
@@ -309,96 +311,152 @@ public class ChatHandler
                     var responseText = "";
                     try
                     {
-                        if (BackendManager.IsAgyModel(effectiveModelId))
-                        {
-                            if (_agy?.IsActive != true)
-                                throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
-                            if (_agy.AdminOnly && !isAdmin && !HasPerm(AshServer.Auth.Permissions.AgyAccess))
-                                throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
+                        bool attemptedFailover = false;
+                        bool emittedAnyOutput = false;
 
-                            int agyToolIter = 0;
-                            await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, interactiveApprovals: true, ownerUserId: userId, ownerIsAdmin: isAdmin, cts.Token).WithCancellation(cts.Token))
-                            {
-                                if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
-                                {
-                                    responseText += evt.Text;
-                                    await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Text }, cts.Token);
-                                }
-                                else if (evt.Kind == "warning" && !string.IsNullOrEmpty(evt.Text))
-                                {
-                                    await SendJsonLocked(ws, sendLock, new { type = "warning", content = evt.Text }, cts.Token);
-                                }
-                                else if (evt.Kind == "tool_call" && !string.IsNullOrEmpty(evt.ToolName))
-                                {
-                                    await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = $"agy:{evt.ToolName}", args = evt.ToolArgs ?? "", iteration = ++agyToolIter }, cts.Token);
-                                }
-                                else if (evt.Kind == "permission_request" && evt.Permission != null)
-                                {
-                                    var pr = evt.Permission;
-                                    await SendJsonLocked(ws, sendLock, new
-                                    {
-                                        type = "agy_permission_request",
-                                        approval_id = pr.ApprovalId,
-                                        tool_name = pr.ToolName,
-                                        kind = pr.Kind,
-                                        title = pr.Title,
-                                        path = pr.Path,
-                                        diff_old = pr.DiffOld,
-                                        diff_new = pr.DiffNew,
-                                        args = pr.ArgsJson,
-                                        suggested_rule = AgyPolicyBuilder.SuggestRuleForRequest(pr),
-                                        options = pr.Options.Select(o => new { option_id = o.OptionId, name = o.Name, kind = o.Kind }).ToList()
-                                    }, cts.Token);
-                                }
-                                else if (evt.Kind == "permission_resolved" && evt.Permission != null)
-                                {
-                                    await SendJsonLocked(ws, sendLock, new
-                                    {
-                                        type = "agy_permission_resolved",
-                                        approval_id = evt.Permission.ApprovalId,
-                                        decision = evt.Text,
-                                        option_id = evt.ToolArgs
-                                    }, cts.Token);
-                                }
-                                else if (evt.Kind == "error")
-                                {
-                                    throw new InvalidOperationException(evt.Text);
-                                }
-                            }
-                        }
-                        else if (agentMode)
+                        while (true)
                         {
-                            var (backend, modelName) = await _backends.Resolve(effectiveModelId);
-                            var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, diffusion: _diffusion, hmb: _hmb);
-                            await foreach (var evt in runner.Run(messages).WithCancellation(cts.Token))
+                            try
                             {
-                                switch (evt.Type)
+                                if (BackendManager.IsAgyModel(effectiveModelId))
                                 {
-                                    case "stream_token":
-                                        responseText += evt.Content ?? "";
-                                        await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Content }, cts.Token);
-                                        break;
-                                    case "tool_call":
-                                        await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = evt.ToolName, args = evt.ToolArgs, iteration = evt.Iteration }, cts.Token);
-                                        break;
-                                    case "tool_result":
-                                        await SendJsonLocked(ws, sendLock, new { type = "agent_tool_result", tool = evt.ToolName, result = evt.ToolResult, iteration = evt.Iteration }, cts.Token);
-                                        break;
-                                    case "final":
-                                        // responseText already accumulated from stream_token events
-                                        break;
-                                    case "error":
-                                        await SendJsonLocked(ws, sendLock, new { type = "error", content = evt.Content }, cts.Token);
-                                        break;
+                                    if (_agy?.IsActive != true)
+                                        throw new InvalidOperationException("Antigravity CLI (agy) subsystem is not active on this server.");
+                                    if (_agy.AdminOnly && !isAdmin && !HasPerm(AshServer.Auth.Permissions.AgyAccess))
+                                        throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
+
+                                    int agyToolIter = 0;
+                                    await foreach (var evt in _agy.StreamTurnAsync(conversationId, effectiveModelId, messages, effectiveEffort, interactiveApprovals: true, ownerUserId: userId, ownerIsAdmin: isAdmin, cts.Token).WithCancellation(cts.Token))
+                                    {
+                                        if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
+                                        {
+                                            emittedAnyOutput = true;
+                                            responseText += evt.Text;
+                                            await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Text }, cts.Token);
+                                        }
+                                        else if (evt.Kind == "warning" && !string.IsNullOrEmpty(evt.Text))
+                                        {
+                                            await SendJsonLocked(ws, sendLock, new { type = "warning", content = evt.Text }, cts.Token);
+                                        }
+                                        else if (evt.Kind == "tool_call" && !string.IsNullOrEmpty(evt.ToolName))
+                                        {
+                                            emittedAnyOutput = true;
+                                            await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = $"agy:{evt.ToolName}", args = evt.ToolArgs ?? "", iteration = ++agyToolIter }, cts.Token);
+                                        }
+                                        else if (evt.Kind == "permission_request" && evt.Permission != null)
+                                        {
+                                            emittedAnyOutput = true;
+                                            var pr = evt.Permission;
+                                            await SendJsonLocked(ws, sendLock, new
+                                            {
+                                                type = "agy_permission_request",
+                                                approval_id = pr.ApprovalId,
+                                                tool_name = pr.ToolName,
+                                                kind = pr.Kind,
+                                                title = pr.Title,
+                                                path = pr.Path,
+                                                diff_old = pr.DiffOld,
+                                                diff_new = pr.DiffNew,
+                                                args = pr.ArgsJson,
+                                                suggested_rule = AgyPolicyBuilder.SuggestRuleForRequest(pr),
+                                                options = pr.Options.Select(o => new { option_id = o.OptionId, name = o.Name, kind = o.Kind }).ToList()
+                                            }, cts.Token);
+                                        }
+                                        else if (evt.Kind == "permission_resolved" && evt.Permission != null)
+                                        {
+                                            await SendJsonLocked(ws, sendLock, new
+                                            {
+                                                type = "agy_permission_resolved",
+                                                approval_id = evt.Permission.ApprovalId,
+                                                decision = evt.Text,
+                                                option_id = evt.ToolArgs
+                                            }, cts.Token);
+                                        }
+                                        else if (evt.Kind == "error")
+                                        {
+                                            throw new InvalidOperationException(evt.Text);
+                                        }
+                                    }
                                 }
+                                else if (agentMode)
+                                {
+                                    var (backend, modelName) = await _backends.Resolve(effectiveModelId);
+                                    var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, diffusion: _diffusion, hmb: _hmb);
+                                    await foreach (var evt in runner.Run(messages).WithCancellation(cts.Token))
+                                    {
+                                        switch (evt.Type)
+                                        {
+                                            case "stream_token":
+                                                emittedAnyOutput = true;
+                                                responseText += evt.Content ?? "";
+                                                await SendJsonLocked(ws, sendLock, new { type = "token", content = evt.Content }, cts.Token);
+                                                break;
+                                            case "tool_call":
+                                                emittedAnyOutput = true;
+                                                await SendJsonLocked(ws, sendLock, new { type = "agent_tool_call", tool = evt.ToolName, args = evt.ToolArgs, iteration = evt.Iteration }, cts.Token);
+                                                break;
+                                            case "tool_result":
+                                                emittedAnyOutput = true;
+                                                await SendJsonLocked(ws, sendLock, new { type = "agent_tool_result", tool = evt.ToolName, result = evt.ToolResult, iteration = evt.Iteration }, cts.Token);
+                                                break;
+                                            case "final":
+                                                // responseText already accumulated from stream_token events
+                                                break;
+                                            case "error":
+                                                if (!emittedAnyOutput && activeAutoRoute != null && !attemptedFailover)
+                                                    throw new InvalidOperationException(evt.Content ?? "Local agent backend failed.");
+                                                await SendJsonLocked(ws, sendLock, new { type = "error", content = evt.Content }, cts.Token);
+                                                break;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    await foreach (var token in _backends.StreamChat(effectiveModelId, messages).WithCancellation(cts.Token))
+                                    {
+                                        emittedAnyOutput = true;
+                                        responseText += token;
+                                        await SendJsonLocked(ws, sendLock, new { type = "token", content = token }, cts.Token);
+                                    }
+                                }
+
+                                break;
                             }
-                        }
-                        else
-                        {
-                            await foreach (var token in _backends.StreamChat(effectiveModelId, messages).WithCancellation(cts.Token))
+                            catch (Exception ex) when (ex is not OperationCanceledException && activeAutoRoute != null && !attemptedFailover && !emittedAnyOutput)
                             {
-                                responseText += token;
-                                await SendJsonLocked(ws, sendLock, new { type = "token", content = token }, cts.Token);
+                                attemptedFailover = true;
+                                var failover = await _autoRouter!.ResolveFailoverAsync(
+                                    activeAutoRoute,
+                                    hasImages,
+                                    isAdmin,
+                                    permissions ?? [],
+                                    cts.Token);
+                                if (failover == null)
+                                    throw;
+
+                                _log.LogWarning(ex,
+                                    "[auto-router] Primary route '{Engine}' ({Model}) failed before output; failing over to '{FallbackEngine}' ({FallbackModel})",
+                                    activeAutoRoute.EngineLabel, activeAutoRoute.TargetModelId, failover.EngineLabel, failover.TargetModelId);
+
+                                await SendJsonLocked(ws, sendLock, new
+                                {
+                                    type = "warning",
+                                    content = $"⚡ {activeAutoRoute.EngineLabel} unavailable — failing over to {failover.EngineLabel}."
+                                }, cts.Token);
+
+                                activeAutoRoute = failover;
+                                effectiveModelId = failover.TargetModelId;
+                                effectiveEffort = !string.IsNullOrWhiteSpace(effort) ? effort : failover.Effort;
+
+                                await SendJsonLocked(ws, sendLock, new
+                                {
+                                    type = "route_info",
+                                    engine = failover.EngineLabel,
+                                    target_model = failover.TargetModelId,
+                                    reason = failover.Reason,
+                                    is_agy = failover.IsAgy,
+                                    is_grid = failover.IsGrid
+                                }, cts.Token);
                             }
                         }
 

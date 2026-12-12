@@ -381,16 +381,82 @@ public class HardwareProfiler
         return trimmed.Replace("://localhost:", "://127.0.0.1:", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task EnsureBackendRegisteredAsync(string name, string type, string baseUrl)
+    private static bool IsLegacyAutoBackendName(string? existingName)
     {
+        if (string.IsNullOrWhiteSpace(existingName)) return true;
+        var n = existingName.Trim();
+        return n.Equals("llama.cpp", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("Local Llama.cpp", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("Local LLM Engine", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("Haven C++ Local", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public async Task EnsureBackendRegisteredAsync(string name, string type, string baseUrl)
+    {
+        var cleanUrl = baseUrl.TrimEnd('/');
+        var normalized = NormalizeLocalUrl(cleanUrl);
         var backends = await _db.GetAllBackends();
-        var normalized = NormalizeLocalUrl(baseUrl);
-        var existing = backends.FirstOrDefault(b => NormalizeLocalUrl(b.BaseUrl).Equals(normalized, StringComparison.OrdinalIgnoreCase));
-        if (existing == null)
+        var matches = backends
+            .Where(b => NormalizeLocalUrl(b.BaseUrl).Equals(normalized, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (matches.Count == 0)
         {
-            await _db.CreateBackend(name, type, baseUrl.TrimEnd('/'), InternalApiKey);
+            await _db.CreateBackend(name, type, cleanUrl, InternalApiKey);
             _backends?.Invalidate();
-            Console.WriteLine($"[haven-stack] Registered '{name}' ({type}) at {baseUrl.TrimEnd('/')} in database.");
+            Console.WriteLine($"[haven-stack] Registered '{name}' ({type}) at {cleanUrl} in database.");
+            return;
+        }
+
+        // When a live or auto-started haven-cpp runtime is confirmed on this port,
+        // automatically upgrade legacy llama.cpp / openai_compat rows and disable localhost/127.0.0.1 duplicates.
+        if (!type.Equals("haven_cpp", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var primary = matches.FirstOrDefault(b => b.Enabled && b.Type.Equals("haven_cpp", StringComparison.OrdinalIgnoreCase))
+            ?? matches.FirstOrDefault(b => b.Enabled)
+            ?? matches[0];
+
+        bool changed = false;
+        string? newName = IsLegacyAutoBackendName(primary.Name) && !primary.Name.Equals(name, StringComparison.Ordinal)
+            ? name
+            : null;
+        string? newType = !primary.Type.Equals("haven_cpp", StringComparison.OrdinalIgnoreCase)
+            ? "haven_cpp"
+            : null;
+        string? newUrl = !primary.BaseUrl.TrimEnd('/').Equals(cleanUrl, StringComparison.OrdinalIgnoreCase)
+            ? cleanUrl
+            : null;
+        string? newApiKey = string.IsNullOrWhiteSpace(primary.ApiKey) && !string.IsNullOrWhiteSpace(InternalApiKey)
+            ? InternalApiKey
+            : null;
+
+        if (newName != null || newType != null || newUrl != null || newApiKey != null)
+        {
+            await _db.UpdateBackend(primary.Id, newName, newUrl, newApiKey, newType);
+            changed = true;
+        }
+
+        if (!primary.Enabled && matches.Any(m => m.Enabled))
+        {
+            await _db.ToggleBackend(primary.Id, true);
+            changed = true;
+        }
+
+        int disabledDuplicates = 0;
+        foreach (var dup in matches.Where(m => m.Id != primary.Id && m.Enabled))
+        {
+            await _db.ToggleBackend(dup.Id, false);
+            disabledDuplicates++;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            _backends?.Invalidate();
+            Console.WriteLine(
+                $"[haven-stack] Upgraded backend #{primary.Id} ('{primary.Name}' -> '{newName ?? primary.Name}', type='haven_cpp' at {newUrl ?? primary.BaseUrl})" +
+                (disabledDuplicates > 0 ? $" and disabled {disabledDuplicates} duplicate row(s) on {cleanUrl}." : "."));
         }
     }
 

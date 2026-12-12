@@ -390,26 +390,29 @@ public class OpenAiGatewayController : ControllerBase
         }
 
         string targetModel = req.Model ?? "default";
-        string? effectiveEffort = !string.IsNullOrWhiteSpace(req.ThinkingEffort) ? req.ThinkingEffort : req.ReasoningEffort;
+        string? explicitEffort = !string.IsNullOrWhiteSpace(req.ThinkingEffort) ? req.ThinkingEffort : req.ReasoningEffort;
+        string? effectiveEffort = explicitEffort;
         var isAdmin = User.FindFirstValue("is_admin") == "true";
         HashSet<string>? permissions = null;
         if (int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid))
             permissions = await _db.GetUserPermissions(uid);
 
+        var lastMsgObj = chatMessages[^1];
+        var hasImages = lastMsgObj.Images is { Count: > 0 };
+        AutoRouteDecision? activeAutoRoute = null;
+
         if (SmartAutoRouter.IsAutoModel(targetModel))
         {
-            var lastMsgObj = chatMessages[^1];
-            var hasImages = lastMsgObj.Images is { Count: > 0 };
-            var route = await _autoRouter.RouteAsync(lastMessage, hasImages, isAdmin, permissions ?? [], ct);
-            targetModel = route.TargetModelId;
-            if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(route.Effort))
-                effectiveEffort = route.Effort;
-            if (!string.Equals(route.CleanPrompt, lastMessage, StringComparison.Ordinal))
-                chatMessages[^1] = new ChatMessage(lastMsgObj.Role, route.CleanPrompt, lastMsgObj.Images);
+            activeAutoRoute = await _autoRouter.RouteAsync(lastMessage, hasImages, isAdmin, permissions ?? [], ct);
+            targetModel = activeAutoRoute.TargetModelId;
+            if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(activeAutoRoute.Effort))
+                effectiveEffort = activeAutoRoute.Effort;
+            if (!string.Equals(activeAutoRoute.CleanPrompt, lastMessage, StringComparison.Ordinal))
+                chatMessages[^1] = new ChatMessage(lastMsgObj.Role, activeAutoRoute.CleanPrompt, lastMsgObj.Images);
 
-            Response.Headers["X-Haven-Route-Engine"] = route.EngineLabel;
-            Response.Headers["X-Haven-Route-Model"] = route.TargetModelId;
-            Response.Headers["X-Haven-Route-Reason"] = route.Reason;
+            Response.Headers["X-Haven-Route-Engine"] = activeAutoRoute.EngineLabel;
+            Response.Headers["X-Haven-Route-Model"] = activeAutoRoute.TargetModelId;
+            Response.Headers["X-Haven-Route-Reason"] = activeAutoRoute.Reason;
         }
 
         if (BackendManager.IsAgyModel(targetModel))
@@ -423,17 +426,17 @@ public class OpenAiGatewayController : ControllerBase
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..10];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-        async IAsyncEnumerable<string> StreamTokens([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken tokenCt)
+        async IAsyncEnumerable<string> StreamTokensFor(string modelToRun, string? effortToRun, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken tokenCt)
         {
-            if (BackendManager.IsAgyModel(targetModel))
+            if (BackendManager.IsAgyModel(modelToRun))
             {
                 // Stateless OpenAI API calls use conversationKey: null so ephemeral AGY workers
                 // dispose cleanly after the turn instead of leaking into the resident pool.
                 await foreach (var evt in _agy.StreamTurnAsync(
                     conversationKey: null,
-                    rawModel: targetModel,
+                    rawModel: modelToRun,
                     messages: chatMessages,
-                    requestedEffort: effectiveEffort,
+                    requestedEffort: effortToRun,
                     interactiveApprovals: false,
                     ownerUserId: uid,
                     ownerIsAdmin: isAdmin,
@@ -447,20 +450,76 @@ public class OpenAiGatewayController : ControllerBase
             }
             else
             {
-                await foreach (var tok in _backends.StreamChat(targetModel, chatMessages, tokenCt))
+                await foreach (var tok in _backends.StreamChat(modelToRun, chatMessages, tokenCt))
                     yield return tok;
             }
         }
 
         if (req.Stream == true)
         {
-            Response.ContentType = "text/event-stream";
-            Response.Headers["Cache-Control"] = "no-cache";
-            await using var writer = new StreamWriter(Response.Body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true);
-
-            await foreach (var token in StreamTokens(ct))
+            IAsyncEnumerator<string>? enumerator = null;
+            bool hasFirst = false;
+            try
             {
-                var chunkData = new
+                enumerator = StreamTokensFor(targetModel, effectiveEffort, ct).GetAsyncEnumerator(ct);
+                try
+                {
+                    hasFirst = await enumerator.MoveNextAsync();
+                }
+                catch (Exception) when (activeAutoRoute != null && !ct.IsCancellationRequested)
+                {
+                    await enumerator.DisposeAsync();
+                    enumerator = null;
+
+                    var failover = await _autoRouter.ResolveFailoverAsync(activeAutoRoute, hasImages, isAdmin, permissions ?? [], ct);
+                    if (failover == null) throw;
+
+                    activeAutoRoute = failover;
+                    targetModel = failover.TargetModelId;
+                    effectiveEffort = !string.IsNullOrWhiteSpace(explicitEffort) ? explicitEffort : failover.Effort;
+                    Response.Headers["X-Haven-Route-Engine"] = failover.EngineLabel;
+                    Response.Headers["X-Haven-Route-Model"] = failover.TargetModelId;
+                    Response.Headers["X-Haven-Route-Reason"] = failover.Reason;
+
+                    enumerator = StreamTokensFor(targetModel, effectiveEffort, ct).GetAsyncEnumerator(ct);
+                    hasFirst = await enumerator.MoveNextAsync();
+                }
+
+                Response.ContentType = "text/event-stream";
+                Response.Headers["Cache-Control"] = "no-cache";
+                await using var writer = new StreamWriter(Response.Body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true);
+
+                async Task WriteTokenChunkAsync(string tok)
+                {
+                    var chunkData = new
+                    {
+                        id = completionId,
+                        @object = "chat.completion.chunk",
+                        created,
+                        model = targetModel,
+                        choices = new[]
+                        {
+                            new
+                            {
+                                index = 0,
+                                delta = new { content = tok },
+                                finish_reason = (string?)null
+                            }
+                        }
+                    };
+                    await writer.WriteLineAsync($"data: {JsonSerializer.Serialize(chunkData)}");
+                    await writer.WriteLineAsync();
+                    await writer.FlushAsync(ct);
+                }
+
+                if (hasFirst)
+                {
+                    await WriteTokenChunkAsync(enumerator.Current);
+                    while (await enumerator.MoveNextAsync())
+                        await WriteTokenChunkAsync(enumerator.Current);
+                }
+
+                var finalChunk = new
                 {
                     id = completionId,
                     @object = "chat.completion.chunk",
@@ -471,45 +530,47 @@ public class OpenAiGatewayController : ControllerBase
                         new
                         {
                             index = 0,
-                            delta = new { content = token },
-                            finish_reason = (string?)null
+                            delta = new { },
+                            finish_reason = "stop"
                         }
                     }
                 };
 
-                await writer.WriteLineAsync($"data: {JsonSerializer.Serialize(chunkData)}");
+                await writer.WriteLineAsync($"data: {JsonSerializer.Serialize(finalChunk)}");
+                await writer.WriteLineAsync("data: [DONE]");
                 await writer.WriteLineAsync();
                 await writer.FlushAsync(ct);
+
+                return new EmptyResult();
             }
-
-            var finalChunk = new
+            finally
             {
-                id = completionId,
-                @object = "chat.completion.chunk",
-                created,
-                model = targetModel,
-                choices = new[]
-                {
-                    new
-                    {
-                        index = 0,
-                        delta = new { },
-                        finish_reason = "stop"
-                    }
-                }
-            };
-
-            await writer.WriteLineAsync($"data: {JsonSerializer.Serialize(finalChunk)}");
-            await writer.WriteLineAsync("data: [DONE]");
-            await writer.WriteLineAsync();
-            await writer.FlushAsync(ct);
-
-            return new EmptyResult();
+                if (enumerator != null)
+                    await enumerator.DisposeAsync();
+            }
         }
 
         var sb = new StringBuilder();
-        await foreach (var token in StreamTokens(ct))
-            sb.Append(token);
+        try
+        {
+            await foreach (var token in StreamTokensFor(targetModel, effectiveEffort, ct))
+                sb.Append(token);
+        }
+        catch (Exception) when (sb.Length == 0 && activeAutoRoute != null && !ct.IsCancellationRequested)
+        {
+            var failover = await _autoRouter.ResolveFailoverAsync(activeAutoRoute, hasImages, isAdmin, permissions ?? [], ct);
+            if (failover == null) throw;
+
+            activeAutoRoute = failover;
+            targetModel = failover.TargetModelId;
+            effectiveEffort = !string.IsNullOrWhiteSpace(explicitEffort) ? explicitEffort : failover.Effort;
+            Response.Headers["X-Haven-Route-Engine"] = failover.EngineLabel;
+            Response.Headers["X-Haven-Route-Model"] = failover.TargetModelId;
+            Response.Headers["X-Haven-Route-Reason"] = failover.Reason;
+
+            await foreach (var token in StreamTokensFor(targetModel, effectiveEffort, ct))
+                sb.Append(token);
+        }
 
         string answer = sb.Length > 0 ? sb.ToString() : "Haven Server CS standby mode: local inference completed.";
 

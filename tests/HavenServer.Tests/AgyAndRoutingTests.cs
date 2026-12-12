@@ -476,4 +476,185 @@ public sealed class AgyAndRoutingTests
         Assert.Null(AgyPromptImage.ParseDataUrl("data:image/png;base64,!!!not_base64!!!"));
         Assert.Single(AgyPromptImage.ParseAll([$"data:image/png;base64,{png1x1}", "not-valid"]));
     }
+
+    [Fact]
+    public async Task HardwareProfiler_EnsureBackendRegisteredAsync_UpgradesLegacyLlamaRowsAndDedupesLocalhost()
+    {
+        var tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "haven_profiler_test_" + Guid.NewGuid().ToString("N")[..8]);
+        System.IO.Directory.CreateDirectory(tmpDir);
+        var dbPath = System.IO.Path.Combine(tmpDir, "test.db");
+
+        try
+        {
+            var db = new AshServer.Data.Database(dbPath);
+            db.Initialize();
+
+            // Simulate legacy DB with Ollama + two duplicate llama.cpp rows pointing to :11436
+            var ollama = await db.CreateBackend("Local Ollama", "ollama", "http://localhost:11434", null);
+            var llama1 = await db.CreateBackend("llama.cpp", "openai_compat", "http://localhost:11436", null);
+            var llama2 = await db.CreateBackend("Local Llama.cpp", "openai_compat", "http://127.0.0.1:11436", null);
+
+            var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>()).Build();
+            var profiler = new HardwareProfiler(db, cfg);
+
+            await profiler.EnsureBackendRegisteredAsync("Haven C++ Local", "haven_cpp", "http://127.0.0.1:11436");
+
+            var all = await db.GetAllBackends();
+            var enabled11436 = all.Where(b => b.Enabled && b.BaseUrl.Contains(":11436")).ToList();
+            Assert.Single(enabled11436);
+            Assert.Equal(llama1.Id, enabled11436[0].Id);
+            Assert.Equal("Haven C++ Local", enabled11436[0].Name);
+            Assert.Equal("haven_cpp", enabled11436[0].Type);
+            Assert.Equal("http://127.0.0.1:11436", enabled11436[0].BaseUrl);
+
+            // Duplicate row disabled rather than silently dropped
+            var dupRow = all.Single(b => b.Id == llama2.Id);
+            Assert.False(dupRow.Enabled);
+
+            // Unrelated Ollama row untouched
+            var ollamaRow = all.Single(b => b.Id == ollama.Id);
+            Assert.True(ollamaRow.Enabled);
+            Assert.Equal("ollama", ollamaRow.Type);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try { System.IO.Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SmartAutoRouter_EscalatesNaturalHandoffsAgenticToolsConciseCodingAndVision()
+    {
+        var textOnlyLocals = new List<ModelDescriptor>
+        {
+            new("4:haven-chat-v5.0", "haven-chat-v5.0", 4, "Haven C++ Local", "haven_cpp", IsActive: true)
+        };
+        var visionLocals = new List<ModelDescriptor>
+        {
+            new("4:haven-chat-v5.0", "haven-chat-v5.0", 4, "Haven C++ Local", "haven_cpp", IsActive: false),
+            new("4:gemma4.5-e4b-iq4xs-mmproj", "gemma4.5-e4b-iq4xs-mmproj", 4, "Haven C++ Local", "haven_cpp", IsActive: true)
+        };
+        const string agy = "agy:gemini-4-neon";
+
+        // 1. /agy and /agent prefixes escalate cleanly and strip prefix
+        var agyCmd = SmartAutoRouter.RouteWithCandidates("/agy inspect this", visionLocals, null, agy, true, true, null);
+        Assert.True(agyCmd.IsAgy);
+        Assert.Equal("explicit_frontier_prefix", agyCmd.Reason);
+        Assert.Equal("inspect this", agyCmd.CleanPrompt);
+
+        var agentCmd = SmartAutoRouter.RouteWithCandidates("/agent check my reminders", visionLocals, null, agy, true, true, null);
+        Assert.True(agentCmd.IsAgy);
+        Assert.Equal("explicit_frontier_prefix", agentCmd.Reason);
+
+        // 2. Natural-language handoff pushes straight to AGY Frontier
+        var pushAgy = SmartAutoRouter.RouteWithCandidates("push this over to agy-cli please", visionLocals, null, agy, true, true, null);
+        Assert.True(pushAgy.IsAgy);
+        Assert.Equal("explicit_frontier_request", pushAgy.Reason);
+
+        var useAnti = SmartAutoRouter.RouteWithCandidates("switch to antigravity for this", visionLocals, null, agy, true, true, null);
+        Assert.True(useAnti.IsAgy);
+        Assert.Equal("explicit_frontier_request", useAnti.Reason);
+
+        // 3. Agentic / Haven MCP / image generation requests escalate to AGY Frontier
+        var genImg = SmartAutoRouter.RouteWithCandidates("Generate an image of a cyberpunk fox", visionLocals, null, agy, true, true, null);
+        Assert.True(genImg.IsAgy);
+        Assert.Equal("agentic_tool_auto_escalation", genImg.Reason);
+
+        var hmbCheck = SmartAutoRouter.RouteWithCandidates("Check my HMB memories", visionLocals, null, agy, true, true, null);
+        Assert.True(hmbCheck.IsAgy);
+        Assert.Equal("agentic_tool_auto_escalation", hmbCheck.Reason);
+
+        var stackCheck = SmartAutoRouter.RouteWithCandidates("Check the haven stack status", visionLocals, null, agy, true, true, null);
+        Assert.True(stackCheck.IsAgy);
+        Assert.Equal("agentic_tool_auto_escalation", stackCheck.Reason);
+
+        // 4. Concise coding & deep-reasoning prompts escalate even under 100 chars
+        var conciseCode = SmartAutoRouter.RouteWithCandidates("Write a Python script to parse nginx logs", visionLocals, null, agy, true, true, null);
+        Assert.True(conciseCode.IsAgy);
+        Assert.Equal("complex_prompt_auto_escalation", conciseCode.Reason);
+
+        var deepPrompt = SmartAutoRouter.RouteWithCandidates("Think deeper about those tradeoffs", visionLocals, null, agy, true, true, null);
+        Assert.True(deepPrompt.IsAgy);
+        Assert.Equal("high", deepPrompt.Effort);
+
+        // 5. Vision stays local-first when a local multimodal model exists, escalates to AGY if text-only locally
+        var localVision = SmartAutoRouter.RouteWithCandidates("What is in this photo?", visionLocals, null, agy, true, true, null, hasImages: true);
+        Assert.False(localVision.IsAgy);
+        Assert.Equal("4:gemma4.5-e4b-iq4xs-mmproj", localVision.TargetModelId);
+
+        var frontierVision = SmartAutoRouter.RouteWithCandidates("What is in this photo?", textOnlyLocals, null, agy, true, true, null, hasImages: true);
+        Assert.True(frontierVision.IsAgy);
+        Assert.Equal("vision_auto_escalation", frontierVision.Reason);
+
+        // 6. Casual chat stays fast local-first and /local overrides ALL escalation signals
+        var casual = SmartAutoRouter.RouteWithCandidates("Tell me a short joke", visionLocals, null, agy, true, true, null);
+        Assert.False(casual.IsAgy);
+        Assert.Equal("local_first_default", casual.Reason);
+
+        var localOverride = SmartAutoRouter.RouteWithCandidates("/local push this over to agy-cli and write a python script", visionLocals, null, agy, true, true, null);
+        Assert.False(localOverride.IsAgy);
+        Assert.Equal("explicit_local_prefix", localOverride.Reason);
+    }
+
+    [Fact]
+    public void SmartAutoRouter_ResolveFailoverWithCandidates_HandlesBidirectionalFailoverAndLocalLock()
+    {
+        var localsBackend4 = new List<ModelDescriptor>
+        {
+            new("4:gemma4.5-e4b-iq4xs-mmproj", "gemma4.5-e4b-iq4xs-mmproj", 4, "Haven C++ Local", "haven_cpp", IsActive: true),
+            new("4:gemma4-e2b-iq4xs-mmproj", "gemma4-e2b-iq4xs-mmproj", 4, "Haven C++ Local", "haven_cpp", IsActive: false)
+        };
+        var localsMultiBackend = new List<ModelDescriptor>
+        {
+            new("4:gemma4.5-e4b-iq4xs-mmproj", "gemma4.5-e4b-iq4xs-mmproj", 4, "Haven C++ Local", "haven_cpp", IsActive: true),
+            new("7:llama3-8b-q4_k_m", "llama3-8b-q4_k_m", 7, "Local Ollama", "ollama", IsActive: false)
+        };
+        var grid = ("grid:rig-1/ava-26b", "Compute Grid (RTX-Node · ava-26b)");
+        const string agy = "agy:gemini-4-neon";
+
+        // 1. Local fails with Grid + AGY available -> prefers private Compute Grid first
+        var localDecision = new AutoRouteDecision("4:gemma4.5-e4b-iq4xs-mmproj", null, "Local (gemma4.5-e4b-iq4xs-mmproj)", "local_first_default", "hi", IsAgy: false, IsGrid: false);
+        var toGrid = SmartAutoRouter.ResolveFailoverWithCandidates(localDecision, localsBackend4, grid, agy, agyPermitted: true, configuredDefault: null);
+        Assert.NotNull(toGrid);
+        Assert.True(toGrid!.IsGrid);
+        Assert.Equal("local_failover_compute_grid", toGrid.Reason);
+
+        // 2. Local fails with NO Grid (and another model on same broken backend #4) -> skips broken backend #4, fails over to AGY Frontier
+        var toAgy = SmartAutoRouter.ResolveFailoverWithCandidates(localDecision, localsBackend4, bestGridTarget: null, agy, agyPermitted: true, configuredDefault: null);
+        Assert.NotNull(toAgy);
+        Assert.True(toAgy!.IsAgy);
+        Assert.Equal(agy, toAgy.TargetModelId);
+        Assert.Equal("local_failover_agy", toAgy.Reason);
+
+        // 3. Explicit /local privacy lock NEVER escapes to AGY cloud when local fails
+        var lockedLocal = localDecision with { Reason = "explicit_local_prefix" };
+        Assert.Null(SmartAutoRouter.ResolveFailoverWithCandidates(lockedLocal, localsBackend4, grid, agy, agyPermitted: true, configuredDefault: null));
+
+        // ...but CAN fail over to a different local backend (e.g. Ollama #7)
+        var lockedAltLocal = SmartAutoRouter.ResolveFailoverWithCandidates(lockedLocal, localsMultiBackend, grid, agy, agyPermitted: true, configuredDefault: null);
+        Assert.NotNull(lockedAltLocal);
+        Assert.False(lockedAltLocal!.IsAgy);
+        Assert.Equal("7:llama3-8b-q4_k_m", lockedAltLocal.TargetModelId);
+        Assert.Equal("local_failover_alt_local", lockedAltLocal.Reason);
+
+        // 4. AGY Frontier fails -> fails over to Local when no Grid is present
+        var agyDecision = new AutoRouteDecision(agy, "high", "AGY Frontier (gemini-4-neon)", "complex_prompt_auto_escalation", "write python script", IsAgy: true, IsGrid: false);
+        var agyToLocal = SmartAutoRouter.ResolveFailoverWithCandidates(agyDecision, localsBackend4, bestGridTarget: null, agy, agyPermitted: true, configuredDefault: null);
+        Assert.NotNull(agyToLocal);
+        Assert.False(agyToLocal!.IsAgy);
+        Assert.Equal("4:gemma4.5-e4b-iq4xs-mmproj", agyToLocal.TargetModelId);
+        Assert.Equal("agy_failover_local", agyToLocal.Reason);
+
+        // 5. Compute Grid fails -> fails over to Local first, else AGY
+        var gridDecision = new AutoRouteDecision(grid.Item1, null, grid.Item2, "explicit_grid_prefix", "summarize", IsAgy: false, IsGrid: true);
+        var gridToLocal = SmartAutoRouter.ResolveFailoverWithCandidates(gridDecision, localsBackend4, grid, agy, agyPermitted: true, configuredDefault: null);
+        Assert.NotNull(gridToLocal);
+        Assert.Equal("grid_failover_local", gridToLocal!.Reason);
+
+        var gridToAgy = SmartAutoRouter.ResolveFailoverWithCandidates(gridDecision, [], grid, agy, agyPermitted: true, configuredDefault: null);
+        Assert.NotNull(gridToAgy);
+        Assert.True(gridToAgy!.IsAgy);
+        Assert.Equal("grid_failover_agy", gridToAgy.Reason);
+    }
 }

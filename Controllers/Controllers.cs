@@ -279,17 +279,19 @@ public class ModelsController : ControllerBase
         var modelId = req.Model ?? _config["DefaultModel"] ?? "";
         var effectivePrompt = req.Prompt;
         string? effectiveEffort = null;
+        var hasImages = !string.IsNullOrEmpty(req.Image);
         var permissions = await _db.GetUserPermissions(UserId);
+        AshServer.AI.AutoRouteDecision? activeAutoRoute = null;
 
         if (AshServer.AI.SmartAutoRouter.IsAutoModel(modelId))
         {
-            var route = await _autoRouter.RouteAsync(req.Prompt, !string.IsNullOrEmpty(req.Image), IsAdmin, permissions, ct);
-            modelId = route.TargetModelId;
-            effectivePrompt = route.CleanPrompt;
-            effectiveEffort = route.Effort;
-            Response.Headers["X-Haven-Route-Engine"] = route.EngineLabel;
-            Response.Headers["X-Haven-Route-Model"] = route.TargetModelId;
-            Response.Headers["X-Haven-Route-Reason"] = route.Reason;
+            activeAutoRoute = await _autoRouter.RouteAsync(req.Prompt, hasImages, IsAdmin, permissions, ct);
+            modelId = activeAutoRoute.TargetModelId;
+            effectivePrompt = activeAutoRoute.CleanPrompt;
+            effectiveEffort = activeAutoRoute.Effort;
+            Response.Headers["X-Haven-Route-Engine"] = activeAutoRoute.EngineLabel;
+            Response.Headers["X-Haven-Route-Model"] = activeAutoRoute.TargetModelId;
+            Response.Headers["X-Haven-Route-Reason"] = activeAutoRoute.Reason;
         }
 
         if (AshServer.AI.BackendManager.IsAgyModel(modelId) && _agy.AdminOnly && !IsAdmin && !permissions.Contains(AshServer.Auth.Permissions.AgyAccess))
@@ -315,40 +317,64 @@ public class ModelsController : ControllerBase
         var responseText = new System.Text.StringBuilder();
         try
         {
-            if (AshServer.AI.BackendManager.IsAgyModel(modelId))
+            bool attemptedFailover = false;
+            while (true)
             {
-                // Stateless /api/chat calls use conversationKey: null so ephemeral AGY workers
-                // dispose cleanly after the turn and carry the authenticated user's MCP scope.
-                await foreach (var evt in _agy.StreamTurnAsync(
-                    conversationKey: null,
-                    rawModel: modelId,
-                    messages: messages,
-                    requestedEffort: effectiveEffort,
-                    interactiveApprovals: false,
-                    ownerUserId: UserId,
-                    ownerIsAdmin: IsAdmin,
-                    ct: ct))
+                try
                 {
-                    if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
+                    if (AshServer.AI.BackendManager.IsAgyModel(modelId))
                     {
-                        responseText.Append(evt.Text);
-                        await Response.WriteAsync(evt.Text + "\n", ct);
-                        await Response.Body.FlushAsync(ct);
+                        // Stateless /api/chat calls use conversationKey: null so ephemeral AGY workers
+                        // dispose cleanly after the turn and carry the authenticated user's MCP scope.
+                        await foreach (var evt in _agy.StreamTurnAsync(
+                            conversationKey: null,
+                            rawModel: modelId,
+                            messages: messages,
+                            requestedEffort: effectiveEffort,
+                            interactiveApprovals: false,
+                            ownerUserId: UserId,
+                            ownerIsAdmin: IsAdmin,
+                            ct: ct))
+                        {
+                            if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
+                            {
+                                responseText.Append(evt.Text);
+                                await Response.WriteAsync(evt.Text + "\n", ct);
+                                await Response.Body.FlushAsync(ct);
+                            }
+                            else if (evt.Kind == "error")
+                            {
+                                throw new InvalidOperationException(evt.Text);
+                            }
+                        }
                     }
-                    else if (evt.Kind == "error")
+                    else
                     {
-                        throw new InvalidOperationException(evt.Text);
+                        await foreach (var token in _backends.StreamChat(modelId, messages, ct))
+                        {
+                            responseText.Append(token);
+                            // Write token + newline so streaming clients read smoothly
+                            await Response.WriteAsync(token + "\n", ct);
+                            await Response.Body.FlushAsync(ct);
+                        }
                     }
+                    break;
                 }
-            }
-            else
-            {
-                await foreach (var token in _backends.StreamChat(modelId, messages, ct))
+                catch (Exception) when (responseText.Length == 0 && activeAutoRoute != null && !attemptedFailover && !ct.IsCancellationRequested)
                 {
-                    responseText.Append(token);
-                    // Write token + newline so streaming clients read smoothly
-                    await Response.WriteAsync(token + "\n", ct);
-                    await Response.Body.FlushAsync(ct);
+                    attemptedFailover = true;
+                    var failover = await _autoRouter.ResolveFailoverAsync(activeAutoRoute, hasImages, IsAdmin, permissions, ct);
+                    if (failover == null) throw;
+
+                    activeAutoRoute = failover;
+                    modelId = failover.TargetModelId;
+                    effectiveEffort = failover.Effort;
+                    if (!Response.HasStarted)
+                    {
+                        Response.Headers["X-Haven-Route-Engine"] = failover.EngineLabel;
+                        Response.Headers["X-Haven-Route-Model"] = failover.TargetModelId;
+                        Response.Headers["X-Haven-Route-Reason"] = failover.Reason;
+                    }
                 }
             }
 
