@@ -120,4 +120,87 @@ public sealed class AgyAndRoutingTests
         Assert.False(BackendManager.TryParseGridModel("agy:gemini-4-neon", out _, out _));
         Assert.False(BackendManager.TryParseGridModel("grid:missing-slash", out _, out _));
     }
+
+    [Theory]
+    [InlineData(0, 0, false, true, false, "")]
+    [InlineData(1, 0, false, true, false, "")]
+    [InlineData(1, 0, true,  true, true,  "🧭 Haven Auto (Local-First + AGY Frontier)")]
+    [InlineData(1, 1, false, true, true,  "🧭 Haven Auto (Local-First + Compute Grid)")]
+    [InlineData(1, 1, true,  true, true,  "🧭 Haven Auto (Local + Grid + AGY Frontier)")]
+    [InlineData(0, 1, true,  true, true,  "🧭 Haven Auto (Compute Grid + AGY Frontier)")]
+    [InlineData(2, 0, false, true, true,  "🧭 Haven Auto (Fast + Heavy Local)")]
+    [InlineData(0, 2, false, true, true,  "🧭 Haven Auto (Compute Grid Auto)")]
+    [InlineData(2, 2, true,  false, false, "")]
+    public void SmartAutoRouter_DescribeAutoMode_OnlyExposesWhenMultiTierOrMultiModel(
+        int localCount, int gridCount, bool agyAvailable, bool enabled, bool expectedExpose, string expectedName)
+    {
+        var (expose, name) = SmartAutoRouter.DescribeAutoMode(localCount, gridCount, agyAvailable, enabled);
+        Assert.Equal(expectedExpose, expose);
+        Assert.Equal(expectedName, name);
+    }
+
+    [Fact]
+    public void SmartAutoRouter_EstimateModelSizeScore_RanksSmallToLargeModels()
+    {
+        Assert.True(SmartAutoRouter.EstimateModelSizeScore("gemma4.5-e2b-turbo") < SmartAutoRouter.EstimateModelSizeScore("gemma4.5-e4b-vision"));
+        Assert.True(SmartAutoRouter.EstimateModelSizeScore("gemma4.5-e4b-vision") < SmartAutoRouter.EstimateModelSizeScore("ava-4.5-26b-a4b"));
+        Assert.True(SmartAutoRouter.EstimateModelSizeScore("ava-4.5-26b-a4b") < SmartAutoRouter.EstimateModelSizeScore("gemma4-31b-dense"));
+    }
+
+    [Fact]
+    public void SmartAutoRouter_RouteWithCandidates_FollowsTieredEscalationAndPrefixes()
+    {
+        var locals = new List<ModelDescriptor>
+        {
+            new("1:gemma4.5-e2b-turbo", "gemma4.5-e2b-turbo", 1, "haven-cpp", "haven_cpp"),
+            new("1:ava-4.5-26b-a4b", "ava-4.5-26b-a4b", 1, "haven-cpp", "haven_cpp")
+        };
+        var grid = ("grid:rig-1/ava-26b", "Compute Grid (RTX-Node · 24GB GPU · ava-26b)");
+        var agy = "agy:gemini-4-neon";
+
+        // 1. Everyday prompt stays fast local-first even when Grid & AGY are available
+        var simple = SmartAutoRouter.RouteWithCandidates("Hey, how's the weather?", locals, grid, agy, agyPermitted: true, agyQuotaHealthy: true, configuredDefault: null);
+        Assert.Equal("1:gemma4.5-e2b-turbo", simple.TargetModelId);
+        Assert.False(simple.IsAgy);
+        Assert.False(simple.IsGrid);
+        Assert.Equal("local_first_default", simple.Reason);
+
+        // 2. Complex engineering prompt escalates to AGY Frontier when permitted & quota healthy
+        var complexAgy = SmartAutoRouter.RouteWithCandidates("Please debug this C++ stack trace and refactor the algorithm:\n```cpp\nint x = 0;\n```", locals, grid, agy, agyPermitted: true, agyQuotaHealthy: true, configuredDefault: null);
+        Assert.Equal(agy, complexAgy.TargetModelId);
+        Assert.True(complexAgy.IsAgy);
+        Assert.Equal("complex_prompt_auto_escalation", complexAgy.Reason);
+
+        // 3. Complex prompt falls back to Compute Grid GPU when AGY quota is low
+        var complexGridFallback = SmartAutoRouter.RouteWithCandidates("```csharp\npublic class X {}\n```", locals, grid, agy, agyPermitted: true, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.Equal(grid.Item1, complexGridFallback.TargetModelId);
+        Assert.True(complexGridFallback.IsGrid);
+        Assert.False(complexGridFallback.IsAgy);
+        Assert.Equal("grid_fallback_agy_quota_low", complexGridFallback.Reason);
+
+        // 4. Complex prompt escalates to Heavy Local (26B) when neither AGY nor Grid is present
+        var complexHeavyLocal = SmartAutoRouter.RouteWithCandidates("```python\ndef solve(): pass\n```", locals, bestGridTarget: null, bestAgyModel: null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.Equal("1:ava-4.5-26b-a4b", complexHeavyLocal.TargetModelId);
+        Assert.Equal("complex_prompt_heavy_local", complexHeavyLocal.Reason);
+
+        // 5. Explicit /grid prefix routes to Compute Grid and strips prefix
+        var gridCmd = SmartAutoRouter.RouteWithCandidates("/grid summarize these notes", locals, grid, agy, agyPermitted: true, agyQuotaHealthy: true, configuredDefault: null);
+        Assert.Equal(grid.Item1, gridCmd.TargetModelId);
+        Assert.True(gridCmd.IsGrid);
+        Assert.Equal("summarize these notes", gridCmd.CleanPrompt);
+        Assert.Equal("explicit_grid_prefix", gridCmd.Reason);
+
+        // 6. Explicit /local prefix keeps complex code prompt strictly local
+        var localCmd = SmartAutoRouter.RouteWithCandidates("/local ```cpp\nint main(){}\n```", locals, grid, agy, agyPermitted: true, agyQuotaHealthy: true, configuredDefault: null);
+        Assert.Equal("1:gemma4.5-e2b-turbo", localCmd.TargetModelId);
+        Assert.False(localCmd.IsAgy);
+        Assert.False(localCmd.IsGrid);
+        Assert.Equal("explicit_local_prefix", localCmd.Reason);
+
+        // 7. No local models -> prefers private Compute Grid first before cloud AGY
+        var noLocal = SmartAutoRouter.RouteWithCandidates("Hello", [], grid, agy, agyPermitted: true, agyQuotaHealthy: true, configuredDefault: null);
+        Assert.Equal(grid.Item1, noLocal.TargetModelId);
+        Assert.True(noLocal.IsGrid);
+        Assert.Equal("no_local_model_grid_fallback", noLocal.Reason);
+    }
 }

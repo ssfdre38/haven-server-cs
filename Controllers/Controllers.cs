@@ -235,6 +235,7 @@ public class ModelsController : ControllerBase
     private readonly AshServer.Personality.PersonalityLoader _personality;
     private readonly AshServer.AI.RagService _ragService;
     private readonly AshServer.AI.AgyCliSubsystem _agy;
+    private readonly AshServer.AI.SmartAutoRouter _autoRouter;
 
     public ModelsController(
         AshServer.AI.BackendManager backends, 
@@ -244,7 +245,8 @@ public class ModelsController : ControllerBase
         AshServer.Plugins.PluginManager plugins,
         AshServer.Personality.PersonalityLoader personality,
         AshServer.AI.RagService ragService,
-        AshServer.AI.AgyCliSubsystem agy)
+        AshServer.AI.AgyCliSubsystem agy,
+        AshServer.AI.SmartAutoRouter autoRouter)
     {
         _backends = backends;
         _config = config;
@@ -254,6 +256,7 @@ public class ModelsController : ControllerBase
         _personality = personality;
         _ragService = ragService;
         _agy = agy;
+        _autoRouter = autoRouter;
     }
 
     private int UserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -271,13 +274,28 @@ public class ModelsController : ControllerBase
 
     [HttpPost("chat")]
     [Authorize]
-    public async Task Chat([FromBody] ChatRequest req)
+    public async Task Chat([FromBody] ChatRequest req, CancellationToken ct)
     {
         var modelId = req.Model ?? _config["DefaultModel"] ?? "";
-        if (AshServer.AI.BackendManager.IsAgyModel(modelId) && _agy.AdminOnly && !IsAdmin)
+        var effectivePrompt = req.Prompt;
+        string? effectiveEffort = null;
+        var permissions = await _db.GetUserPermissions(UserId);
+
+        if (AshServer.AI.SmartAutoRouter.IsAutoModel(modelId))
+        {
+            var route = await _autoRouter.RouteAsync(req.Prompt, !string.IsNullOrEmpty(req.Image), IsAdmin, permissions, ct);
+            modelId = route.TargetModelId;
+            effectivePrompt = route.CleanPrompt;
+            effectiveEffort = route.Effort;
+            Response.Headers["X-Haven-Route-Engine"] = route.EngineLabel;
+            Response.Headers["X-Haven-Route-Model"] = route.TargetModelId;
+            Response.Headers["X-Haven-Route-Reason"] = route.Reason;
+        }
+
+        if (AshServer.AI.BackendManager.IsAgyModel(modelId) && _agy.AdminOnly && !IsAdmin && !permissions.Contains(AshServer.Auth.Permissions.AgyAccess))
         {
             Response.StatusCode = 403;
-            await Response.WriteAsync("[ERROR] Antigravity CLI (agy) models require Administrator privileges.\n");
+            await Response.WriteAsync("[ERROR] Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.\n");
             return;
         }
         
@@ -291,18 +309,38 @@ public class ModelsController : ControllerBase
         var messages = new List<ChatMessage>
         {
             new ChatMessage("system", systemPrompt),
-            new ChatMessage("user", req.Prompt, req.Image != null ? new List<string>{ req.Image } : null)
+            new ChatMessage("user", effectivePrompt, req.Image != null ? new List<string>{ req.Image } : null)
         };
 
         var responseText = new System.Text.StringBuilder();
         try
         {
-            await foreach (var token in _backends.StreamChat(modelId, messages))
+            if (AshServer.AI.BackendManager.IsAgyModel(modelId))
             {
-                responseText.Append(token);
-                // Write token + newline so pocket-ash ReadLineAsync streams it smoothly
-                await Response.WriteAsync(token + "\n");
-                await Response.Body.FlushAsync();
+                var turnId = "api-" + Guid.NewGuid().ToString("N")[..10];
+                await foreach (var evt in _agy.StreamTurnAsync(turnId, modelId, messages, effectiveEffort, ct))
+                {
+                    if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
+                    {
+                        responseText.Append(evt.Text);
+                        await Response.WriteAsync(evt.Text + "\n", ct);
+                        await Response.Body.FlushAsync(ct);
+                    }
+                    else if (evt.Kind == "error")
+                    {
+                        throw new InvalidOperationException(evt.Text);
+                    }
+                }
+            }
+            else
+            {
+                await foreach (var token in _backends.StreamChat(modelId, messages, ct))
+                {
+                    responseText.Append(token);
+                    // Write token + newline so streaming clients read smoothly
+                    await Response.WriteAsync(token + "\n", ct);
+                    await Response.Body.FlushAsync(ct);
+                }
             }
 
             if (responseText.Length > 0)

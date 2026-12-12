@@ -9,16 +9,18 @@ public sealed record AutoRouteDecision(
     string EngineLabel,
     string Reason,
     string CleanPrompt,
-    bool IsAgy
+    bool IsAgy,
+    bool IsGrid = false
 );
 
 /// <summary>
-/// Smart Local-First + On-Demand Frontier Auto-Router ("auto" virtual model).
+/// Smart Local-First + Compute Grid + On-Demand Frontier Auto-Router ("auto" virtual model).
+/// - Only advertised in model lists when multiple tiers or models exist to route across
+///   (e.g. Local + AGY, Local + Compute Grid, or Fast + Heavy Local models).
 /// - Keeps fast/private everyday chat on local haven-cpp / Ollama with zero AGY wake-up or quota burn.
-/// - Escalates automatically to AGY CLI (waking it on demand) for explicit /think, /deep, /code, /frontier
-///   prefixes or complex multi-step engineering prompts — provided user has AGY permission &amp; quota &gt; 5%.
-/// - Seamlessly falls back to local haven-cpp if AGY is unauthenticated, offline, or low on quota,
-///   or falls back to AGY if no local model is loaded.
+/// - Escalates automatically for explicit /think, /deep, /code, /frontier, /grid prefixes or complex
+///   multi-step engineering prompts across tiers: AGY Frontier -> Compute Grid GPU -> Heavy Local -> Local.
+/// - Seamlessly falls back if AGY is unauthenticated, offline, disabled, or low on quota.
 /// </summary>
 public sealed class SmartAutoRouter
 {
@@ -29,6 +31,10 @@ public sealed class SmartAutoRouter
         @"^/(think|deep|frontier|code)\b\s*",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex GridPrefixRegex = new(
+        @"^/grid\b\s*",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex LocalPrefixRegex = new(
         @"^/local\b\s*",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -37,19 +43,91 @@ public sealed class SmartAutoRouter
         @"\b(architect|architecture|refactor|debug|stack\s*trace|implement|algorithm|optimize|benchmark|security\s+audit|design\s+doc|sql\s+query|regex|compile\s+error|exception|c\+\+|csharp|kotlin|python|typescript|dockerfile|kubernetes|systemd)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex ParamSizeRegex = new(
+        @"(?:^|[^a-z0-9])(?:e)?(\d+(?:\.\d+)?)b(?:[^a-z0-9]|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly BackendManager _backends;
     private readonly AgyCliSubsystem _agy;
     private readonly IConfiguration _config;
+    private readonly GridManager? _grid;
 
-    public SmartAutoRouter(BackendManager backends, AgyCliSubsystem agy, IConfiguration config)
+    [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
+    public SmartAutoRouter(
+        BackendManager backends,
+        AgyCliSubsystem agy,
+        IConfiguration config,
+        GridManager? grid = null)
     {
         _backends = backends;
         _agy = agy;
         _config = config;
+        _grid = grid;
     }
 
     public static bool IsAutoModel(string? modelId) =>
         string.Equals(modelId?.Trim(), AutoModelId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Decides whether "auto" should be exposed in model lists and computes an honest display name
+    /// reflecting only the tiers actually detected and enabled on this server.
+    /// </summary>
+    public static (bool ShouldExpose, string DisplayName) DescribeAutoMode(
+        int localModelCount,
+        int gridModelCount,
+        bool agyAvailable,
+        bool enabled = true)
+    {
+        if (!enabled)
+            return (false, "");
+
+        bool hasLocal = localModelCount > 0;
+        bool hasGrid = gridModelCount > 0;
+
+        if (hasLocal && hasGrid && agyAvailable)
+            return (true, "🧭 Haven Auto (Local + Grid + AGY Frontier)");
+        if (hasLocal && agyAvailable)
+            return (true, "🧭 Haven Auto (Local-First + AGY Frontier)");
+        if (hasGrid && agyAvailable)
+            return (true, "🧭 Haven Auto (Compute Grid + AGY Frontier)");
+        if (hasLocal && hasGrid)
+            return (true, "🧭 Haven Auto (Local-First + Compute Grid)");
+        if (localModelCount >= 2)
+            return (true, "🧭 Haven Auto (Fast + Heavy Local)");
+        if (gridModelCount >= 2)
+            return (true, "🧭 Haven Auto (Compute Grid Auto)");
+
+        // Single local model (or zero models) with no AGY and no Grid -> nothing to route between
+        return (false, "");
+    }
+
+    /// <summary>
+    /// Heuristic size score for distinguishing lightweight/fast vs larger/heavier local models
+    /// (e.g., e2b=2, e4b=4, 8b=8, 26b=26, 31b=31, 70b=70).
+    /// </summary>
+    public static double EstimateModelSizeScore(string? modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName)) return 0;
+        var s = modelName.ToLowerInvariant();
+        double best = 0;
+
+        foreach (Match m in ParamSizeRegex.Matches(s))
+        {
+            if (double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var val) && val > best)
+            {
+                best = val;
+            }
+        }
+
+        if (best > 0) return best;
+
+        if (s.Contains("ultra") || s.Contains("max") || s.Contains("opus")) return 40;
+        if (s.Contains("pro") || s.Contains("large") || s.Contains("sonnet")) return 20;
+        if (s.Contains("medium") || s.Contains("turbo")) return 8;
+        if (s.Contains("mini") || s.Contains("nano") || s.Contains("lite") || s.Contains("flash")) return 2;
+        return 5;
+    }
 
     public async Task<AutoRouteDecision> RouteAsync(
         string prompt,
@@ -58,8 +136,49 @@ public sealed class SmartAutoRouter
         HashSet<string> permissions,
         CancellationToken ct = default)
     {
+        // Discover local & Compute Grid models WITHOUT waking AGY
+        var allDiscovered = await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false);
+
+        var localModels = allDiscovered
+            .Where(m => !BackendManager.IsAgyModel(m.Id)
+                        && !IsAutoModel(m.Id)
+                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var gridModels = allDiscovered
+            .Where(m => m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        bool agyPermitted = _agy.IsActive &&
+                            _agy.CanServeModels &&
+                            (!_agy.AdminOnly || isAdmin || permissions.Contains(Permissions.AgyAccess));
+
+        bool agyQuotaHealthy = HasHealthyAgyQuota();
+        var bestAgyModel = agyPermitted ? PickBestAgyModel() : null;
+        var bestGridTarget = PickBestGridTarget(gridModels);
+
+        return RouteWithCandidates(
+            prompt,
+            localModels,
+            bestGridTarget,
+            bestAgyModel,
+            agyPermitted,
+            agyQuotaHealthy,
+            _config["DefaultModel"]);
+    }
+
+    public static AutoRouteDecision RouteWithCandidates(
+        string prompt,
+        List<ModelDescriptor> localModels,
+        (string ModelId, string Label)? bestGridTarget,
+        string? bestAgyModel,
+        bool agyPermitted,
+        bool agyQuotaHealthy,
+        string? configuredDefault)
+    {
         var cleanPrompt = prompt?.Trim() ?? "";
         bool forceFrontier = false;
+        bool forceGrid = false;
         bool forceLocal = false;
         string? explicitEffort = null;
 
@@ -74,102 +193,195 @@ public sealed class SmartAutoRouter
         }
         else
         {
-            var lm = LocalPrefixRegex.Match(cleanPrompt);
-            if (lm.Success)
+            var gm = GridPrefixRegex.Match(cleanPrompt);
+            if (gm.Success)
             {
-                forceLocal = true;
-                cleanPrompt = cleanPrompt[lm.Length..].Trim();
+                forceGrid = true;
+                cleanPrompt = cleanPrompt[gm.Length..].Trim();
                 if (string.IsNullOrEmpty(cleanPrompt)) cleanPrompt = prompt?.Trim() ?? "";
             }
+            else
+            {
+                var lm = LocalPrefixRegex.Match(cleanPrompt);
+                if (lm.Success)
+                {
+                    forceLocal = true;
+                    cleanPrompt = cleanPrompt[lm.Length..].Trim();
+                    if (string.IsNullOrEmpty(cleanPrompt)) cleanPrompt = prompt?.Trim() ?? "";
+                }
+            }
         }
 
-        // Discover local models WITHOUT waking AGY
-        var allLocal = (await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false))
-            .Where(m => !BackendManager.IsAgyModel(m.Id) && !IsAutoModel(m.Id))
-            .ToList();
+        var preferredLocal = PickBestLocalModel(localModels, configuredDefault);
+        var heavyLocal = PickHeaviestLocalModel(localModels);
 
-        var preferredLocal = PickBestLocalModel(allLocal);
-
-        bool agyPermitted = _agy.IsActive &&
-                            _agy.CanServeModels &&
-                            (!_agy.AdminOnly || isAdmin || permissions.Contains(Permissions.AgyAccess));
-
-        bool agyQuotaHealthy = HasHealthyAgyQuota();
+        // 0. Explicit /grid override
+        if (forceGrid && bestGridTarget.HasValue)
+        {
+            return new AutoRouteDecision(
+                TargetModelId: bestGridTarget.Value.ModelId,
+                Effort: null,
+                EngineLabel: bestGridTarget.Value.Label,
+                Reason: "explicit_grid_prefix",
+                CleanPrompt: cleanPrompt,
+                IsAgy: false,
+                IsGrid: true);
+        }
 
         bool looksComplex = !forceLocal && IsComplexFrontierPrompt(cleanPrompt);
-        bool wantFrontier = forceFrontier || (looksComplex && agyQuotaHealthy);
+        bool wantEscalation = forceFrontier || looksComplex;
 
         // 1. Escalate to AGY Frontier if requested or complex, permitted, and healthy
-        if (wantFrontier && agyPermitted && (forceFrontier || agyQuotaHealthy))
+        if (wantEscalation && agyPermitted && !string.IsNullOrEmpty(bestAgyModel) && (forceFrontier || agyQuotaHealthy))
         {
-            var agyModel = PickBestAgyModel();
-            if (!string.IsNullOrEmpty(agyModel))
-            {
-                var effort = explicitEffort ?? (cleanPrompt.Length > 800 ? "high" : "medium");
-                var why = forceFrontier ? "explicit_frontier_prefix" : "complex_prompt_auto_escalation";
-                return new AutoRouteDecision(
-                    TargetModelId: agyModel,
-                    Effort: effort,
-                    EngineLabel: $"AGY Frontier ({AgyCliSubsystem.StripPrefix(agyModel)})",
-                    Reason: why,
-                    CleanPrompt: cleanPrompt,
-                    IsAgy: true);
-            }
-        }
-
-        // 2. Local-First (haven-cpp / Ollama) — zero cloud cost, zero AGY wake-up
-        if (!string.IsNullOrEmpty(preferredLocal))
-        {
-            var why = forceLocal ? "explicit_local_prefix"
-                : (looksComplex && !agyQuotaHealthy ? "local_fallback_agy_quota_low" : "local_first_default");
+            var effort = explicitEffort ?? (cleanPrompt.Length > 800 ? "high" : "medium");
+            var why = forceFrontier ? "explicit_frontier_prefix" : "complex_prompt_auto_escalation";
             return new AutoRouteDecision(
-                TargetModelId: preferredLocal,
-                Effort: null,
-                EngineLabel: $"Local ({preferredLocal})",
+                TargetModelId: bestAgyModel,
+                Effort: effort,
+                EngineLabel: $"AGY Frontier ({AgyCliSubsystem.StripPrefix(bestAgyModel)})",
                 Reason: why,
                 CleanPrompt: cleanPrompt,
-                IsAgy: false);
+                IsAgy: true,
+                IsGrid: false);
         }
 
-        // 3. Fallback to AGY if no local models are currently loaded
-        if (agyPermitted)
+        // 2. Escalate to Compute Grid GPU worker when complex (or /think fallback when AGY unavailable/low quota)
+        if (wantEscalation && bestGridTarget.HasValue)
         {
-            var agyModel = PickBestAgyModel();
-            if (!string.IsNullOrEmpty(agyModel))
-            {
-                return new AutoRouteDecision(
-                    TargetModelId: agyModel,
-                    Effort: explicitEffort ?? "medium",
-                    EngineLabel: $"AGY Fallback ({AgyCliSubsystem.StripPrefix(agyModel)})",
-                    Reason: "no_local_model_loaded",
-                    CleanPrompt: cleanPrompt,
-                    IsAgy: true);
-            }
+            var why = forceFrontier
+                ? "frontier_fallback_compute_grid"
+                : (agyPermitted && !agyQuotaHealthy ? "grid_fallback_agy_quota_low" : "complex_prompt_grid_escalation");
+            return new AutoRouteDecision(
+                TargetModelId: bestGridTarget.Value.ModelId,
+                Effort: null,
+                EngineLabel: bestGridTarget.Value.Label,
+                Reason: why,
+                CleanPrompt: cleanPrompt,
+                IsAgy: false,
+                IsGrid: true);
         }
 
-        // 4. Last resort: pass configured default model
-        var def = _config["DefaultModel"] ?? "";
+        // 3. Escalate to heavier local model when multiple local models exist and complex prompt warrants it
+        if (wantEscalation
+            && heavyLocal != null
+            && preferredLocal != null
+            && !string.Equals(heavyLocal.Id, preferredLocal.Id, StringComparison.OrdinalIgnoreCase)
+            && EstimateModelSizeScore(heavyLocal.Name) > EstimateModelSizeScore(preferredLocal.Name) + 1.0)
+        {
+            return new AutoRouteDecision(
+                TargetModelId: heavyLocal.Id,
+                Effort: null,
+                EngineLabel: $"Local Heavy ({heavyLocal.Name})",
+                Reason: "complex_prompt_heavy_local",
+                CleanPrompt: cleanPrompt,
+                IsAgy: false,
+                IsGrid: false);
+        }
+
+        // 4. Local-First (haven-cpp / Ollama) — zero cloud cost, zero AGY wake-up
+        if (preferredLocal != null)
+        {
+            var why = forceLocal ? "explicit_local_prefix"
+                : (looksComplex && agyPermitted && !agyQuotaHealthy ? "local_fallback_agy_quota_low" : "local_first_default");
+            return new AutoRouteDecision(
+                TargetModelId: preferredLocal.Id,
+                Effort: null,
+                EngineLabel: $"Local ({preferredLocal.Name})",
+                Reason: why,
+                CleanPrompt: cleanPrompt,
+                IsAgy: false,
+                IsGrid: false);
+        }
+
+        // 5. No local model loaded -> prefer private Compute Grid worker first
+        if (bestGridTarget.HasValue)
+        {
+            return new AutoRouteDecision(
+                TargetModelId: bestGridTarget.Value.ModelId,
+                Effort: null,
+                EngineLabel: bestGridTarget.Value.Label,
+                Reason: "no_local_model_grid_fallback",
+                CleanPrompt: cleanPrompt,
+                IsAgy: false,
+                IsGrid: true);
+        }
+
+        // 6. Fallback to AGY if no local or Grid models are available
+        if (agyPermitted && !string.IsNullOrEmpty(bestAgyModel))
+        {
+            return new AutoRouteDecision(
+                TargetModelId: bestAgyModel,
+                Effort: explicitEffort ?? "medium",
+                EngineLabel: $"AGY Fallback ({AgyCliSubsystem.StripPrefix(bestAgyModel)})",
+                Reason: "no_local_model_loaded",
+                CleanPrompt: cleanPrompt,
+                IsAgy: true,
+                IsGrid: false);
+        }
+
+        // 7. Last resort: pass configured default model
+        var def = configuredDefault?.Trim() ?? "";
         return new AutoRouteDecision(
             TargetModelId: def,
             Effort: null,
             EngineLabel: string.IsNullOrEmpty(def) ? "Default Backend" : def,
             Reason: "default_fallback",
             CleanPrompt: cleanPrompt,
-            IsAgy: BackendManager.IsAgyModel(def));
+            IsAgy: BackendManager.IsAgyModel(def),
+            IsGrid: def.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase));
     }
 
-    private string? PickBestLocalModel(List<ModelDescriptor> localModels)
+    private static ModelDescriptor? PickBestLocalModel(List<ModelDescriptor> localModels, string? configuredDefault)
     {
         if (localModels.Count == 0) return null;
-        var configuredDefault = _config["DefaultModel"]?.Trim() ?? "";
-        if (!string.IsNullOrEmpty(configuredDefault) &&
-            !IsAutoModel(configuredDefault) &&
-            !BackendManager.IsAgyModel(configuredDefault))
+        var def = configuredDefault?.Trim() ?? "";
+        if (!string.IsNullOrEmpty(def) &&
+            !IsAutoModel(def) &&
+            !BackendManager.IsAgyModel(def) &&
+            !def.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            var match = localModels.FirstOrDefault(m => m.Id.Equals(configuredDefault, StringComparison.OrdinalIgnoreCase));
-            if (match != null) return match.Id;
+            var match = localModels.FirstOrDefault(m =>
+                m.Id.Equals(def, StringComparison.OrdinalIgnoreCase) ||
+                m.Name.Equals(def, StringComparison.OrdinalIgnoreCase));
+            if (match != null) return match;
         }
-        return localModels[0].Id;
+
+        // For everyday local-first chat, pick the fastest (smallest) local model when multiple exist
+        return localModels.OrderBy(m => EstimateModelSizeScore(m.Name)).First();
+    }
+
+    private static ModelDescriptor? PickHeaviestLocalModel(List<ModelDescriptor> localModels)
+    {
+        if (localModels.Count < 2) return null;
+        return localModels.OrderByDescending(m => EstimateModelSizeScore(m.Name)).First();
+    }
+
+    private (string ModelId, string Label)? PickBestGridTarget(List<ModelDescriptor> gridModels)
+    {
+        if (_grid != null)
+        {
+            var optimal = _grid.GetOptimalWorker();
+            if (optimal != null)
+            {
+                var bestModel = optimal.Models.Count > 0
+                    ? optimal.Models.OrderByDescending(EstimateModelSizeScore).First()
+                    : "default";
+                var id = $"{BackendManager.GridModelPrefix}{optimal.Id}/{bestModel}";
+                var gpuSuffix = optimal.Hardware.HasCuda && optimal.Hardware.GpuVramGb > 0
+                    ? $" · {optimal.Hardware.GpuVramGb:F0}GB GPU"
+                    : "";
+                return (id, $"Compute Grid ({optimal.Name}{gpuSuffix} · {bestModel})");
+            }
+        }
+
+        if (gridModels.Count > 0)
+        {
+            var top = gridModels.OrderByDescending(m => EstimateModelSizeScore(m.Name)).First();
+            return (top.Id, $"Compute Grid ({top.Name})");
+        }
+
+        return null;
     }
 
     private string? PickBestAgyModel()
@@ -211,7 +423,7 @@ public sealed class SmartAutoRouter
         return true;
     }
 
-    private static bool IsComplexFrontierPrompt(string prompt)
+    internal static bool IsComplexFrontierPrompt(string prompt)
     {
         if (string.IsNullOrWhiteSpace(prompt)) return false;
         if (prompt.Contains("```", StringComparison.Ordinal)) return true;

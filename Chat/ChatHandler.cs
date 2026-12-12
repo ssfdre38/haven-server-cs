@@ -277,7 +277,8 @@ public class ChatHandler
                             engine = route.EngineLabel,
                             target_model = route.TargetModelId,
                             reason = route.Reason,
-                            is_agy = route.IsAgy
+                            is_agy = route.IsAgy,
+                            is_grid = route.IsGrid
                         }, cts.Token);
                     }
 

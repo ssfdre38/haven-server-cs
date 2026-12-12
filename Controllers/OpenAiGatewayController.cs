@@ -24,7 +24,9 @@ public record OpenAiChatRequest(
     [property: JsonPropertyName("messages")] List<OpenAiMessage> Messages,
     [property: JsonPropertyName("temperature")] double? Temperature,
     [property: JsonPropertyName("max_tokens")] int? MaxTokens,
-    [property: JsonPropertyName("stream")] bool? Stream
+    [property: JsonPropertyName("stream")] bool? Stream,
+    [property: JsonPropertyName("thinking_effort")] string? ThinkingEffort = null,
+    [property: JsonPropertyName("reasoning_effort")] string? ReasoningEffort = null
 );
 
 public record OpenAiSpeechRequest(
@@ -67,6 +69,7 @@ public class OpenAiGatewayController : ControllerBase
     private readonly VoiceService _voice;
     private readonly RagService _rag;
     private readonly GridManager _grid;
+    private readonly SmartAutoRouter _autoRouter;
 
     public OpenAiGatewayController(
         BackendManager backends,
@@ -79,7 +82,8 @@ public class OpenAiGatewayController : ControllerBase
         AgyCliSubsystem agy,
         VoiceService voice,
         RagService rag,
-        GridManager grid)
+        GridManager grid,
+        SmartAutoRouter autoRouter)
     {
         _backends = backends;
         _db = db;
@@ -92,6 +96,7 @@ public class OpenAiGatewayController : ControllerBase
         _voice = voice;
         _rag = rag;
         _grid = grid;
+        _autoRouter = autoRouter;
     }
 
     private static (string Text, List<string>? Images) ParseOpenAiContent(JsonElement content)
@@ -182,19 +187,25 @@ public class OpenAiGatewayController : ControllerBase
 
         try
         {
-            var liveLlms = await _backends.ListAllModels(perBackendTimeoutMs: 3000);
+            var liveLlms = await _backends.ListAllModels(perBackendTimeoutMs: 3000, wakeAgy: false);
             foreach (var m in liveLlms)
             {
-                if (!seen.Add($"llm:{m.Name}")) continue;
+                bool useQualifiedId = SmartAutoRouter.IsAutoModel(m.Id)
+                    || BackendManager.IsAgyModel(m.Id)
+                    || m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase);
+                var publicId = useQualifiedId ? m.Id : m.Name;
+                if (!seen.Add($"llm:{publicId}")) continue;
                 items.Add(new
                 {
-                    id = m.Name,
+                    id = publicId,
+                    display_name = m.Name,
                     qualified_id = m.Id,
                     @object = "model",
                     modality = "llm",
                     created = now,
                     owned_by = m.BackendName,
-                    backend_type = m.BackendType
+                    backend_type = m.BackendType,
+                    efforts = m.Efforts
                 });
             }
         }
@@ -379,17 +390,57 @@ public class OpenAiGatewayController : ControllerBase
         }
 
         string targetModel = req.Model ?? "default";
+        string? effectiveEffort = !string.IsNullOrWhiteSpace(req.ThinkingEffort) ? req.ThinkingEffort : req.ReasoningEffort;
+        var isAdmin = User.FindFirstValue("is_admin") == "true";
+        HashSet<string>? permissions = null;
+        if (int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid))
+            permissions = await _db.GetUserPermissions(uid);
+
+        if (SmartAutoRouter.IsAutoModel(targetModel))
+        {
+            var lastMsgObj = chatMessages[^1];
+            var hasImages = lastMsgObj.Images is { Count: > 0 };
+            var route = await _autoRouter.RouteAsync(lastMessage, hasImages, isAdmin, permissions ?? [], ct);
+            targetModel = route.TargetModelId;
+            if (string.IsNullOrWhiteSpace(effectiveEffort) && !string.IsNullOrWhiteSpace(route.Effort))
+                effectiveEffort = route.Effort;
+            if (!string.Equals(route.CleanPrompt, lastMessage, StringComparison.Ordinal))
+                chatMessages[^1] = new ChatMessage(lastMsgObj.Role, route.CleanPrompt, lastMsgObj.Images);
+
+            Response.Headers["X-Haven-Route-Engine"] = route.EngineLabel;
+            Response.Headers["X-Haven-Route-Model"] = route.TargetModelId;
+            Response.Headers["X-Haven-Route-Reason"] = route.Reason;
+        }
+
         if (BackendManager.IsAgyModel(targetModel))
         {
             if (!_agy.IsActive)
                 return StatusCode(503, new { error = "Antigravity CLI (agy) subsystem is not active on this server." });
-            var isAdmin = User.FindFirstValue("is_admin") == "true";
-            if (_agy.AdminOnly && !isAdmin)
-                return StatusCode(403, new { error = "Antigravity CLI (agy) models require Administrator privileges." });
+            if (_agy.AdminOnly && !isAdmin && !(permissions?.Contains(AshServer.Auth.Permissions.AgyAccess) ?? false))
+                return StatusCode(403, new { error = "Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission." });
         }
 
         var completionId = "chatcmpl-" + Guid.NewGuid().ToString("N")[..10];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        async IAsyncEnumerable<string> StreamTokens([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken tokenCt)
+        {
+            if (BackendManager.IsAgyModel(targetModel))
+            {
+                await foreach (var evt in _agy.StreamTurnAsync(completionId, targetModel, chatMessages, effectiveEffort, tokenCt))
+                {
+                    if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
+                        yield return evt.Text;
+                    else if (evt.Kind == "error")
+                        throw new InvalidOperationException(evt.Text);
+                }
+            }
+            else
+            {
+                await foreach (var tok in _backends.StreamChat(targetModel, chatMessages, tokenCt))
+                    yield return tok;
+            }
+        }
 
         if (req.Stream == true)
         {
@@ -397,7 +448,7 @@ public class OpenAiGatewayController : ControllerBase
             Response.Headers["Cache-Control"] = "no-cache";
             await using var writer = new StreamWriter(Response.Body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true);
 
-            await foreach (var token in _backends.StreamChat(targetModel, chatMessages, ct))
+            await foreach (var token in StreamTokens(ct))
             {
                 var chunkData = new
                 {
@@ -447,7 +498,7 @@ public class OpenAiGatewayController : ControllerBase
         }
 
         var sb = new StringBuilder();
-        await foreach (var token in _backends.StreamChat(targetModel, chatMessages, ct))
+        await foreach (var token in StreamTokens(ct))
             sb.Append(token);
 
         string answer = sb.Length > 0 ? sb.ToString() : "Haven Server CS standby mode: local inference completed.";

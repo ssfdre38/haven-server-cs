@@ -749,16 +749,18 @@ public class BackendManager
     private readonly GridManager _grid;
     private readonly GoogleOAuthService? _oauth;
     private readonly AgyCliSubsystem? _agy;
+    private readonly IConfiguration? _config;
     private List<(AiBackend Row, IAiBackend Instance)>? _cache;
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
-    public BackendManager(Database db, GridManager grid, GoogleOAuthService? oauth = null, AgyCliSubsystem? agy = null)
+    public BackendManager(Database db, GridManager grid, GoogleOAuthService? oauth = null, AgyCliSubsystem? agy = null, IConfiguration? config = null)
     {
         _db = db;
         _grid = grid;
         _oauth = oauth;
         _agy = agy;
+        _config = config;
     }
 
     public const int GridVirtualBackendId = -3;
@@ -858,6 +860,9 @@ public class BackendManager
             results.AddRange(perBackend.SelectMany(x => x));
         }
 
+        int localCount = results.Count;
+
+        bool agyAvailable = false;
         // Wake AGY on demand when UI/clients request models, and append grouped base models when signed in
         if (_agy?.IsActive == true)
         {
@@ -865,7 +870,9 @@ public class BackendManager
                 _agy.NotifyActivity("list_models");
             if (_agy.CanServeModels)
             {
-                foreach (var g in _agy.GetModelGroupsSnapshot())
+                var agyGroups = _agy.GetModelGroupsSnapshot();
+                agyAvailable = agyGroups.Count > 0;
+                foreach (var g in agyGroups)
                 {
                     results.Add(new ModelDescriptor(
                         Id: AgyCliSubsystem.ModelPrefix + g.Id,
@@ -878,6 +885,7 @@ public class BackendManager
             }
         }
 
+        int gridCount = 0;
         // Append live models advertised by connected Compute Grid workers
         foreach (var w in _grid.ActiveWorkers)
         {
@@ -888,6 +896,7 @@ public class BackendManager
                 : "";
             foreach (var wm in wModels)
             {
+                gridCount++;
                 results.Add(new ModelDescriptor(
                     Id: $"{GridModelPrefix}{w.Id}/{wm}",
                     Name: $"🌐 {wm} ({w.Name}{gpuTag})",
@@ -897,12 +906,14 @@ public class BackendManager
             }
         }
 
-        // Prepend virtual Smart Auto-Router ("auto") whenever at least one local, grid, or AGY backend is available
-        if (results.Count > 0 || (_agy?.IsActive == true && _agy.CanServeModels))
+        // Prepend virtual Smart Auto-Router ("auto") only when multiple tiers or models exist to route across
+        bool autoEnabled = _config?.GetValue("AutoRouter:Enabled", true) ?? true;
+        var (exposeAuto, autoLabel) = SmartAutoRouter.DescribeAutoMode(localCount, gridCount, agyAvailable, autoEnabled);
+        if (exposeAuto)
         {
             results.Insert(0, new ModelDescriptor(
                 Id: SmartAutoRouter.AutoModelId,
-                Name: "🧭 Haven Auto (Local-First + Frontier)",
+                Name: autoLabel,
                 BackendId: SmartAutoRouter.VirtualBackendId,
                 BackendName: "Smart Router",
                 BackendType: "haven_auto"));
