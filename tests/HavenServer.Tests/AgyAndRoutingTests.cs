@@ -428,6 +428,9 @@ public sealed class AgyAndRoutingTests
             Assert.Contains("haven_get_stack_status", sysAppend);
             Assert.Contains("haven_hmb_search", sysAppend);
 
+            // 8. RecycleIdleWorkers safely returns 0 when no idle workers are parked
+            Assert.Equal(0, agy.RecycleIdleWorkers("test"));
+
             agy.Dispose();
         }
         finally
@@ -435,5 +438,25 @@ public sealed class AgyAndRoutingTests
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
             try { System.IO.Directory.Delete(tmpDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void AgyPromptImage_ParseDataUrl_ExtractsMimeAndValidatesBase64()
+    {
+        // Valid 1x1 PNG data URL
+        const string png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        var parsedPng = AgyPromptImage.ParseDataUrl($"data:image/png;base64,{png1x1}");
+        Assert.NotNull(parsedPng);
+        Assert.Equal("image/png", parsedPng!.MimeType);
+        Assert.Equal(png1x1, parsedPng.Base64Data);
+
+        // Raw base64 without data: header
+        var parsedRaw = AgyPromptImage.ParseDataUrl(png1x1);
+        Assert.NotNull(parsedRaw);
+        Assert.Equal("image/png", parsedRaw!.MimeType);
+
+        // Invalid base64 is safely skipped
+        Assert.Null(AgyPromptImage.ParseDataUrl("data:image/png;base64,!!!not_base64!!!"));
+        Assert.Single(AgyPromptImage.ParseAll([$"data:image/png;base64,{png1x1}", "not-valid"]));
     }
 }

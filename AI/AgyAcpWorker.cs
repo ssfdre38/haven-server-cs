@@ -21,6 +21,54 @@ public sealed record AgyPermissionOption(
     string Kind
 );
 
+public sealed record AgyPromptImage(string MimeType, string Base64Data)
+{
+    public static AgyPromptImage? ParseDataUrl(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var clean = raw.Trim();
+        var mime = "image/png";
+
+        var commaIdx = clean.IndexOf("base64,", StringComparison.OrdinalIgnoreCase);
+        if (commaIdx >= 0)
+        {
+            var header = clean[..commaIdx].ToLowerInvariant();
+            if (header.Contains("jpeg") || header.Contains("jpg")) mime = "image/jpeg";
+            else if (header.Contains("webp")) mime = "image/webp";
+            else if (header.Contains("gif")) mime = "image/gif";
+            else if (header.Contains("png")) mime = "image/png";
+            clean = clean[(commaIdx + 7)..].Trim();
+        }
+        else if (clean.StartsWith("/9j/", StringComparison.Ordinal)) mime = "image/jpeg";
+        else if (clean.StartsWith("R0lGOD", StringComparison.Ordinal)) mime = "image/gif";
+        else if (clean.StartsWith("UklGR", StringComparison.Ordinal)) mime = "image/webp";
+
+        if (string.IsNullOrEmpty(clean)) return null;
+        try
+        {
+            _ = Convert.FromBase64String(clean);
+            return new AgyPromptImage(mime, clean);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static List<AgyPromptImage> ParseAll(IEnumerable<string>? rawImages, int maxCount = 4)
+    {
+        var list = new List<AgyPromptImage>();
+        if (rawImages == null) return list;
+        foreach (var raw in rawImages)
+        {
+            if (list.Count >= maxCount) break;
+            var parsed = ParseDataUrl(raw);
+            if (parsed != null) list.Add(parsed);
+        }
+        return list;
+    }
+}
+
 public sealed record AgyPermissionRequest(
     string ApprovalId,
     string ConversationId,
@@ -364,6 +412,7 @@ internal interface IAgyWorker : IDisposable
         Func<AgyPermissionRequest, Action, CancellationToken, Task<string>>? approvalHandler,
         string? conversationId,
         int ownerUserId,
+        IReadOnlyList<AgyPromptImage>? images = null,
         CancellationToken ct = default);
 }
 
@@ -973,6 +1022,7 @@ internal sealed class AgyAcpWorker : IAgyWorker
         Func<AgyPermissionRequest, Action, CancellationToken, Task<string>>? approvalHandler,
         string? conversationId,
         int ownerUserId,
+        IReadOnlyList<AgyPromptImage>? images = null,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         await _turnLock.WaitAsync(ct);
@@ -993,6 +1043,20 @@ internal sealed class AgyAcpWorker : IAgyWorker
 
             Interlocked.Increment(ref _turnCount);
 
+            var promptBlocks = new List<object> { new { type = "text", text = prompt } };
+            if (images is { Count: > 0 })
+            {
+                foreach (var img in images)
+                {
+                    promptBlocks.Add(new
+                    {
+                        type = "image",
+                        mimeType = img.MimeType,
+                        data = img.Base64Data
+                    });
+                }
+            }
+
             var promptTask = Task.Run(async () =>
             {
                 try
@@ -1000,7 +1064,7 @@ internal sealed class AgyAcpWorker : IAgyWorker
                     await SendRpcAsync("session/prompt", new
                     {
                         sessionId = _sessionId,
-                        prompt = new object[] { new { type = "text", text = prompt } }
+                        prompt = promptBlocks
                     }, ct);
                     channel.Writer.TryComplete();
                 }

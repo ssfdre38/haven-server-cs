@@ -606,6 +606,7 @@ public class HavenStackController : ControllerBase
         };
 
         _personality.Save(updated);
+        _agy.RecycleIdleWorkers("companion_updated");
         var saved = _personality.GetProfile();
         return Ok(new
         {

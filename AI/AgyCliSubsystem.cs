@@ -1783,6 +1783,28 @@ public sealed class AgyCliSubsystem : IDisposable
         return count;
     }
 
+    /// <summary>
+    /// Recycles only idle (non-busy) resident workers so config changes (Companion profile,
+    /// Plugins, external MCP servers) take effect immediately on the next turn without
+    /// interrupting any in-flight conversation.
+    /// </summary>
+    public int RecycleIdleWorkers(string reason = "config_change")
+    {
+        int count = 0;
+        foreach (var kv in _workers.ToArray())
+        {
+            if (kv.Value.IsBusy) continue;
+            if (_workers.TryRemove(kv.Key, out var worker))
+            {
+                worker.Dispose();
+                count++;
+            }
+        }
+        if (count > 0)
+            Console.WriteLine($"[agy-subsystem] Recycled {count} idle resident agy worker(s) ({reason}).");
+        return count;
+    }
+
     private void SweepOldUploads()
     {
         try
@@ -1802,34 +1824,31 @@ public sealed class AgyCliSubsystem : IDisposable
         catch { }
     }
 
-    private List<string> StageAttachedImages(List<string>? base64Images)
+    private List<string> StageAttachedImages(List<string>? base64Images, string? workspaceDir = null)
     {
         var saved = new List<string>();
         if (base64Images == null || base64Images.Count == 0) return saved;
 
+        var targetDir = !string.IsNullOrWhiteSpace(workspaceDir) && Directory.Exists(workspaceDir)
+            ? Path.Combine(workspaceDir, ".haven_uploads")
+            : UploadsDirPath;
+
         try
         {
-            Directory.CreateDirectory(UploadsDirPath);
+            Directory.CreateDirectory(targetDir);
             foreach (var raw in base64Images.Take(4))
             {
-                if (string.IsNullOrWhiteSpace(raw)) continue;
-                var clean = raw.Trim();
-                var ext = ".png";
-                var commaIdx = clean.IndexOf("base64,", StringComparison.OrdinalIgnoreCase);
-                if (commaIdx >= 0)
+                var parsed = AgyPromptImage.ParseDataUrl(raw);
+                if (parsed == null) continue;
+                var ext = parsed.MimeType switch
                 {
-                    var header = clean[..commaIdx].ToLowerInvariant();
-                    if (header.Contains("jpeg") || header.Contains("jpg")) ext = ".jpg";
-                    else if (header.Contains("webp")) ext = ".webp";
-                    else if (header.Contains("gif")) ext = ".gif";
-                    clean = clean[(commaIdx + 7)..];
-                }
-                else if (clean.StartsWith("/9j/")) ext = ".jpg";
-                else if (clean.StartsWith("R0lGOD")) ext = ".gif";
-                else if (clean.StartsWith("UklGR")) ext = ".webp";
-
-                var bytes = Convert.FromBase64String(clean);
-                var path = Path.Combine(UploadsDirPath, $"img_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}_{Guid.NewGuid().ToString("N")[..6]}{ext}");
+                    "image/jpeg" => ".jpg",
+                    "image/webp" => ".webp",
+                    "image/gif" => ".gif",
+                    _ => ".png"
+                };
+                var bytes = Convert.FromBase64String(parsed.Base64Data);
+                var path = Path.Combine(targetDir, $"img_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}_{Guid.NewGuid().ToString("N")[..6]}{ext}");
                 File.WriteAllBytes(path, bytes);
                 saved.Add(Path.GetFullPath(path));
             }
@@ -2046,12 +2065,14 @@ public sealed class AgyCliSubsystem : IDisposable
         }
 
         var lastUser = messages.LastOrDefault(m => m.Role.Equals("user", StringComparison.OrdinalIgnoreCase));
-        var stagedImagePaths = StageAttachedImages(lastUser?.Images);
+        var inlineAcpImages = useAcp ? AgyPromptImage.ParseAll(lastUser?.Images) : null;
+        var resolvedWsForUploads = Directory.Exists(WorkspaceDir) ? WorkspaceDir : AgyPolicyBuilder.GetDefaultWorkspaceDir();
+        var stagedImagePaths = useAcp ? new List<string>() : StageAttachedImages(lastUser?.Images, resolvedWsForUploads);
         var prompt = BuildPromptForWorker(messages, stagedImagePaths, includeSystemAndHistory: createdFresh || worker.TurnCount == 0);
 
         try
         {
-            await foreach (var evt in worker.ExecuteTurnAsync(prompt, approvalHandler, conversationKey, ownerUserId, ct).WithCancellation(ct))
+            await foreach (var evt in worker.ExecuteTurnAsync(prompt, approvalHandler, conversationKey, ownerUserId, inlineAcpImages, ct).WithCancellation(ct))
             {
                 if (evt.Kind == "error")
                 {
@@ -2521,6 +2542,7 @@ internal sealed class AgyResidentWorker : IAgyWorker
         Func<AgyPermissionRequest, Action, CancellationToken, Task<string>>? approvalHandler,
         string? conversationId,
         int ownerUserId,
+        IReadOnlyList<AgyPromptImage>? images = null,
         CancellationToken ct = default) =>
         ExecuteTurnAsync(prompt, ct);
 

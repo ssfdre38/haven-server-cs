@@ -317,8 +317,17 @@ public class ModelsController : ControllerBase
         {
             if (AshServer.AI.BackendManager.IsAgyModel(modelId))
             {
-                var turnId = "api-" + Guid.NewGuid().ToString("N")[..10];
-                await foreach (var evt in _agy.StreamTurnAsync(turnId, modelId, messages, effectiveEffort, ct))
+                // Stateless /api/chat calls use conversationKey: null so ephemeral AGY workers
+                // dispose cleanly after the turn and carry the authenticated user's MCP scope.
+                await foreach (var evt in _agy.StreamTurnAsync(
+                    conversationKey: null,
+                    rawModel: modelId,
+                    messages: messages,
+                    requestedEffort: effectiveEffort,
+                    interactiveApprovals: false,
+                    ownerUserId: UserId,
+                    ownerIsAdmin: IsAdmin,
+                    ct: ct))
                 {
                     if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                     {
@@ -622,12 +631,14 @@ public class AdminController : ControllerBase
     private readonly AshServer.AI.GridWorkerService _gridWorker;
     private readonly AshServer.AI.GoogleOAuthService _oauth;
     private readonly MeshNetworkService _mesh;
+    private readonly AshServer.AI.AgyCliSubsystem? _agy;
 
     public AdminController(Database db, AshServer.AI.BackendManager backends, IConfiguration config,
         AshServer.Personality.PersonalityLoader personality, AshServer.Plugins.PluginManager plugins,
         ILogger<AdminController> log, IWebHostEnvironment env, UpdateManager updateManager,
         AshServer.AI.GridManager grid, AshServer.AI.GridWorkerService gridWorker,
-        AshServer.AI.GoogleOAuthService oauth, MeshNetworkService mesh)
+        AshServer.AI.GoogleOAuthService oauth, MeshNetworkService mesh,
+        AshServer.AI.AgyCliSubsystem? agy = null)
     {
         _db = db;
         _backends = backends;
@@ -641,6 +652,7 @@ public class AdminController : ControllerBase
         _gridWorker = gridWorker;
         _oauth = oauth;
         _mesh = mesh;
+        _agy = agy;
     }
 
     private static string AppConfigPath => Path.Combine(AppContext.BaseDirectory, "config.json");
@@ -1390,6 +1402,7 @@ public class AdminController : ControllerBase
         if (plugin == null) return NotFound(new { error = "Plugin not found" });
         if (plugin.Builtin) return BadRequest(new { error = "Built-in plugins cannot be toggled" });
         _plugins.SetEnabled(id, !plugin.Enabled);
+        _agy?.RecycleIdleWorkers("plugin_toggled");
         return Ok(new { ok = true, id, enabled = plugin.Enabled });
     }
 
@@ -1398,6 +1411,7 @@ public class AdminController : ControllerBase
     {
         if (!IsAdmin) return Forbid();
         _plugins.Reload();
+        _agy?.RecycleIdleWorkers("plugins_reloaded");
         return Ok(new { ok = true, loaded = _plugins.LoadedCount, enabled = _plugins.EnabledCount });
     }
 
@@ -1847,13 +1861,15 @@ public class McpController : ControllerBase
     private readonly McpManager _mcp;
     private readonly Database   _db;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly AshServer.AI.AgyCliSubsystem? _agy;
     private const string RegistryUrl = "https://raw.githubusercontent.com/ssfdre38/mcp-registry/master/registry.json";
 
-    public McpController(McpManager mcp, Database db, IHttpClientFactory httpClientFactory)
+    public McpController(McpManager mcp, Database db, IHttpClientFactory httpClientFactory, AshServer.AI.AgyCliSubsystem? agy = null)
     {
         _mcp = mcp;
         _db = db;
         _httpClientFactory = httpClientFactory;
+        _agy = agy;
     }
 
     private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
@@ -1895,6 +1911,7 @@ public class McpController : ControllerBase
         };
 
         var connected = await _mcp.AddServerAsync(config);
+        _agy?.RecycleIdleWorkers("external_mcp_added");
         return Ok(new { ok = true, id, connected });
     }
 
@@ -1918,6 +1935,7 @@ public class McpController : ControllerBase
         };
 
         var connected = await _mcp.UpdateServerAsync(config);
+        _agy?.RecycleIdleWorkers("external_mcp_updated");
         return Ok(new { ok = true, connected });
     }
 
@@ -1928,6 +1946,7 @@ public class McpController : ControllerBase
         var existing = await _db.GetMcpServer(id);
         if (existing is null) return NotFound();
         await _mcp.DeleteServerAsync(id);
+        _agy?.RecycleIdleWorkers("external_mcp_deleted");
         return Ok(new { ok = true });
     }
 
@@ -1936,6 +1955,7 @@ public class McpController : ControllerBase
     {
         if (!IsAdmin) return Forbid();
         var connected = await _mcp.ToggleServerAsync(id, req.Enabled);
+        _agy?.RecycleIdleWorkers("external_mcp_toggled");
         return Ok(new { ok = true, enabled = req.Enabled, connected });
     }
 
@@ -1944,6 +1964,7 @@ public class McpController : ControllerBase
     {
         if (!IsAdmin) return Forbid();
         var connected = await _mcp.ReconnectAsync(id);
+        _agy?.RecycleIdleWorkers("external_mcp_reconnected");
         return Ok(new { ok = true, connected });
     }
 
@@ -2058,6 +2079,7 @@ public class McpController : ControllerBase
         };
 
         var connected = await _mcp.AddServerAsync(config);
+        _agy?.RecycleIdleWorkers("external_mcp_installed");
         return Ok(new { ok = true, id = config.Id, connected });
     }
 }

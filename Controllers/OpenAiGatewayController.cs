@@ -427,7 +427,17 @@ public class OpenAiGatewayController : ControllerBase
         {
             if (BackendManager.IsAgyModel(targetModel))
             {
-                await foreach (var evt in _agy.StreamTurnAsync(completionId, targetModel, chatMessages, effectiveEffort, tokenCt))
+                // Stateless OpenAI API calls use conversationKey: null so ephemeral AGY workers
+                // dispose cleanly after the turn instead of leaking into the resident pool.
+                await foreach (var evt in _agy.StreamTurnAsync(
+                    conversationKey: null,
+                    rawModel: targetModel,
+                    messages: chatMessages,
+                    requestedEffort: effectiveEffort,
+                    interactiveApprovals: false,
+                    ownerUserId: uid,
+                    ownerIsAdmin: isAdmin,
+                    ct: tokenCt))
                 {
                     if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                         yield return evt.Text;
