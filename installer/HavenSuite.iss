@@ -86,6 +86,7 @@ Name: "{%USERPROFILE}\HavenSuite\models\llm"
 Name: "{%USERPROFILE}\HavenSuite\models\diffusion"
 Name: "{%USERPROFILE}\HavenSuite\models\loras"
 Name: "{%USERPROFILE}\HavenSuite\gallery"
+Name: "{%USERPROFILE}\HavenSuite\agy-workspace"
 
 [Files]
 ; Control Plane (haven-server-cs self-contained single-file + native SQLite DLL + web assets)
@@ -94,6 +95,7 @@ Source: "{#StageDir}\*.dll"; DestDir: "{app}"; Components: core; Flags: ignoreve
 Source: "{#StageDir}\haven-server-cs.staticwebassets.endpoints.json"; DestDir: "{app}"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\wwwroot\*"; DestDir: "{app}\wwwroot"; Excludes: "uploads\*,*.db,*.db-*,config.json"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\personality\*"; DestDir: "{app}\personality"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\plugins\*"; DestDir: "{app}\plugins"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StageDir}\appsettings.json.example"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\scripts\*"; DestDir: "{app}\scripts"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\Start_Haven_Suite.bat"; DestDir: "{app}"; Components: core; Flags: ignoreversion

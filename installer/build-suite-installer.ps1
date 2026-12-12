@@ -91,7 +91,19 @@ foreach ($dll in @("libc++.dll", "libunwind.dll", "libomp.dll")) {
     Write-Host "  + $dll ($((Get-Item $srcDll).Length) bytes)"
 }
 
-# 5. Stage unified launchers, WhatsApp QR bridge script, icon, and license documents
+# 5. Stage unified launchers, built-in plugin manifests, WhatsApp QR bridge script, icon, and license documents
+$pluginsSrc = Join-Path $RepoRoot "Plugins"
+if (Test-Path $pluginsSrc) {
+    $pluginsDst = Join-Path $StageDir "plugins"
+    foreach ($pDir in @("core-tools", "example-http")) {
+        $manifest = Join-Path $pluginsSrc "$pDir\plugin.json"
+        if (Test-Path $manifest) {
+            $dstDir = Join-Path $pluginsDst $pDir
+            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+            Copy-Item $manifest $dstDir -Force
+        }
+    }
+}
 Copy-Item (Join-Path $RepoRoot "scripts\haven-stack.ps1") (Join-Path $StageDir "scripts\") -Force
 $waSrc = Join-Path $RepoRoot "scripts\whatsapp-bridge"
 if (Test-Path $waSrc) {
