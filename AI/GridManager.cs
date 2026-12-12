@@ -281,9 +281,12 @@ public class GridManager
 
             Console.WriteLine($"[grid] Worker '{worker.Name}' ({worker.Id[..8]}) connected from {remoteIp}.");
 
-            while (ws.State == WebSocketState.Open && !ctx.RequestAborted.IsCancellationRequested)
+            var appStopping = ctx.RequestServices.GetService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>()?.ApplicationStopping ?? CancellationToken.None;
+            using var loopCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, appStopping);
+
+            while (ws.State == WebSocketState.Open && !loopCts.IsCancellationRequested)
             {
-                var (msgType, raw) = await ReadFullTextMessageAsync(ws, ctx.RequestAborted);
+                var (msgType, raw) = await ReadFullTextMessageAsync(ws, loopCts.Token);
                 if (msgType == WebSocketMessageType.Close || raw == null)
                     break;
 
@@ -364,6 +367,7 @@ public class GridManager
             }
         }
         catch (OperationCanceledException) { }
+        catch (Microsoft.AspNetCore.Connections.ConnectionAbortedException) { }
         catch (WebSocketException ex)
         {
             var wName = worker?.Name ?? (string.IsNullOrEmpty(name) ? "Unknown" : name);
@@ -382,6 +386,15 @@ public class GridManager
                 if (_activeWorkers.TryGetValue(worker.Id, out var current) && ReferenceEquals(current, worker))
                     _activeWorkers.TryRemove(worker.Id, out _);
                 Console.WriteLine($"[grid] Worker '{worker.Name}' disconnected.");
+            }
+            if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+            {
+                try
+                {
+                    using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                    await ws.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "Server shutting down", closeCts.Token);
+                }
+                catch { }
             }
         }
     }

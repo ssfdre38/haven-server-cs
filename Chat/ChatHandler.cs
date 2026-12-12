@@ -90,7 +90,8 @@ public class ChatHandler
     public async Task Handle(HttpContext context, WebSocket ws, int userId, string username, bool isAdmin = false, HashSet<string>? permissions = null)
     {
         string? conversationId = null;
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        var appStopping = context.RequestServices.GetService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>()?.ApplicationStopping ?? CancellationToken.None;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, appStopping);
 
         // Permission helper — admins bypass all checks; deny-by-default when permissions unknown
         bool HasPerm(string perm) => isAdmin || (permissions?.Contains(perm) ?? false);
@@ -433,12 +434,24 @@ public class ChatHandler
         }
         catch (OperationCanceledException) { }
         catch (WebSocketException) { }
+        catch (Microsoft.AspNetCore.Connections.ConnectionAbortedException) { }
+        catch (IOException) { }
         finally
         {
             _activeSockets.TryRemove(ws, out _);
             sendLock.Dispose();
-            if (ws.State == WebSocketState.Open)
-                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
+            if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+            {
+                try
+                {
+                    using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                    await ws.CloseOutputAsync(
+                        appStopping.IsCancellationRequested ? WebSocketCloseStatus.EndpointUnavailable : WebSocketCloseStatus.NormalClosure,
+                        appStopping.IsCancellationRequested ? "Server shutting down" : "bye",
+                        closeCts.Token);
+                }
+                catch { }
+            }
         }
     }
 

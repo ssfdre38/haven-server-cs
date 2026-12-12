@@ -63,7 +63,11 @@ public sealed class TelegramBot : BackgroundService
 
         bot.StartReceiving(HandleUpdateAsync, HandleErrorAsync, opts, stoppingToken);
 
-        await Task.Delay(Timeout.Infinite, stoppingToken).ConfigureAwait(false);
+        try
+        {
+            await Task.Delay(Timeout.Infinite, stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
     }
 
     private async Task HandleUpdateAsync(ITelegramBotClient bot, Update update, CancellationToken ct)
