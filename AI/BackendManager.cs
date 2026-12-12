@@ -120,6 +120,7 @@ public class OpenAiCompatBackend : IAiBackend
 {
     protected readonly string _baseUrl;
     protected readonly string _apiKey;
+    protected volatile string? _activeModel;
     protected static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     public OpenAiCompatBackend(string baseUrl, string? apiKey)
@@ -128,20 +129,29 @@ public class OpenAiCompatBackend : IAiBackend
         _apiKey = apiKey ?? "none";
     }
 
+    public string? ActiveModel => _activeModel;
+
     public virtual async Task<List<string>> ListModels()
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
-        if (_apiKey != "none") req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
         var resp = await Http.SendAsync(req);
         resp.EnsureSuccessStatusCode();
         using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
         if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
             return new List<string>();
-        return data.EnumerateArray()
-            .Where(m => m.TryGetProperty("id", out _))
-            .Select(m => m.GetProperty("id").GetString()!)
-            .Where(id => !string.IsNullOrWhiteSpace(id))
-            .ToList();
+        var list = new List<string>();
+        foreach (var m in data.EnumerateArray())
+        {
+            if (!m.TryGetProperty("id", out var idEl)) continue;
+            var id = idEl.GetString();
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            list.Add(id);
+            if (m.TryGetProperty("active", out var actEl) && actEl.ValueKind == JsonValueKind.True)
+                _activeModel = id;
+        }
+        return list;
     }
 
     private static string NormalizeImageDataUrl(string raw)
@@ -199,40 +209,74 @@ public class OpenAiCompatBackend : IAiBackend
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
-        if (_apiKey != "none") req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
 
-        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
-
-        using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        using var reader = new StreamReader(stream);
-
-        string? line;
-        while ((line = await reader.ReadLineAsync(ct)) != null && !ct.IsCancellationRequested)
+        var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (resp.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable &&
+            !string.IsNullOrWhiteSpace(model) &&
+            !model.Equals("default", StringComparison.OrdinalIgnoreCase))
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            if (line.StartsWith("data: "))
+            // Auto-recover haven-cpp instances registered as openai_compat if no model is currently loaded
+            resp.Dispose();
+            try
             {
-                var data = line[6..].Trim();
-                if (data == "[DONE]") yield break;
-                JsonDocument doc;
-                try { doc = JsonDocument.Parse(data); }
-                catch { continue; }
-                using (doc)
+                var loadPayload = JsonSerializer.Serialize(new { model });
+                using var loadReq = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/models/load")
                 {
-                    if (!doc.RootElement.TryGetProperty("choices", out var choices) ||
-                        choices.ValueKind != JsonValueKind.Array ||
-                        choices.GetArrayLength() == 0)
-                        continue;
+                    Content = new StringContent(loadPayload, Encoding.UTF8, "application/json")
+                };
+                if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
+                    loadReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+                using var loadResp = await Http.SendAsync(loadReq, ct);
+                if (loadResp.IsSuccessStatusCode)
+                    _activeModel = model;
+            }
+            catch { }
 
-                    if (!choices[0].TryGetProperty("delta", out var delta) ||
-                        delta.ValueKind != JsonValueKind.Object)
-                        continue;
+            using var retryReq = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/chat/completions")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
+                retryReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+            resp = await Http.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, ct);
+        }
 
-                    var text = delta.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
-                        ? c.GetString()
-                        : null;
-                    if (!string.IsNullOrEmpty(text)) yield return text;
+        using (resp)
+        {
+            resp.EnsureSuccessStatusCode();
+
+            using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            using var reader = new StreamReader(stream);
+
+            string? line;
+            while ((line = await reader.ReadLineAsync(ct)) != null && !ct.IsCancellationRequested)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (line.StartsWith("data: "))
+                {
+                    var data = line[6..].Trim();
+                    if (data == "[DONE]") yield break;
+                    JsonDocument doc;
+                    try { doc = JsonDocument.Parse(data); }
+                    catch { continue; }
+                    using (doc)
+                    {
+                        if (!doc.RootElement.TryGetProperty("choices", out var choices) ||
+                            choices.ValueKind != JsonValueKind.Array ||
+                            choices.GetArrayLength() == 0)
+                            continue;
+
+                        if (!choices[0].TryGetProperty("delta", out var delta) ||
+                            delta.ValueKind != JsonValueKind.Object)
+                            continue;
+
+                        var text = delta.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
+                            ? c.GetString()
+                            : null;
+                        if (!string.IsNullOrEmpty(text)) yield return text;
+                    }
                 }
             }
         }
@@ -268,11 +312,8 @@ public class OpenAiCompatBackend : IAiBackend
 public class HavenCppBackend : OpenAiCompatBackend
 {
     private readonly SemaphoreSlim _swapLock = new(1, 1);
-    private volatile string? _activeModel;
 
     public HavenCppBackend(string baseUrl, string? apiKey) : base(baseUrl, apiKey) { }
-
-    public string? ActiveModel => _activeModel;
 
     public override async Task<List<string>> ListModels()
     {
@@ -821,18 +862,29 @@ public class BackendManager
         @"-(\d{5})-of-(\d{5})(?:\.gguf)?$",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
+    private static readonly System.Text.RegularExpressions.Regex FusedMultimodalLlmRegex = new(
+        @"(?:e?\d+(?:\.\d+)?b).*(?:iq[2-4]|q[2-8]|turbo|nano|ultra).*mmproj",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
     /// <summary>
     /// Filters out auxiliary GGUF weights that are not standalone chat models:
-    /// multimodal vision projectors (*mmproj*), importance matrices (*imatrix*),
-    /// and trailing multi-part split shards (*-00002-of-00002, etc.; shard 1 is kept).
+    /// standalone multimodal vision projectors (mmproj-*, *-mmproj-bf16/f16 without baked LLM quants),
+    /// importance matrices (*imatrix*), and trailing multi-part split shards (*-00002-of-00002, etc.).
+    /// Preserves fused LLM+SigLIP chat models such as gemma4.5-e4b-iq4xs-mmproj.
     /// </summary>
     public static bool IsNonChatHelperModel(string? modelName)
     {
         if (string.IsNullOrWhiteSpace(modelName)) return true;
         var s = modelName.Trim();
-        if (s.Contains("mmproj", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("imatrix", StringComparison.OrdinalIgnoreCase))
+        if (s.Contains("imatrix", StringComparison.OrdinalIgnoreCase))
             return true;
+
+        if (s.Contains("mmproj", StringComparison.OrdinalIgnoreCase))
+        {
+            // Keep fused LLM+Vision GGUFs (e.g. gemma4.5-e4b-iq4xs-mmproj, gemma4-26b-iq4xs-mmproj)
+            if (s.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase) || !FusedMultimodalLlmRegex.IsMatch(s))
+                return true;
+        }
 
         var m = SplitShardRegex.Match(s);
         if (m.Success && int.TryParse(m.Groups[1].Value, out var shardIdx) && shardIdx > 1)
@@ -871,7 +923,7 @@ public class BackendManager
                         return new List<ModelDescriptor>();
                     }
                     var names = await listTask;
-                    var activeModel = instance is HavenCppBackend hcb ? hcb.ActiveModel : null;
+                    var activeModel = instance is OpenAiCompatBackend oai ? oai.ActiveModel : null;
                     return names
                         .Where(n => !IsNonChatHelperModel(n))
                         .Select(n => new ModelDescriptor(

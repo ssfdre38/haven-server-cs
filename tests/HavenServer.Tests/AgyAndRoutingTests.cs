@@ -282,6 +282,9 @@ public sealed class AgyAndRoutingTests
     [InlineData("ava-imatrix.gguf", true)]
     [InlineData("gemma4-26b-bf16-00002-of-00002.gguf", true)]
     [InlineData("qwen3-72b-00003-of-00004", true)]
+    [InlineData("gemma4.5-e4b-iq4xs-mmproj", false)]
+    [InlineData("gemma4-26b-iq4xs-mmproj", false)]
+    [InlineData("gemma4-e2b-iq4xs-mmproj", false)]
     [InlineData("gemma4-26b-bf16-00001-of-00002.gguf", false)]
     [InlineData("ava-4.5-26b-q4_k_m.gguf", false)]
     [InlineData("gemma4-e2b-it", false)]
@@ -322,15 +325,29 @@ public sealed class AgyAndRoutingTests
             "hi", withHot, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
         Assert.Equal("1:gemma4-12b-q3ks-nano", hotPick.TargetModelId);
 
-        // When none is hot-loaded, prefer quantized (IQ4) over unquantized BF16 of same param size
+        // When none is hot-loaded, prefer quantized (IQ4) over unquantized BF16 and NEVER pick experimental 2-bit/test/dryrun weights
         var coldOnly = new List<ModelDescriptor>
         {
-            new("1:gemma4-e2b-bf16", "gemma4-e2b-bf16", 1, "haven-cpp", "haven_cpp", IsActive: false),
-            new("1:gemma4-e2b-iq4xs-turbo", "gemma4-e2b-iq4xs-turbo", 1, "haven-cpp", "haven_cpp", IsActive: false)
+            new("1:test_single", "test_single", 1, "haven-cpp", "openai_compat", IsActive: false),
+            new("1:gemma4-test-dryrun", "gemma4-test-dryrun", 1, "haven-cpp", "openai_compat", IsActive: false),
+            new("1:gemma4-e2b-iq2m-micro", "gemma4-e2b-iq2m-micro", 1, "haven-cpp", "openai_compat", IsActive: true),
+            new("1:gemma4-e2b-bf16", "gemma4-e2b-bf16", 1, "haven-cpp", "openai_compat", IsActive: false),
+            new("1:gemma4-e2b-iq4xs-turbo", "gemma4-e2b-iq4xs-turbo", 1, "haven-cpp", "openai_compat", IsActive: false)
         };
         var quantPick = SmartAutoRouter.RouteWithCandidates(
             "hi", coldOnly, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
         Assert.Equal("1:gemma4-e2b-iq4xs-turbo", quantPick.TargetModelId);
+
+        // Hot-loaded fused multimodal model (gemma4.5-e4b-iq4xs-mmproj) IS respected and kept warm!
+        var fusedHot = new List<ModelDescriptor>
+        {
+            new("1:gemma4-e2b-iq2m-micro", "gemma4-e2b-iq2m-micro", 1, "haven-cpp", "openai_compat", IsActive: false),
+            new("1:gemma4-e2b-iq4xs-turbo", "gemma4-e2b-iq4xs-turbo", 1, "haven-cpp", "openai_compat", IsActive: false),
+            new("1:gemma4.5-e4b-iq4xs-mmproj", "gemma4.5-e4b-iq4xs-mmproj", 1, "haven-cpp", "openai_compat", IsActive: true)
+        };
+        var fusedPick = SmartAutoRouter.RouteWithCandidates(
+            "want to try again.", fusedHot, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.Equal("1:gemma4.5-e4b-iq4xs-mmproj", fusedPick.TargetModelId);
     }
 
     [Fact]

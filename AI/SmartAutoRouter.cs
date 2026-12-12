@@ -341,14 +341,47 @@ public sealed class SmartAutoRouter
         return true;
     }
 
-    private static int EstimateQuantCostScore(string? modelName)
+    /// <summary>
+    /// Scores local model reliability/suitability for everyday Smart Auto-Routing so experimental
+    /// test builds, ablations, and ultra-low-bit 2-bit quants (which can emit garbage tokens)
+    /// are never chosen over proven 4-bit/3-bit production chat models. Lower score = better.
+    /// </summary>
+    public static int EstimateLocalReliabilityPenalty(string? modelName)
     {
-        if (string.IsNullOrWhiteSpace(modelName)) return 0;
-        var lower = modelName.ToLowerInvariant();
-        if (lower.Contains("fp32") || lower.Contains("f32")) return 12;
-        if (lower.Contains("bf16") || lower.Contains("fp16") || lower.Contains("f16")) return 10;
-        if (lower.Contains("q8")) return 4;
+        if (string.IsNullOrWhiteSpace(modelName)) return 1000;
+        var lower = modelName.Trim().ToLowerInvariant();
+
+        // Experimental test / dryrun / ablation / NSFW weights — avoid unless nothing else exists
+        if (lower.Contains("dryrun") ||
+            lower.StartsWith("test_", StringComparison.Ordinal) ||
+            lower.StartsWith("test-", StringComparison.Ordinal) ||
+            lower.Contains("-test-") ||
+            lower.Contains("swa-only") ||
+            lower.Contains("deswa") ||
+            lower.Contains("nsfw"))
+            return 1000;
+
+        // Ultra-low-bit experimental 2-bit / micro / sub3 quants — prone to degenerate output
+        if (lower.Contains("iq2") ||
+            lower.Contains("q2k") ||
+            lower.Contains("q2_k") ||
+            lower.Contains("q2m") ||
+            lower.Contains("micro") ||
+            lower.Contains("sub3") ||
+            lower.Contains("-mom-"))
+            return 200;
+
+        // Unquantized giant weights — slow on CPU / heavy VRAM
+        if (lower.Contains("fp32") || lower.Contains("f32")) return 35;
+        if (lower.Contains("bf16") || lower.Contains("fp16") || lower.Contains("f16")) return 30;
+        if (lower.Contains("q8")) return 8;
         if (lower.Contains("q6") || lower.Contains("q5")) return 2;
+
+        // Proven production chat checkpoints (IQ4_XS / Q4_K / Haven Chat / Turbo / Instruct)
+        if (lower.Contains("haven-chat") || lower.Contains("iq4xs") || lower.Contains("iq4_xs") ||
+            lower.Contains("q4_k") || lower.Contains("turbo") || lower.Contains("-it"))
+            return -5;
+
         return 0;
     }
 
@@ -370,22 +403,27 @@ public sealed class SmartAutoRouter
             if (match != null) return match;
         }
 
-        // Prefer a model that is ALREADY hot-loaded in RAM/VRAM to avoid unnecessary cold hot-swaps
-        var hotLoaded = chatPool.FirstOrDefault(m => m.IsActive);
+        // Prefer a reliable model that is ALREADY hot-loaded in RAM/VRAM to avoid cold hot-swaps
+        var hotLoaded = chatPool.FirstOrDefault(m => m.IsActive && EstimateLocalReliabilityPenalty(m.Name) < 100);
         if (hotLoaded != null) return hotLoaded;
 
-        // Otherwise pick the fastest (smallest, preferring quantized over BF16/FP16) local chat model
+        // Otherwise pick the fastest reliable quantized production chat model
         return chatPool
-            .OrderBy(m => EstimateModelSizeScore(m.Name))
-            .ThenBy(m => EstimateQuantCostScore(m.Name))
+            .OrderBy(m => EstimateLocalReliabilityPenalty(m.Name))
+            .ThenBy(m => EstimateModelSizeScore(m.Name))
             .First();
     }
 
     private static ModelDescriptor? PickHeaviestLocalModel(List<ModelDescriptor> localModels)
     {
         var chatPool = localModels.Where(IsChatCapableLocalModel).ToList();
+        var reliablePool = chatPool.Where(m => EstimateLocalReliabilityPenalty(m.Name) < 100).ToList();
+        if (reliablePool.Count >= 2) chatPool = reliablePool;
         if (chatPool.Count < 2) return null;
-        return chatPool.OrderByDescending(m => EstimateModelSizeScore(m.Name)).First();
+        return chatPool
+            .OrderByDescending(m => EstimateModelSizeScore(m.Name))
+            .ThenBy(m => EstimateLocalReliabilityPenalty(m.Name))
+            .First();
     }
 
     private (string ModelId, string Label)? PickBestGridTarget(List<ModelDescriptor> gridModels)
