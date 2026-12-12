@@ -367,7 +367,6 @@ public class GridManager
             }
         }
         catch (OperationCanceledException) { }
-        catch (Microsoft.AspNetCore.Connections.ConnectionAbortedException) { }
         catch (WebSocketException ex)
         {
             var wName = worker?.Name ?? (string.IsNullOrEmpty(name) ? "Unknown" : name);

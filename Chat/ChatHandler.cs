@@ -434,7 +434,6 @@ public class ChatHandler
         }
         catch (OperationCanceledException) { }
         catch (WebSocketException) { }
-        catch (Microsoft.AspNetCore.Connections.ConnectionAbortedException) { }
         catch (IOException) { }
         finally
         {
