@@ -945,13 +945,15 @@ public sealed class HavenMcpServer
             }
         }
 
-        // Dynamic Haven Plugin bridge
+        // Dynamic Haven Plugin bridge (including built-in core-tools plugin handlers)
         if (toolName.StartsWith("haven_plugin_", StringComparison.OrdinalIgnoreCase) && _plugins != null)
         {
             var mapping = BuildPluginToolMappings().FirstOrDefault(m => m.McpName.Equals(toolName, StringComparison.OrdinalIgnoreCase));
             if (mapping != null)
             {
-                var output = await _plugins.ExecuteTool(mapping.OriginalName, args);
+                var output = AshServer.Agent.AgentTools.IsBuiltinTool(mapping.OriginalName)
+                    ? await AshServer.Agent.AgentTools.Execute(mapping.OriginalName, args)
+                    : await _plugins.ExecuteTool(mapping.OriginalName, args);
                 return (output, false);
             }
         }
