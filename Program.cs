@@ -337,9 +337,22 @@ public class Program
         // ── App ─────────────────────────────────────────────────────────────
         var app = builder.Build();
 
+        var staticFileOptions = new StaticFileOptions
+        {
+            OnPrepareResponse = ctx =>
+            {
+                if (ctx.File.Name.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.Context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+                    ctx.Context.Response.Headers["Pragma"] = "no-cache";
+                    ctx.Context.Response.Headers["Expires"] = "0";
+                }
+            }
+        };
+
         app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
         app.UseDefaultFiles();
-        app.UseStaticFiles();
+        app.UseStaticFiles(staticFileOptions);
         app.UseAuthentication();
         app.Use(async (ctx, next) =>
         {
@@ -470,7 +483,7 @@ public class Program
         });
 
         // ── Fallback: serve chat.html for /chat and / ───────────────────────
-        app.MapFallbackToFile("index.html");
+        app.MapFallbackToFile("index.html", staticFileOptions);
 
         var port = builder.Configuration.GetValue("Port", 18799);
         var host = builder.Configuration.GetValue("Host", "0.0.0.0")?.Trim() ?? "0.0.0.0";

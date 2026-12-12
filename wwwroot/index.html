@@ -1682,23 +1682,53 @@ function removeTyping() {
 }
 
 // ── Markdown rendering ─────────────────────────────────────────────────────
+const _galleryBlobCache = new Map();
+const _galleryInFlight = new Map();
+const _blankImgDataUri = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+function fetchGalleryBlobUrl(src) {
+  if (_galleryBlobCache.has(src)) return Promise.resolve(_galleryBlobCache.get(src));
+  if (_galleryInFlight.has(src)) return _galleryInFlight.get(src);
+  const p = (async () => {
+    try {
+      const r = await fetch(src, { headers: token ? { Authorization: 'Bearer ' + token } : {} });
+      if (!r.ok) return null;
+      const blob = await r.blob();
+      const objUrl = URL.createObjectURL(blob);
+      _galleryBlobCache.set(src, objUrl);
+      return objUrl;
+    } catch {
+      return null;
+    } finally {
+      _galleryInFlight.delete(src);
+    }
+  })();
+  _galleryInFlight.set(src, p);
+  return p;
+}
+
 function renderMarkdown(el, text) {
   removeTyping();
   el.innerHTML = parseMarkdown(text);
   el.querySelectorAll('pre code').forEach(block => {
     try { Prism.highlightElement(block); } catch {}
   });
-  // Hydrate authenticated Haven Diffusion gallery images inline
+  // Hydrate authenticated Haven Diffusion gallery images inline (cached to prevent streaming flicker)
   el.querySelectorAll('img[data-haven-gallery]').forEach(async img => {
     const src = img.getAttribute('data-haven-gallery');
     if (!src) return;
-    try {
-      const r = await fetch(src, { headers: token ? { Authorization: 'Bearer ' + token } : {} });
-      if (r.ok) {
-        const blob = await r.blob();
-        img.src = URL.createObjectURL(blob);
-      }
-    } catch {}
+    if (_galleryBlobCache.has(src)) {
+      img.src = _galleryBlobCache.get(src);
+      img.style.background = 'none';
+      img.style.minHeight = '';
+      return;
+    }
+    const objUrl = await fetchGalleryBlobUrl(src);
+    if (objUrl && img.isConnected) {
+      img.src = objUrl;
+      img.style.background = 'none';
+      img.style.minHeight = '';
+    }
   });
   scrollBottom();
 }
@@ -1706,7 +1736,7 @@ function renderMarkdown(el, text) {
 function parseMarkdown(text) {
   let html = escHtml(text);
 
-  // Stash fenced code blocks & inline code spans so *, _, #, and [] inside code never get formatted
+  // Stash code blocks, inline code, and gallery image tags so *, _, #, and [] never corrupt code or URLs
   const codeTokens = [];
   const stashCode = rendered => {
     const idx = codeTokens.length;
@@ -1724,9 +1754,17 @@ function parseMarkdown(text) {
   // Inline code
   html = html.replace(/`([^`\n]+)`/g, (_, code) => stashCode(`<code>${code}</code>`));
 
-  // Inline Haven Diffusion gallery markdown images: ![alt](/api/diffusion/gallery/...)
-  html = html.replace(/!\[([^\]]*)\]\((\/api\/diffusion\/gallery\/[A-Za-z0-9._%-]+)\)/g, (_, alt, url) =>
-    `<div style="margin:8px 0;"><img class="msg-image" alt="${alt}" data-haven-gallery="${url}" style="max-width:420px;border-radius:10px;cursor:zoom-in;" onclick="viewImageFull(this)"></div>`
+  // Inline Haven Diffusion gallery markdown images (relative or full localhost URL) — stashed so underscores never mangle URLs
+  html = html.replace(/!\[([^\]]*)\]\((?:https?:\/\/[^)\s]+)?(\/api\/diffusion\/gallery\/[A-Za-z0-9._%-]+)\)/g, (_, alt, url) => {
+    const cached = _galleryBlobCache.get(url);
+    const srcAttr = cached || _blankImgDataUri;
+    const bgStyle = cached ? '' : 'min-height:120px;min-width:120px;background:rgba(255,255,255,0.04);';
+    return stashCode(`<div style="margin:8px 0;"><img class="msg-image" alt="${alt}" src="${srcAttr}" data-haven-gallery="${url}" style="max-width:420px;border-radius:10px;cursor:zoom-in;${bgStyle}" onclick="viewImageFull(this)"></div>`);
+  });
+
+  // Stash markdown links before italic/bold so underscores in URLs never get formatted
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+|\/[^)\s]+)\)/g, (_, label, url) =>
+    stashCode(`<a href="${url}" target="_blank" rel="noopener">${label}</a>`)
   );
 
   // Headers
@@ -1754,9 +1792,6 @@ function parseMarkdown(text) {
   // Ordered lists
   html = html.replace(/^\d+\. (.+)$/gm, '<li>$1</li>');
 
-  // Links
-  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
-
   // Paragraphs (double newlines)
   html = html.replace(/\n{2,}/g, '</p><p>');
   html = '<p>' + html + '</p>';
@@ -1764,7 +1799,7 @@ function parseMarkdown(text) {
   // Single newlines → br (outside block elements)
   html = html.replace(/(?<!<\/(?:h[123]|ul|ol|li|blockquote|pre|hr|p)>)\n(?!<(?:h[123]|ul|ol|li|blockquote|pre|hr|p)>)/g, '<br>');
 
-  // Restore stashed code blocks & inline code
+  // Restore stashed code blocks, inline code, links & gallery images
   html = html.replace(/\x00CODETOK(\d+)\x00/g, (_, idx) => codeTokens[Number(idx)] ?? '');
 
   // Clean up empty paragraphs

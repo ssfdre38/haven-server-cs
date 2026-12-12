@@ -468,7 +468,7 @@ public sealed class HavenMcpServer
             EmptySchema()),
         ToolDef(
             "haven_generate_image",
-            "Generate an image locally using Haven's bare-metal ISO C++20 haven-diffusion engine. Returns a Control Plane gallery URL and markdown snippet `![Generated Image](/api/diffusion/gallery/...)` that renders inline in Haven Chat UI.",
+            "Generate an image locally using Haven's bare-metal ISO C++20 haven-diffusion engine. Returns a Control Plane gallery URL and markdown snippet `![Generated Image](/api/diffusion/gallery/...)` that renders inline in Haven Chat UI. On CPU-only hosts, defaults to 4 steps and works fastest with LCM/Turbo full checkpoints (with baked VAE).",
             ObjSchema(
                 new Dictionary<string, object>
                 {
@@ -476,7 +476,7 @@ public sealed class HavenMcpServer
                     ["negative_prompt"] = Prop("string", "Optional elements to avoid."),
                     ["width"] = Prop("integer", "Image width in pixels (256-1536, default 512)."),
                     ["height"] = Prop("integer", "Image height in pixels (256-1536, default 512)."),
-                    ["steps"] = Prop("integer", "Denoising steps (1-60, default 8)."),
+                    ["steps"] = Prop("integer", "Denoising steps (1-60; defaults to 4 on CPU or 8 on CUDA GPU)."),
                     ["model"] = Prop("string", "Optional diffusion checkpoint filename."),
                     ["lora"] = Prop("string", "Optional LoRA filename to apply.")
                 },
@@ -696,7 +696,8 @@ public sealed class HavenMcpServer
                 var neg = StrArg(args, "negative_prompt");
                 var width = IntArg(args, "width", 512);
                 var height = IntArg(args, "height", 512);
-                var steps = IntArg(args, "steps", 8);
+                var hasCuda = (_profiler?.LastProfile ?? _profiler?.ProfileSystem())?.HasCuda ?? false;
+                var steps = IntArg(args, "steps", hasCuda ? 8 : 4);
                 var model = StrArg(args, "model");
                 var lora = StrArg(args, "lora");
                 var res = await _diffusion.GenerateForAgentAsync(prompt, neg, width, height, steps, model, lora, useAutoCap: false, ct);
