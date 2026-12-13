@@ -826,87 +826,103 @@ public class HavenModelHubService
             job.Status = "downloading";
             job.BytesDownloaded = resumeOffset;
 
-            using var req = new HttpRequestMessage(HttpMethod.Get, job.SourceUrl);
-            if (resumeOffset > 0)
-                req.Headers.Range = new RangeHeaderValue(resumeOffset, null);
-
-            // Optional Hugging Face token from config or env for private/gated repos
             var hfToken = _config["HuggingFace:Token"] ?? Environment.GetEnvironmentVariable("HF_TOKEN");
-            if (!string.IsNullOrWhiteSpace(hfToken))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", hfToken.Trim());
 
-            using var resp = await DownloadHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+            HttpRequestMessage CreateDownloadRequest(long offset)
+            {
+                var r = new HttpRequestMessage(HttpMethod.Get, job.SourceUrl);
+                if (offset > 0)
+                    r.Headers.Range = new RangeHeaderValue(offset, null);
+                if (!string.IsNullOrWhiteSpace(hfToken))
+                    r.Headers.Authorization = new AuthenticationHeaderValue("Bearer", hfToken.Trim());
+                return r;
+            }
+
+            HttpResponseMessage resp;
+            using (var req = CreateDownloadRequest(resumeOffset))
+                resp = await DownloadHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+
             if (resumeOffset > 0 && resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
             {
-                File.Delete(partPath);
+                // Stale/oversized .part file — discard it and re-issue a fresh full GET request
+                resp.Dispose();
+                if (File.Exists(partPath)) File.Delete(partPath);
                 resumeOffset = 0;
                 job.BytesDownloaded = 0;
-            }
-            else if (!resp.IsSuccessStatusCode)
-            {
-                throw new HttpRequestException($"Hugging Face returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).");
+                using var freshReq = CreateDownloadRequest(0);
+                resp = await DownloadHttp.SendAsync(freshReq, HttpCompletionOption.ResponseHeadersRead, ct);
             }
 
-            bool isPartial = resp.StatusCode == HttpStatusCode.PartialContent;
-            if (!isPartial)
+            using (resp)
             {
-                resumeOffset = 0;
-                job.BytesDownloaded = 0;
-            }
+                if (!resp.IsSuccessStatusCode)
+                    throw new HttpRequestException($"Hugging Face returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).");
 
-            var contentLen = resp.Content.Headers.ContentLength;
-            if (contentLen.HasValue && contentLen.Value > 0)
-            {
-                job.TotalBytes = resumeOffset + contentLen.Value;
-                var freeBytes = GetAvailableFreeSpaceBytes(destDir);
-                long required = contentLen.Value + (512L * 1024 * 1024);
-                if (freeBytes.HasValue && freeBytes.Value < required)
+                bool isPartial = resp.StatusCode == HttpStatusCode.PartialContent;
+                if (!isPartial)
                 {
-                    var needGb = Math.Round(required / (1024.0 * 1024.0 * 1024.0), 2);
-                    var haveGb = Math.Round(freeBytes.Value / (1024.0 * 1024.0 * 1024.0), 2);
-                    throw new IOException($"Not enough free disk space — need ~{needGb} GB, only {haveGb} GB free.");
+                    resumeOffset = 0;
+                    job.BytesDownloaded = 0;
                 }
-            }
 
-            Console.WriteLine($"[model-hub] Downloading {job.Filename} -> {job.DestinationPath} (resume={resumeOffset}, total={job.TotalBytes})");
-
-            await using var netStream = await resp.Content.ReadAsStreamAsync(ct);
-            await using (var fs = new FileStream(
-                partPath,
-                isPartial && resumeOffset > 0 ? FileMode.Append : FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 262144,
-                useAsync: true))
-            {
-                var buffer = new byte[262144];
-                var sw = Stopwatch.StartNew();
-                long windowBytes = 0;
-                double lastTick = 0;
-
-                while (true)
+                var contentLen = resp.Content.Headers.ContentLength;
+                if (contentLen.HasValue && contentLen.Value > 0)
                 {
-                    int read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
-                    if (read <= 0) break;
-                    await fs.WriteAsync(buffer.AsMemory(0, read), ct);
-                    job.BytesDownloaded += read;
-                    windowBytes += read;
-
-                    var elapsed = sw.Elapsed.TotalSeconds;
-                    if (elapsed - lastTick >= 0.5)
+                    job.TotalBytes = resumeOffset + contentLen.Value;
+                    var freeBytes = GetAvailableFreeSpaceBytes(destDir);
+                    long required = contentLen.Value + (512L * 1024 * 1024);
+                    if (freeBytes.HasValue && freeBytes.Value < required)
                     {
-                        var dt = elapsed - lastTick;
-                        var instantSpeed = windowBytes / Math.Max(0.1, dt);
-                        job.SpeedBytesPerSec = job.SpeedBytesPerSec <= 0
-                            ? instantSpeed
-                            : (job.SpeedBytesPerSec * 0.6 + instantSpeed * 0.4);
-                        windowBytes = 0;
-                        lastTick = elapsed;
+                        var needGb = Math.Round(required / (1024.0 * 1024.0 * 1024.0), 2);
+                        var haveGb = Math.Round(freeBytes.Value / (1024.0 * 1024.0 * 1024.0), 2);
+                        throw new IOException($"Not enough free disk space — need ~{needGb} GB, only {haveGb} GB free.");
                     }
                 }
-                await fs.FlushAsync(ct);
+
+                Console.WriteLine($"[model-hub] Downloading {job.Filename} -> {job.DestinationPath} (resume={resumeOffset}, total={job.TotalBytes})");
+
+                await using var netStream = await resp.Content.ReadAsStreamAsync(ct);
+                await using (var fs = new FileStream(
+                    partPath,
+                    isPartial && resumeOffset > 0 ? FileMode.Append : FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 262144,
+                    useAsync: true))
+                {
+                    var buffer = new byte[262144];
+                    var sw = Stopwatch.StartNew();
+                    long windowBytes = 0;
+                    double lastTick = 0;
+
+                    while (true)
+                    {
+                        int read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+                        if (read <= 0) break;
+                        await fs.WriteAsync(buffer.AsMemory(0, read), ct);
+                        job.BytesDownloaded += read;
+                        windowBytes += read;
+
+                        var elapsed = sw.Elapsed.TotalSeconds;
+                        if (elapsed - lastTick >= 0.5)
+                        {
+                            var dt = elapsed - lastTick;
+                            var instantSpeed = windowBytes / Math.Max(0.1, dt);
+                            job.SpeedBytesPerSec = job.SpeedBytesPerSec <= 0
+                                ? instantSpeed
+                                : (job.SpeedBytesPerSec * 0.6 + instantSpeed * 0.4);
+                            windowBytes = 0;
+                            lastTick = elapsed;
+                        }
+                    }
+                    await fs.FlushAsync(ct);
+                }
             }
 
+            if (job.BytesDownloaded <= 0)
+                throw new IOException("Download stream returned 0 bytes.");
+            if (job.TotalBytes > 0 && job.BytesDownloaded < job.TotalBytes)
+                throw new IOException($"Download truncated at {job.BytesDownloaded:N0} of {job.TotalBytes:N0} bytes. Retry to resume.");
             if (job.TotalBytes <= 0)
                 job.TotalBytes = job.BytesDownloaded;
 

@@ -1487,7 +1487,7 @@ function renderAgyPermissionCard(req) {
   card.className = 'agy-perm-card';
   card.id = 'agy-perm-' + req.approval_id;
 
-  const esc = s => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const esc = escHtml;
   let preview = '';
   if (req.diff_old || req.diff_new) {
     const parts = [];
@@ -1633,7 +1633,7 @@ function appendMessage(role, content, streaming, images, timestamp, routeEngine)
   const row = document.createElement('div');
   row.className = `msg-row ${role}`;
 
-  const avatarInit = role === 'assistant' ? escHtml(companionProfile.avatar || '✦') : (currentUser?.username?.[0]?.toUpperCase() || 'U');
+  const avatarInit = role === 'assistant' ? escHtml(companionProfile.avatar || '✦') : escHtml(currentUser?.username?.[0]?.toUpperCase() || 'U');
   const avatarClass = role === 'assistant' ? 'ash' : 'user-av';
   const name = role === 'assistant' ? (companionProfile.name || 'Haven') : (currentUser?.username || 'You');
   const ts = parseSqliteDate(timestamp) || new Date();
@@ -1644,8 +1644,10 @@ function appendMessage(role, content, streaming, images, timestamp, routeEngine)
 
   let imagesHtml = '';
   if (images && images.length > 0) {
-    imagesHtml = `<div class="msg-images">${images.map(b64 => {
-      const mime = b64.startsWith('iVBOR') ? 'image/png' : (b64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg');
+    imagesHtml = `<div class="msg-images">${images.map(raw => {
+      const b64 = String(raw || '').replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, '').replace(/\s+/g, '');
+      if (!/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length < 16) return '';
+      const mime = b64.startsWith('iVBOR') ? 'image/png' : (b64.startsWith('UklGR') ? 'image/webp' : (b64.startsWith('R0lGOD') ? 'image/gif' : 'image/jpeg'));
       return `<img class="msg-image" src="data:${mime};base64,${b64}" onclick="viewImageFull(this)">`;
     }).join('')}</div>`;
   }
@@ -1918,7 +1920,7 @@ function renderSearchResults(results) {
 
 // ── Misc helpers ───────────────────────────────────────────────────────────
 function escHtml(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function scrollBottom() {

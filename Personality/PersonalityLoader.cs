@@ -53,6 +53,8 @@ public class PersonalityLoader
     {
         lock (_lock)
         {
+            _soul = null;
+            _fallbackSoulTxt = null;
             var soulPath = Path.Combine(_personalityDir, "soul.json");
             if (File.Exists(soulPath))
             {
@@ -129,15 +131,24 @@ public class PersonalityLoader
         if (!string.IsNullOrWhiteSpace(soul.SystemPrompt))
             parts.Add(soul.SystemPrompt.Trim());
 
-        // Per-user context
-        if (username != null)
+        // Per-user context (strictly confined to personality/users/<safe-username>.md)
+        if (!string.IsNullOrWhiteSpace(username))
         {
-            var userFile = Path.Combine(_personalityDir, "users", $"{username}.md");
-            if (File.Exists(userFile))
+            var trimmedUser = username.Trim();
+            if (!trimmedUser.Contains("..", StringComparison.Ordinal) &&
+                !trimmedUser.Contains('/') &&
+                !trimmedUser.Contains('\\') &&
+                trimmedUser.IndexOfAny(Path.GetInvalidFileNameChars()) < 0)
             {
-                var userContext = File.ReadAllText(userFile).Trim();
-                if (!string.IsNullOrEmpty(userContext))
-                    parts.Add($"\n--- User context for {username} ---\n{userContext}");
+                var usersDir = Path.GetFullPath(Path.Combine(_personalityDir, "users"));
+                var userFile = Path.GetFullPath(Path.Combine(usersDir, $"{trimmedUser}.md"));
+                var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (userFile.StartsWith(usersDir + Path.DirectorySeparatorChar, cmp) && File.Exists(userFile))
+                {
+                    var userContext = File.ReadAllText(userFile).Trim();
+                    if (!string.IsNullOrEmpty(userContext))
+                        parts.Add($"\n--- User context for {trimmedUser} ---\n{userContext}");
+                }
             }
         }
 

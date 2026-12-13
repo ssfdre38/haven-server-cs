@@ -259,29 +259,34 @@ public sealed class WhatsAppBot : IHostedService
         return FixedTimeEqualsUtf8(VerifyToken, token);
     }
 
-    /// <summary>Verifies Meta's X-Hub-Signature-256: sha256=&lt;hex&gt; header.</summary>
-    public bool VerifyCloudApiSignature(string rawBody, string? signatureHeader)
+    /// <summary>Verifies Meta's X-Hub-Signature-256: sha256=&lt;hex&gt; header. Fails CLOSED if AppSecret is not configured.</summary>
+    public bool VerifyCloudApiSignature(string rawBody, string? signatureHeader) =>
+        VerifyCloudApiSignature(AppSecret, rawBody, signatureHeader);
+
+    public static bool VerifyCloudApiSignature(string? appSecret, string rawBody, string? signatureHeader)
     {
-        // If no AppSecret is configured, allow unsigned webhooks only when explicitly left blank
-        if (string.IsNullOrWhiteSpace(AppSecret)) return true;
+        if (string.IsNullOrWhiteSpace(appSecret)) return false;
         if (string.IsNullOrWhiteSpace(signatureHeader)) return false;
         if (!signatureHeader.StartsWith("sha256=", StringComparison.OrdinalIgnoreCase)) return false;
 
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(AppSecret));
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(appSecret));
         var hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(rawBody));
         var expected = "sha256=" + Convert.ToHexString(hash).ToLowerInvariant();
         return FixedTimeEqualsUtf8(expected, signatureHeader.Trim().ToLowerInvariant());
     }
 
-    /// <summary>Verifies shared secret header on /whatsapp/bridge/webhook.</summary>
-    public bool VerifyBridgeSecret(string? providedSecret)
+    /// <summary>Verifies shared secret header on /whatsapp/bridge/webhook. Fails CLOSED if BridgeSecret is not configured.</summary>
+    public bool VerifyBridgeSecret(string? providedSecret) =>
+        VerifyBridgeSecret(BridgeSecret, providedSecret);
+
+    public static bool VerifyBridgeSecret(string? bridgeSecret, string? providedSecret)
     {
-        if (string.IsNullOrWhiteSpace(BridgeSecret)) return true;
+        if (string.IsNullOrWhiteSpace(bridgeSecret)) return false;
         if (string.IsNullOrWhiteSpace(providedSecret)) return false;
         var clean = providedSecret.Trim();
         if (clean.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
             clean = clean[7..].Trim();
-        return FixedTimeEqualsUtf8(BridgeSecret, clean);
+        return FixedTimeEqualsUtf8(bridgeSecret, clean);
     }
 
     private static bool FixedTimeEqualsUtf8(string a, string b)

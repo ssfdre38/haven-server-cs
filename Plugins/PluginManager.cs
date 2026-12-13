@@ -1,14 +1,19 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using AshServer.Agent;
+using AshServer.Auth;
 
 namespace AshServer.Plugins;
 
 public class PluginManager
 {
     private readonly string _pluginsDir;
-    private readonly List<PluginManifest> _plugins = [];
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private readonly bool _allowLocalhostHttp;
+    private volatile List<PluginManifest> _plugins = [];
+    private static readonly HttpClient HttpStrict = SafeHttpClient.CreateClient(TimeSpan.FromSeconds(30), allowLoopback: false);
+    private static readonly HttpClient HttpWithLoopback = SafeHttpClient.CreateClient(TimeSpan.FromSeconds(30), allowLoopback: true);
     private static readonly JsonSerializerOptions Opts = new() { PropertyNameCaseInsensitive = true };
 
     public IReadOnlyList<PluginManifest> Plugins => _plugins;
@@ -19,12 +24,13 @@ public class PluginManager
     public PluginManager(IConfiguration config, IWebHostEnvironment env)
     {
         _pluginsDir = config["PluginsDir"] ?? Path.Combine(env.ContentRootPath, "plugins");
+        _allowLocalhostHttp = config.GetValue("Plugins:AllowLocalhostHttp", false);
         Reload();
     }
 
     public void Reload()
     {
-        _plugins.Clear();
+        var loaded = new List<PluginManifest>();
 
         // Pre-built zips ship "Plugins" (capital P); resolve the actual path with a
         // case-insensitive fallback so Linux case-sensitive filesystems work OOTB.
@@ -32,9 +38,11 @@ public class PluginManager
         if (!Directory.Exists(pluginsDir))
         {
             var parent = Path.GetDirectoryName(pluginsDir) ?? pluginsDir;
-            var altCasing = Directory.EnumerateDirectories(parent)
-                .FirstOrDefault(d => string.Equals(Path.GetFileName(d), "plugins",
-                    StringComparison.OrdinalIgnoreCase));
+            var altCasing = Directory.Exists(parent)
+                ? Directory.EnumerateDirectories(parent)
+                    .FirstOrDefault(d => string.Equals(Path.GetFileName(d), "plugins",
+                        StringComparison.OrdinalIgnoreCase))
+                : null;
 
             if (altCasing != null)
             {
@@ -43,6 +51,7 @@ public class PluginManager
             }
             else
             {
+                _plugins = loaded;
                 Console.WriteLine($"[plugins] directory not found: {pluginsDir}");
                 return;
             }
@@ -59,7 +68,7 @@ public class PluginManager
                 if (manifest != null)
                 {
                     manifest.DirectoryPath = dir;
-                    _plugins.Add(manifest);
+                    loaded.Add(manifest);
                 }
             }
             catch (Exception ex)
@@ -68,16 +77,18 @@ public class PluginManager
             }
         }
 
-        Console.WriteLine($"[plugins] loaded {_plugins.Count} plugin(s) ({EnabledCount} enabled)");
+        _plugins = loaded;
+        Console.WriteLine($"[plugins] loaded {loaded.Count} plugin(s) ({loaded.Count(p => p.Enabled)} enabled)");
     }
 
     /// <summary>Returns all plugin tools merged into a JsonElement array (for ChatWithTools).</summary>
     public JsonElement GetToolDefinitions()
     {
+        var snapshot = _plugins;
         var tools = new List<object>();
-        foreach (var plugin in _plugins.Where(p => p.Enabled))
+        foreach (var plugin in snapshot.Where(p => p.Enabled && !p.Builtin))
         {
-            foreach (var tool in plugin.Tools)
+            foreach (var tool in plugin.Tools.Where(t => !string.Equals(t.Handler.Type, "builtin", StringComparison.OrdinalIgnoreCase)))
             {
                 tools.Add(new
                 {
@@ -97,115 +108,75 @@ public class PluginManager
     }
 
     public bool IsPluginTool(string toolName) =>
-        _plugins.Any(p => p.Enabled && p.Tools.Any(t => t.Name == toolName));
+        _plugins.Any(p => p.Enabled && !p.Builtin &&
+            p.Tools.Any(t => t.Name == toolName && !string.Equals(t.Handler.Type, "builtin", StringComparison.OrdinalIgnoreCase)));
 
-    public async Task<string> ExecuteTool(string toolName, JsonElement args)
+    public async Task<string> ExecuteTool(string toolName, JsonElement args, CancellationToken ct = default)
     {
-        var match = _plugins
+        var snapshot = _plugins;
+        var match = snapshot
             .Where(p => p.Enabled)
             .SelectMany(p => p.Tools.Select(t => (Plugin: p, Tool: t)))
             .FirstOrDefault(x => x.Tool.Name == toolName);
 
-        if (match == default) return $"Plugin tool '{toolName}' not found";
-
-        return match.Tool.Handler.Type switch
+        if (match == default)
         {
-            "http"    => await ExecuteHttp(match.Tool, args),
-            "process" => await ExecuteProcess(match.Plugin, match.Tool, args),
+            if (AgentTools.IsBuiltinTool(toolName))
+                return await AgentTools.Execute(toolName, args, ct);
+            return $"Plugin tool '{toolName}' not found";
+        }
+
+        return match.Tool.Handler.Type.ToLowerInvariant() switch
+        {
+            "builtin" => await AgentTools.Execute(toolName, args, ct),
+            "http"    => await ExecuteHttp(match.Tool, args, ct),
+            "process" => await ExecuteProcess(match.Plugin, match.Tool, args, ct),
             _         => $"Unknown handler type: '{match.Tool.Handler.Type}'"
         };
     }
 
-    private static readonly HashSet<string> _blockedHosts = new(StringComparer.OrdinalIgnoreCase)
-        { "169.254.169.254", "metadata.google.internal" };
-
-    private static async Task<bool> IsPrivateUrlAsync(string? url)
+    private async Task<string> ExecuteHttp(PluginTool tool, JsonElement args, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(url)) return true;
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return true;
-        if (uri.Scheme != "http" && uri.Scheme != "https") return true;
-        if (_blockedHosts.Contains(uri.Host)) return true;
-        if (uri.IsLoopback) return true;
+        var (allowed, uri, reason) = await SafeHttpClient.ValidateUrlAsync(tool.Handler.Url, _allowLocalhostHttp, ct);
+        if (!allowed || uri == null)
+            return $"HTTP plugin tool '{tool.Name}' rejected: {reason}";
 
-        try
-        {
-            // Resolve host to IP addresses to prevent DNS Rebinding / loopback SSRF
-            var ips = await System.Net.Dns.GetHostAddressesAsync(uri.Host);
-            foreach (var ip in ips)
-            {
-                if (System.Net.IPAddress.IsLoopback(ip)) return true;
-                if (IsPrivateIP(ip)) return true;
-            }
-        }
-        catch
-        {
-            // If DNS resolution fails, block to be safe
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool IsPrivateIP(System.Net.IPAddress ip)
-    {
-        // IPv4 Private Ranges:
-        // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 (Link-local)
-        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-        {
-            var bytes = ip.GetAddressBytes();
-            if (bytes[0] == 10) return true;
-            if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return true;
-            if (bytes[0] == 192 && bytes[1] == 168) return true;
-            if (bytes[0] == 169 && bytes[1] == 254) return true;
-        }
-
-        // IPv6 Private Ranges:
-        // fe80::/10 (Link-local), fc00::/7 (Unique Local Address)
-        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
-        {
-            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal) return true;
-
-            var bytes = ip.GetAddressBytes();
-            // ULA (fc00::/7) first byte starts with 0xfc or 0xfd
-            if ((bytes[0] & 0xfe) == 0xfc) return true;
-        }
-
-        return false;
-    }
-
-    private async Task<string> ExecuteHttp(PluginTool tool, JsonElement args)
-    {
-        if (await IsPrivateUrlAsync(tool.Handler.Url))
-            return $"HTTP plugin tool '{tool.Name}' rejected: URL targets a private/loopback address.";
         try
         {
             var body = JsonSerializer.Serialize(new { tool = tool.Name, args });
-            var resp = await Http.PostAsync(tool.Handler.Url,
-                new StringContent(body, Encoding.UTF8, "application/json"));
-            return await resp.Content.ReadAsStringAsync();
+            var client = _allowLocalhostHttp ? HttpWithLoopback : HttpStrict;
+            using var resp = await SafeHttpClient.SendFollowingSafeRedirectsAsync(client, uri, target =>
+                new HttpRequestMessage(HttpMethod.Post, target)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                }, allowLoopback: _allowLocalhostHttp, maxRedirects: 2, ct: ct);
+            return await resp.Content.ReadAsStringAsync(ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { return $"HTTP tool error: {ex.Message}"; }
     }
 
-    private static async Task<string> ExecuteProcess(PluginManifest plugin, PluginTool tool, JsonElement args)
+    private static async Task<string> ExecuteProcess(PluginManifest plugin, PluginTool tool, JsonElement args, CancellationToken ct)
     {
+        Process? proc = null;
         try
         {
             // Security: command must be a relative path and must resolve inside the plugin directory.
             var command = tool.Handler.Command;
-            if (Path.IsPathRooted(command))
+            if (string.IsNullOrWhiteSpace(command) || Path.IsPathRooted(command))
                 return $"Plugin tool '{tool.Name}' rejected: command must be a relative path, not absolute.";
 
-            var resolvedCommand = Path.GetFullPath(Path.Combine(plugin.DirectoryPath, command));
-            if (!resolvedCommand.StartsWith(Path.GetFullPath(plugin.DirectoryPath) + Path.DirectorySeparatorChar) &&
-                resolvedCommand != Path.GetFullPath(plugin.DirectoryPath))
+            var rootDir = Path.GetFullPath(plugin.DirectoryPath);
+            var resolvedCommand = Path.GetFullPath(Path.Combine(rootDir, command));
+            var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!resolvedCommand.StartsWith(rootDir + Path.DirectorySeparatorChar, pathCmp) &&
+                !resolvedCommand.Equals(rootDir, pathCmp))
                 return $"Plugin tool '{tool.Name}' rejected: command path escapes plugin directory.";
 
             if (!File.Exists(resolvedCommand))
                 return $"Plugin tool '{tool.Name}' error: executable not found at '{resolvedCommand}'.";
 
-            var psi = new ProcessStartInfo(resolvedCommand,
-                string.Join(" ", tool.Handler.Args))
+            var psi = new ProcessStartInfo(resolvedCommand)
             {
                 WorkingDirectory       = plugin.DirectoryPath,
                 RedirectStandardInput  = true,
@@ -214,27 +185,55 @@ public class PluginManager
                 UseShellExecute        = false,
                 CreateNoWindow         = true
             };
+            foreach (var arg in tool.Handler.Args)
+                psi.ArgumentList.Add(arg);
 
-            using var proc = Process.Start(psi) ?? throw new Exception("Failed to start process");
+            proc = Process.Start(psi) ?? throw new Exception("Failed to start process");
             proc.ErrorDataReceived += (sender, e) =>
             {
                 if (!string.IsNullOrEmpty(e.Data))
-                {
                     Console.Error.WriteLine($"[plugin-process-stderr:{tool.Name}] {e.Data}");
-                }
             };
             proc.BeginErrorReadLine();
 
-            await proc.StandardInput.WriteAsync(JsonSerializer.Serialize(args));
+            // Inject "_tool" so Python/Node/C# SDK process plugins can dispatch multi-tool manifests
+            string stdinPayload;
+            if (args.ValueKind == JsonValueKind.Object)
+            {
+                var obj = JsonNode.Parse(args.GetRawText())?.AsObject() ?? new JsonObject();
+                obj["_tool"] = tool.Name;
+                stdinPayload = obj.ToJsonString();
+            }
+            else
+            {
+                stdinPayload = JsonSerializer.Serialize(new { _tool = tool.Name, args });
+            }
+
+            await proc.StandardInput.WriteAsync(stdinPayload);
             proc.StandardInput.Close();
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(30));
             var output = await proc.StandardOutput.ReadToEndAsync(cts.Token);
             await proc.WaitForExitAsync(cts.Token);
 
             return string.IsNullOrWhiteSpace(output) ? "Process returned no output" : output.Trim();
         }
-        catch (Exception ex) { return $"Process tool error: {ex.Message}"; }
+        catch (OperationCanceledException)
+        {
+            try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { }
+            if (ct.IsCancellationRequested) throw;
+            return $"Process tool '{tool.Name}' timed out after 30s.";
+        }
+        catch (Exception ex)
+        {
+            try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { }
+            return $"Process tool error: {ex.Message}";
+        }
+        finally
+        {
+            proc?.Dispose();
+        }
     }
 
     public void SetEnabled(string pluginId, bool enabled)

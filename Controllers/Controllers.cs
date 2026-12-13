@@ -236,6 +236,16 @@ public class ModelsController : ControllerBase
     private readonly AshServer.AI.RagService _ragService;
     private readonly AshServer.AI.AgyCliSubsystem _agy;
     private readonly AshServer.AI.SmartAutoRouter _autoRouter;
+    private readonly AshServer.AI.VoiceService _voice;
+
+    private static readonly HashSet<string> AllowedUploadExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".gif", ".webp",
+        ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".log", ".pdf",
+        ".cs", ".py", ".ts", ".tsx", ".jsx", ".cpp", ".c", ".h", ".hpp",
+        ".go", ".rs", ".java", ".kt", ".rb", ".sh", ".ps1", ".sql", ".css",
+        ".ini", ".toml", ".cfg", ".conf", ".wav", ".mp3", ".ogg", ".m4a"
+    };
 
     public ModelsController(
         AshServer.AI.BackendManager backends, 
@@ -246,7 +256,8 @@ public class ModelsController : ControllerBase
         AshServer.Personality.PersonalityLoader personality,
         AshServer.AI.RagService ragService,
         AshServer.AI.AgyCliSubsystem agy,
-        AshServer.AI.SmartAutoRouter autoRouter)
+        AshServer.AI.SmartAutoRouter autoRouter,
+        AshServer.AI.VoiceService voice)
     {
         _backends = backends;
         _config = config;
@@ -257,6 +268,16 @@ public class ModelsController : ControllerBase
         _ragService = ragService;
         _agy = agy;
         _autoRouter = autoRouter;
+        _voice = voice;
+    }
+
+    private string ResolvePrivateUploadsDir()
+    {
+        var configured = _config["UploadsDir"] ?? _config["Uploads:Directory"];
+        if (!string.IsNullOrWhiteSpace(configured))
+            return Path.IsPathRooted(configured) ? configured : Path.Combine(AppContext.BaseDirectory, configured);
+        var dbDir = Path.GetDirectoryName(Path.GetFullPath(_db.DbPath));
+        return Path.Combine(string.IsNullOrEmpty(dbDir) ? AppContext.BaseDirectory : dbDir, "data", "uploads");
     }
 
     private int UserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -440,69 +461,62 @@ public class ModelsController : ControllerBase
 
     [HttpPost("tts")]
     [Authorize]
-    public async Task<IActionResult> GenerateTts([FromBody] TtsRequest req)
+    public async Task<IActionResult> GenerateTts([FromBody] TtsRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Text))
             return BadRequest(new { error = "Text is required" });
 
-        try
+        // Delegate safely to VoiceService (zero shell invocation / zero hardcoded host paths)
+        var result = await _voice.SynthesizeAsync(req.Text, preferOpusOgg: false, ct);
+        if (!result.Ok || result.AudioBytes == null || result.AudioBytes.Length == 0)
+            return StatusCode(503, new { error = result.Error ?? "TTS engine unavailable." });
+
+        var uploadsDir = ResolvePrivateUploadsDir();
+        Directory.CreateDirectory(uploadsDir);
+        var ext = result.MimeType.Contains("ogg", StringComparison.OrdinalIgnoreCase) ? ".ogg" : ".wav";
+        var filename = $"tts_{Guid.NewGuid().ToString("N")[..12]}{ext}";
+        var outputPath = Path.Combine(uploadsDir, filename);
+        await System.IO.File.WriteAllBytesAsync(outputPath, result.AudioBytes, ct);
+        return Ok(new { url = $"/api/uploads/{filename}", engine = result.Engine });
+    }
+
+    [HttpGet("uploads/{filename}")]
+    [Authorize]
+    public IActionResult GetUploadedFile(string filename)
+    {
+        if (string.IsNullOrWhiteSpace(filename) ||
+            filename.Contains("..", StringComparison.Ordinal) ||
+            filename.Contains('/') ||
+            filename.Contains('\\') ||
+            filename.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return BadRequest(new { error = "Invalid filename." });
+
+        var uploadsDir = Path.GetFullPath(ResolvePrivateUploadsDir());
+        var fullPath = Path.GetFullPath(Path.Combine(uploadsDir, filename));
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!fullPath.StartsWith(uploadsDir + Path.DirectorySeparatorChar, cmp) || !System.IO.File.Exists(fullPath))
+            return NotFound(new { error = "File not found." });
+
+        var ext = Path.GetExtension(filename).ToLowerInvariant();
+        var (mime, allowInline) = ext switch
         {
-            var filename = $"tts_{Guid.NewGuid().ToString("N")[..12]}.wav";
-            var webRoot = _env.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
-            var uploadsDir = Path.Combine(webRoot, "uploads");
-            if (!Directory.Exists(uploadsDir))
-                Directory.CreateDirectory(uploadsDir);
-                
-            var outputPath = Path.Combine(uploadsDir, filename);
+            ".png"  => ("image/png", true),
+            ".jpg" or ".jpeg" => ("image/jpeg", true),
+            ".gif"  => ("image/gif", true),
+            ".webp" => ("image/webp", true),
+            ".wav"  => ("audio/wav", true),
+            ".mp3"  => ("audio/mpeg", true),
+            ".ogg"  => ("audio/ogg", true),
+            ".m4a"  => ("audio/mp4", true),
+            _       => ("application/octet-stream", false)
+        };
 
-            var voiceName = req.Voice ?? "en_US-amy-medium";
-            var modelPath = $@"C:\Users\admin\piper\piper\models\{voiceName}.onnx";
-            var configPath = $@"C:\Users\admin\piper\piper\models\{voiceName}.onnx.json";
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        Response.Headers["Content-Security-Policy"] = "sandbox";
+        if (!allowInline)
+            Response.Headers["Content-Disposition"] = $"attachment; filename=\"{filename}\"";
 
-            if (!System.IO.File.Exists(modelPath))
-            {
-                modelPath = @"C:\Users\admin\piper\piper\models\en_US-amy-medium.onnx";
-                configPath = @"C:\Users\admin\piper\piper\models\en_US-amy-medium.onnx.json";
-            }
-
-            var piperExe = @"C:\Users\admin\piper\piper\piper.exe";
-            if (!System.IO.File.Exists(piperExe))
-                return StatusCode(500, new { error = "piper.exe was not found on the server." });
-
-            var escapedText = req.Text.Replace("\"", "\"\"");
-            
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = $"/c chcp 65001 >nul && echo {escapedText} | \"{piperExe}\" -m \"{modelPath}\" -c \"{configPath}\" -f \"{outputPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardError = true
-            };
-
-            using (var process = System.Diagnostics.Process.Start(psi))
-            {
-                if (process == null)
-                    throw new Exception("Failed to start TTS generator process.");
-
-                var stderr = await process.StandardError.ReadToEndAsync();
-                await process.WaitForExitAsync();
-
-                if (process.ExitCode != 0)
-                {
-                    throw new Exception($"TTS generation process exited with code {process.ExitCode}. Stderr: {stderr}");
-                }
-            }
-
-            if (!System.IO.File.Exists(outputPath))
-                throw new Exception("TTS output file was not created.");
-
-            return Ok(new { url = $"/uploads/{filename}" });
-        }
-        catch (Exception ex)
-        {
-            return StatusCode(500, new { error = ex.Message });
-        }
+        return PhysicalFile(fullPath, mime);
     }
 
     [HttpPost("upload")]
@@ -517,10 +531,13 @@ public class ModelsController : ControllerBase
         if (file == null || file.Length == 0)
             return BadRequest(new { error = "No file provided" });
 
-        var uploadsDir = Path.Combine(_env.WebRootPath, "uploads");
+        var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+        if (string.IsNullOrEmpty(ext) || !AllowedUploadExtensions.Contains(ext))
+            return BadRequest(new { error = $"File type '{ext}' is not permitted for upload." });
+
+        var uploadsDir = ResolvePrivateUploadsDir();
         Directory.CreateDirectory(uploadsDir);
 
-        var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
         var safeName = $"{Guid.NewGuid()}{ext}";
         var fullPath = Path.Combine(uploadsDir, safeName);
 
@@ -528,7 +545,7 @@ public class ModelsController : ControllerBase
             await file.CopyToAsync(stream);
 
         var isImage = ext is ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp";
-        var url = $"/uploads/{safeName}";
+        var url = $"/api/uploads/{safeName}";
 
         string? base64 = null;
         string? textContent = null;
@@ -549,7 +566,11 @@ public class ModelsController : ControllerBase
                 textContent += $"\n\n[... file truncated at 100 KB, {fs.Length:N0} bytes total ...]";
 
             // Trigger background semantic indexing for RAG
-            _ = Task.Run(async () => await _ragService.IndexDocumentAsync(file.FileName, textContent));
+            _ = Task.Run(async () =>
+            {
+                try { await _ragService.IndexDocumentAsync(file.FileName, textContent); }
+                catch { }
+            });
         }
 
         return Ok(new
@@ -1205,32 +1226,32 @@ public class AdminController : ControllerBase
         {
             server = new
             {
-                host = _config["Server:Host"] ?? _config["Host"] ?? "0.0.0.0",
-                port = _config.GetValue("Server:Port", _config.GetValue("Port", 18799)),
-                require_auth = _config.GetValue("Server:RequireAuth", _config.GetValue("RequireAuth", true)),
-                allow_registration = _config.GetValue("Server:AllowRegistration", _config.GetValue("AllowRegistration", true))
+                host = _config["Host"] ?? _config["Server:Host"] ?? "0.0.0.0",
+                port = _config.GetValue("Port", _config.GetValue("Server:Port", 18799)),
+                require_auth = _config.GetValue("RequireAuth", _config.GetValue("Server:RequireAuth", true)),
+                allow_registration = _config.GetValue("AllowRegistration", _config.GetValue("Server:AllowRegistration", true))
             },
             ai = new
             {
-                model = _config["Ai:Model"] ?? _config["DefaultModel"] ?? "",
-                temperature = _config.GetValue("Ai:Temperature", _config.GetValue("DefaultTemperature", 0.7))
+                model = _config["DefaultModel"] ?? _config["Ai:Model"] ?? "",
+                temperature = _config.GetValue("DefaultTemperature", _config.GetValue("Ai:Temperature", 0.7))
             },
             database = new
             {
-                path = _db.DbPath
+                path = _config["DatabasePath"] ?? _db.DbPath
             },
             uploads = new
             {
-                directory = _config["Uploads:Directory"] ?? _config["UploadsDir"] ?? "uploads",
-                max_size_mb = _config.GetValue("Uploads:MaxSizeMb", _config.GetValue("MaxUploadSizeMb", 10))
+                directory = _config["UploadsDir"] ?? _config["Uploads:Directory"] ?? "data/uploads",
+                max_size_mb = _config.GetValue("MaxUploadSizeMb", _config.GetValue("Uploads:MaxSizeMb", 10))
             },
             auth = new
             {
-                token_expiry_hours = _config.GetValue("Auth:TokenExpiryHours", _config.GetValue("TokenExpiryHours", 24))
+                token_expiry_hours = _config.GetValue("TokenExpiryHours", _config.GetValue("Jwt:ExpiryDays", 30) * 24)
             },
             personality = new
             {
-                path = _config["Personality:Path"] ?? _config["PersonalityDir"] ?? "personality"
+                path = _config["PersonalityDir"] ?? _config["Personality:Path"] ?? "personality"
             }
         };
 
@@ -1351,13 +1372,58 @@ public class AdminController : ControllerBase
         }
         else { cfgRoot = new System.Text.Json.Nodes.JsonObject(); }
 
-        // Merge the submitted keys into the config overlay
+        // Map structured Admin UI sections onto canonical PascalCase config.json keys read by Program.cs & AuthService
+        if (body.TryGetPropertyValue("server", out var srvNode) && srvNode is System.Text.Json.Nodes.JsonObject srv)
+        {
+            if (srv.TryGetPropertyValue("host", out var h) && h != null) cfgRoot["Host"] = h.DeepClone();
+            if (srv.TryGetPropertyValue("port", out var p) && p != null) cfgRoot["Port"] = p.DeepClone();
+            if (srv.TryGetPropertyValue("require_auth", out var ra) && ra != null) cfgRoot["RequireAuth"] = ra.DeepClone();
+            if (srv.TryGetPropertyValue("allow_registration", out var ar) && ar != null) cfgRoot["AllowRegistration"] = ar.DeepClone();
+        }
+        if (body.TryGetPropertyValue("ai", out var aiNode) && aiNode is System.Text.Json.Nodes.JsonObject ai)
+        {
+            if (ai.TryGetPropertyValue("model", out var m) && m != null) cfgRoot["DefaultModel"] = m.DeepClone();
+            if (ai.TryGetPropertyValue("temperature", out var t) && t != null) cfgRoot["DefaultTemperature"] = t.DeepClone();
+        }
+        if (body.TryGetPropertyValue("database", out var dbNode) && dbNode is System.Text.Json.Nodes.JsonObject dbObj)
+        {
+            if (dbObj.TryGetPropertyValue("path", out var dp) && dp != null) cfgRoot["DatabasePath"] = dp.DeepClone();
+        }
+        if (body.TryGetPropertyValue("uploads", out var upNode) && upNode is System.Text.Json.Nodes.JsonObject upObj)
+        {
+            if (upObj.TryGetPropertyValue("directory", out var ud) && ud != null) cfgRoot["UploadsDir"] = ud.DeepClone();
+            if (upObj.TryGetPropertyValue("max_size_mb", out var um) && um != null) cfgRoot["MaxUploadSizeMb"] = um.DeepClone();
+        }
+        if (body.TryGetPropertyValue("auth", out var authNode) && authNode is System.Text.Json.Nodes.JsonObject authObj)
+        {
+            if (!cfgRoot.ContainsKey("Jwt") || cfgRoot["Jwt"] is not System.Text.Json.Nodes.JsonObject)
+                cfgRoot["Jwt"] = new System.Text.Json.Nodes.JsonObject();
+            var jwtObj = cfgRoot["Jwt"]!.AsObject();
+            if (authObj.TryGetPropertyValue("jwt_secret", out var js) && js != null && !string.IsNullOrWhiteSpace(js.GetValue<string>()))
+                jwtObj["Secret"] = js.DeepClone();
+            if (authObj.TryGetPropertyValue("token_expiry_hours", out var teh) && teh != null)
+            {
+                cfgRoot["TokenExpiryHours"] = teh.DeepClone();
+                var hours = Math.Max(1, teh.GetValue<int>());
+                jwtObj["ExpiryDays"] = Math.Max(1, (int)Math.Ceiling(hours / 24.0));
+            }
+        }
+        if (body.TryGetPropertyValue("personality", out var persNode) && persNode is System.Text.Json.Nodes.JsonObject persObj)
+        {
+            if (persObj.TryGetPropertyValue("path", out var pp) && pp != null) cfgRoot["PersonalityDir"] = pp.DeepClone();
+        }
+
+        // Preserve any top-level custom keys that aren't one of the mapped UI wrapper objects
+        var mappedWrappers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "server", "ai", "database", "uploads", "auth", "personality" };
         foreach (var kvp in body)
-            cfgRoot[kvp.Key] = kvp.Value?.DeepClone();
+        {
+            if (!mappedWrappers.Contains(kvp.Key))
+                cfgRoot[kvp.Key] = kvp.Value?.DeepClone();
+        }
 
         await System.IO.File.WriteAllTextAsync(path,
             cfgRoot.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-        return Ok(new { ok = true, note = "Saved to config.json — some changes require restart." });
+        return Ok(new { ok = true, note = "Saved to config.json — restart server to apply changes." });
     }
 
     [HttpGet("backends/detect")]
@@ -2408,7 +2474,7 @@ public class ChatProvidersController : ControllerBase
             if (!tpc.ContainsKey("Discord")) tpc["Discord"] = new System.Text.Json.Nodes.JsonObject();
             var disc = tpc["Discord"]!.AsObject();
             disc["Enabled"]       = d.Enabled;
-            if (!IsMasked(d.BotToken))      disc["BotToken"]      = d.BotToken ?? "";
+            if (!string.IsNullOrEmpty(d.BotToken) && !IsMasked(d.BotToken)) disc["BotToken"] = d.BotToken.Trim();
             if (!string.IsNullOrEmpty(d.ApplicationId)) disc["ApplicationId"] = d.ApplicationId;
             disc["CommandPrefix"] = d.CommandPrefix ?? "!";
             disc["StatusText"]    = d.StatusText ?? "";
@@ -2420,9 +2486,9 @@ public class ChatProvidersController : ControllerBase
             if (!tpc.ContainsKey("Slack")) tpc["Slack"] = new System.Text.Json.Nodes.JsonObject();
             var slack = tpc["Slack"]!.AsObject();
             slack["Enabled"]       = sl.Enabled;
-            if (!IsMasked(sl.BotToken))      slack["BotToken"]      = sl.BotToken ?? "";
-            if (!IsMasked(sl.AppToken))      slack["AppToken"]      = sl.AppToken ?? "";
-            if (!IsMasked(sl.SigningSecret)) slack["SigningSecret"] = sl.SigningSecret ?? "";
+            if (!string.IsNullOrEmpty(sl.BotToken) && !IsMasked(sl.BotToken))           slack["BotToken"]      = sl.BotToken.Trim();
+            if (!string.IsNullOrEmpty(sl.AppToken) && !IsMasked(sl.AppToken))           slack["AppToken"]      = sl.AppToken.Trim();
+            if (!string.IsNullOrEmpty(sl.SigningSecret) && !IsMasked(sl.SigningSecret)) slack["SigningSecret"] = sl.SigningSecret.Trim();
         }
 
         // Telegram
@@ -2431,7 +2497,7 @@ public class ChatProvidersController : ControllerBase
             if (!tpc.ContainsKey("Telegram")) tpc["Telegram"] = new System.Text.Json.Nodes.JsonObject();
             var tel = tpc["Telegram"]!.AsObject();
             tel["Enabled"]    = tg.Enabled;
-            if (!IsMasked(tg.BotToken)) tel["BotToken"]   = tg.BotToken ?? "";
+            if (!string.IsNullOrEmpty(tg.BotToken) && !IsMasked(tg.BotToken)) tel["BotToken"] = tg.BotToken.Trim();
             tel["WebhookUrl"] = tg.WebhookUrl ?? "";
         }
 

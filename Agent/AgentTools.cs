@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AshServer.Auth;
 
 namespace AshServer.Agent;
 
@@ -7,7 +8,7 @@ namespace AshServer.Agent;
 
 public static class AgentTools
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient Http = SafeHttpClient.CreateClient(TimeSpan.FromSeconds(15), allowLoopback: false);
 
     public static readonly JsonElement ToolDefinitions = JsonSerializer.Deserialize<JsonElement>("""
         [
@@ -69,28 +70,31 @@ public static class AgentTools
 
     public static bool IsBuiltinTool(string name) => BuiltinToolNames.Contains(name);
 
-    public static async Task<string> Execute(string toolName, JsonElement args)
+    public static async Task<string> Execute(string toolName, JsonElement args, CancellationToken ct = default)
     {
         return toolName switch
         {
-            "web_search" => await WebSearch(args.TryGetProperty("query", out var q) ? q.GetString()! : ""),
-            "fetch_url"  => await FetchUrl(args.TryGetProperty("url", out var u) ? u.GetString()! : ""),
-            "calculate"  => Calculate(args.TryGetProperty("expression", out var e) ? e.GetString()! : ""),
+            "web_search" => await WebSearch(args.TryGetProperty("query", out var q) && q.ValueKind == JsonValueKind.String ? q.GetString()! : "", ct),
+            "fetch_url"  => await FetchUrl(args.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString()! : "", ct),
+            "calculate"  => Calculate(args.TryGetProperty("expression", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString()! : ""),
             "get_time"   => GetTime(),
             _            => $"Unknown tool: {toolName}"
         };
     }
 
-    private static async Task<string> WebSearch(string query)
+    private static async Task<string> WebSearch(string query, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(query)) return "No query provided.";
         try
         {
-            var url = $"https://lite.duckduckgo.com/lite/?q={Uri.EscapeDataString(query)}";
-            var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Add("User-Agent", "Mozilla/5.0 (compatible; AshServer/1.0)");
-            var resp = await Http.SendAsync(req);
-            var html = await resp.Content.ReadAsStringAsync();
+            var url = new Uri($"https://lite.duckduckgo.com/lite/?q={Uri.EscapeDataString(query)}");
+            using var resp = await SafeHttpClient.SendFollowingSafeRedirectsAsync(Http, url, target =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, target);
+                req.Headers.Add("User-Agent", "Mozilla/5.0 (compatible; HavenServer/2.1)");
+                return req;
+            }, allowLoopback: false, maxRedirects: 2, ct: ct);
+            var html = await resp.Content.ReadAsStringAsync(ct);
 
             // Extract result links and snippets via regex
             var links = Regex.Matches(html, @"<a[^>]+class=""result-link""[^>]*href=""([^""]+)""[^>]*>([^<]+)</a>");
@@ -111,23 +115,31 @@ public static class AgentTools
                 ? $"Search results for \"{query}\":\n\n" + string.Join("\n\n", results)
                 : $"No results found for \"{query}\"";
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             return $"Search failed: {ex.Message}";
         }
     }
 
-    private static async Task<string> FetchUrl(string url)
+    public static async Task<string> FetchUrl(string url, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(url)) return "No URL provided.";
+        var (allowed, uri, reason) = await SafeHttpClient.ValidateUrlAsync(url, allowLoopback: false, ct);
+        if (!allowed || uri == null)
+            return $"Fetch blocked: {reason}";
+
         try
         {
-            var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-            req.Headers.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            
-            var resp = await Http.SendAsync(req);
-            var html = await resp.Content.ReadAsStringAsync();
+            using var resp = await SafeHttpClient.SendFollowingSafeRedirectsAsync(Http, uri, target =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, target);
+                req.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+                req.Headers.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                return req;
+            }, allowLoopback: false, maxRedirects: 3, ct: ct);
+
+            var html = await resp.Content.ReadAsStringAsync(ct);
 
             // 1. Remove non-content blocks (scripts, styles, head, header, footer, nav)
             html = Regex.Replace(html, @"<(script|style|head|header|footer|nav)\b[^>]*>.*?</\1>", "", RegexOptions.Singleline | RegexOptions.IgnoreCase);
@@ -156,6 +168,7 @@ public static class AgentTools
             // Return up to 6000 characters for more context, with a truncation note
             return text.Length > 6000 ? text[..6000] + "\n\n[Content truncated for length...]" : text;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             return $"Fetch failed: {ex.Message}";
@@ -170,7 +183,8 @@ public static class AgentTools
             // Only allow safe math characters
             if (!Regex.IsMatch(expression, @"^[\d\s\+\-\*\/\.\(\)\%\^]+$"))
                 return "Expression contains invalid characters.";
-            var result = new System.Data.DataTable().Compute(expression, null);
+            using var dt = new System.Data.DataTable();
+            var result = dt.Compute(expression, null);
             return $"{expression} = {result}";
         }
         catch (Exception ex)

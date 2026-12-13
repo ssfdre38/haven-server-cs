@@ -1,6 +1,7 @@
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.IdentityModel.Tokens;
 using AshServer.Data;
 using AshServer.Models;
@@ -9,9 +10,11 @@ namespace AshServer.Auth;
 
 public class AuthService
 {
+    private static readonly Regex ValidUsernameRegex = new(@"^[a-zA-Z0-9._-]{2,64}$", RegexOptions.Compiled);
     private readonly Database _db;
     private readonly string _jwtSecret;
     private readonly int _tokenExpiryDays;
+    private readonly SemaphoreSlim _registerLock = new(1, 1);
 
     public AuthService(Database db, IConfiguration config)
     {
@@ -20,27 +23,46 @@ public class AuthService
         _tokenExpiryDays = config.GetValue("Jwt:ExpiryDays", 30);
     }
 
+    public static bool IsValidUsername(string? username)
+    {
+        if (string.IsNullOrWhiteSpace(username)) return false;
+        var trimmed = username.Trim();
+        if (trimmed.Contains("..", StringComparison.Ordinal)) return false;
+        return ValidUsernameRegex.IsMatch(trimmed);
+    }
+
     public string HashPassword(string password) => BCrypt.Net.BCrypt.HashPassword(password);
 
     public bool VerifyPassword(string password, string hash) => BCrypt.Net.BCrypt.Verify(password, hash);
 
     public async Task<(User? user, string? error)> Register(string username, string password, string? email)
     {
-        if (string.IsNullOrWhiteSpace(username) || username.Length < 2)
+        var cleanUser = username?.Trim() ?? "";
+        if (cleanUser.Length < 2)
             return (null, "Username must be at least 2 characters");
+        if (!IsValidUsername(cleanUser))
+            return (null, "Username may only contain letters, numbers, dots, underscores, and hyphens (2-64 chars, no '..').");
         if (string.IsNullOrWhiteSpace(password) || password.Length < 6)
             return (null, "Password must be at least 6 characters");
 
-        var existing = await _db.GetUserByUsername(username);
-        if (existing != null) return (null, "Username already taken");
+        await _registerLock.WaitAsync();
+        try
+        {
+            var existing = await _db.GetUserByUsername(cleanUser);
+            if (existing != null) return (null, "Username already taken");
 
-        // First user ever becomes admin
-        var count = await _db.CountUsers();
-        var isAdmin = count == 0;
+            // First user ever becomes admin (serialized to prevent concurrent race)
+            var count = await _db.CountUsers();
+            var isAdmin = count == 0;
 
-        var hash = HashPassword(password);
-        var user = await _db.CreateUser(username, hash, email, isAdmin);
-        return (user, null);
+            var hash = HashPassword(password);
+            var user = await _db.CreateUser(cleanUser, hash, email?.Trim(), isAdmin);
+            return (user, null);
+        }
+        finally
+        {
+            _registerLock.Release();
+        }
     }
 
     public async Task<(User? user, string? error)> Login(string username, string password)

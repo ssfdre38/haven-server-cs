@@ -2335,8 +2335,8 @@ async function loadUsers() {
       ).join(' ') || '<span class="badge badge-muted">user</span>';
       return `<tr>
         <td class="txt-muted">${u.id}</td>
-        <td><strong>${u.username}</strong></td>
-        <td class="txt-muted">${u.email ?? '—'}</td>
+        <td><strong>${escHtml(u.username)}</strong></td>
+        <td class="txt-muted">${escHtml(u.email ?? '—')}</td>
         <td>${u.is_admin ? '<span class="badge badge-accent">Admin</span>' : ''} ${roleBadges}</td>
         <td class="txt-muted">${formatDate(u.created_at)}</td>
         <td class="txt-muted">${formatDate(u.last_login, 'Never')}</td>
@@ -2608,7 +2608,7 @@ async function loadAnalytics() {
     if (data.active_users?.length) {
       tbody.innerHTML = data.active_users.map(u => `
         <tr>
-          <td><strong>${u.username}</strong></td>
+          <td><strong>${escHtml(u.username)}</strong></td>
           <td>${u.message_count || 0}</td>
           <td class="txt-muted">${formatDate(u.last_message, 'Never')}</td>
         </tr>`).join('');
@@ -2859,8 +2859,8 @@ async function saveConfig() {
     const config = JSON.parse(document.getElementById('config-editor').value);
     const resp = await fetch('/api/admin/config', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(config) });
     const result = await resp.json();
-    if (!resp.ok) throw new Error(result.detail || 'Save failed');
-    toast(result.message || 'Configuration saved');
+    if (!resp.ok) throw new Error(result.error || result.detail || 'Save failed');
+    toast(result.note || result.message || 'Configuration saved');
   } catch (err) { toast('Error: ' + err.message, 'error'); }
 }
 
@@ -2981,8 +2981,8 @@ async function saveConfigFromMenu(event) {
     if (!config.auth.jwt_secret) delete config.auth.jwt_secret;
     const resp = await fetch('/api/admin/config', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(config) });
     const result = await resp.json();
-    if (!resp.ok) throw new Error(result.detail || 'Save failed');
-    toast(result.message || 'Configuration saved — restart server to apply');
+    if (!resp.ok) throw new Error(result.error || result.detail || 'Save failed');
+    toast(result.note || result.message || 'Configuration saved — restart server to apply');
     btn.textContent = 'Saved!';
     setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
     loadStats();

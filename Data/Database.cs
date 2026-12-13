@@ -1222,20 +1222,41 @@ public class Database
     public Task<(int UserId, string Provider)?> ConsumeLinkCode(string code) => Task.Run<(int, string)?>(() =>
     {
         using var conn = Open();
-        using var sel  = conn.CreateCommand();
+        using var tx = conn.BeginTransaction();
+        using var sel = conn.CreateCommand();
+        sel.Transaction = tx;
         sel.CommandText = "SELECT user_id, provider, expires_at, used FROM link_codes WHERE code = $code";
         sel.Parameters.AddWithValue("$code", code);
-        using var r = sel.ExecuteReader();
-        if (!r.Read()) return null;
-        if (r.GetInt32(3) == 1) return null;
-        if (DateTime.Parse(r.GetString(2)) < DateTime.UtcNow) return null;
-        var uid = r.GetInt32(0);
-        var prov = r.GetString(1);
-        r.Close();
+        int uid;
+        string prov;
+        string expiresRaw;
+        using (var r = sel.ExecuteReader())
+        {
+            if (!r.Read()) return null;
+            if (r.GetInt32(3) == 1) return null;
+            uid = r.GetInt32(0);
+            prov = r.GetString(1);
+            expiresRaw = r.GetString(2);
+        }
+
+        if (!DateTimeOffset.TryParse(
+                expiresRaw,
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind | System.Globalization.DateTimeStyles.AssumeUniversal,
+                out var expiresAtUtc) ||
+            expiresAtUtc < DateTimeOffset.UtcNow)
+        {
+            return null;
+        }
+
         using var upd = conn.CreateCommand();
-        upd.CommandText = "UPDATE link_codes SET used = 1 WHERE code = $code";
+        upd.Transaction = tx;
+        upd.CommandText = "UPDATE link_codes SET used = 1 WHERE code = $code AND used = 0";
         upd.Parameters.AddWithValue("$code", code);
-        upd.ExecuteNonQuery();
+        if (upd.ExecuteNonQuery() != 1)
+            return null;
+
+        tx.Commit();
         return (uid, prov);
     });
 

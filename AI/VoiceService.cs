@@ -197,8 +197,22 @@ public sealed class VoiceService
                 };
                 using var proc = Process.Start(psi);
                 if (proc == null) return new VoiceTranscribeResult(false, "", "whisper_cli", "Failed to start whisper-cli.");
-                var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
-                await proc.WaitForExitAsync(ct);
+                using var sttTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                sttTimeout.CancelAfter(TimeSpan.FromSeconds(60));
+                string stdout;
+                try
+                {
+                    var stdoutTask = proc.StandardOutput.ReadToEndAsync(sttTimeout.Token);
+                    var stderrTask = proc.StandardError.ReadToEndAsync(sttTimeout.Token);
+                    await Task.WhenAll(stdoutTask, stderrTask);
+                    await proc.WaitForExitAsync(sttTimeout.Token);
+                    stdout = stdoutTask.Result;
+                }
+                catch
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    throw;
+                }
 
                 var cleaned = string.Join(" ", stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(l => l.Trim()));
                 return new VoiceTranscribeResult(!string.IsNullOrWhiteSpace(cleaned), cleaned, "whisper_cli",
@@ -322,18 +336,36 @@ public sealed class VoiceService
         var psi = new ProcessStartInfo
         {
             FileName = PiperPath!,
-            Arguments = $"--model \"{PiperModelPath}\" --output_file \"{wavPath}\"",
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardInput = true,
+            RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        psi.ArgumentList.Add("--model");
+        psi.ArgumentList.Add(PiperModelPath!);
+        psi.ArgumentList.Add("--output_file");
+        psi.ArgumentList.Add(wavPath);
+
         using var p = Process.Start(psi);
         if (p == null) return false;
-        await p.StandardInput.WriteLineAsync(text);
-        p.StandardInput.Close();
-        await p.WaitForExitAsync(ct);
-        return p.ExitCode == 0;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(45));
+        try
+        {
+            var outDrain = p.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var errDrain = p.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await p.StandardInput.WriteLineAsync(text);
+            p.StandardInput.Close();
+            await Task.WhenAll(outDrain, errDrain);
+            await p.WaitForExitAsync(timeoutCts.Token);
+            return p.ExitCode == 0;
+        }
+        catch
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            return false;
+        }
     }
 
     private async Task<bool> RunWindowsSapiAsync(string text, string wavPath, CancellationToken ct)
@@ -347,6 +379,7 @@ public sealed class VoiceService
 
     private static async Task<bool> RunProcessAsync(string fileName, string args, CancellationToken ct)
     {
+        Process? p = null;
         try
         {
             var psi = new ProcessStartInfo
@@ -358,14 +391,25 @@ public sealed class VoiceService
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            using var p = Process.Start(psi);
+            p = Process.Start(psi);
             if (p == null) return false;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+            var outDrain = p.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var errDrain = p.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await Task.WhenAll(outDrain, errDrain);
             await p.WaitForExitAsync(timeoutCts.Token);
             return p.ExitCode == 0;
         }
-        catch { return false; }
+        catch
+        {
+            try { if (p is { HasExited: false }) p.Kill(entireProcessTree: true); } catch { }
+            return false;
+        }
+        finally
+        {
+            p?.Dispose();
+        }
     }
 
     private static string CleanTextForSpeech(string raw)
