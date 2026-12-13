@@ -38,6 +38,7 @@ public sealed class ReminderSchedulerService : BackgroundService
     private readonly ChatHandler _chat;
     private readonly WhatsAppBot _whatsapp;
     private readonly ILogger<ReminderSchedulerService> _log;
+    private readonly SemaphoreSlim _tickLock = new(1, 1);
 
     public ReminderSchedulerService(
         Database db,
@@ -151,41 +152,66 @@ public sealed class ReminderSchedulerService : BackgroundService
 
     public async Task<int> ProcessDueRemindersAsync(CancellationToken ct = default)
     {
-        var now = DateTimeOffset.UtcNow;
-        var due = await _db.GetDueReminders(now);
-        if (due.Count == 0) return 0;
+        if (!await _tickLock.WaitAsync(0, ct))
+            return 0;
 
-        int delivered = 0;
-        foreach (var rem in due)
+        try
         {
-            try
-            {
-                await DeliverNotificationAsync(
-                    title: "⏰ Haven Reminder",
-                    message: rem.Message,
-                    channel: rem.ChannelProvider,
-                    target: rem.ChannelTarget,
-                    imageBase64: null,
-                    reminderId: rem.Id,
-                    ct: ct);
+            var now = DateTimeOffset.UtcNow;
+            var due = await _db.GetDueReminders(now);
+            if (due.Count == 0) return 0;
 
-                if (rem.IntervalSeconds > 0)
-                {
-                    var next = now.AddSeconds(rem.IntervalSeconds);
-                    await _db.RescheduleReminder(rem.Id, next);
-                }
-                else
-                {
-                    await _db.MarkReminderSent(rem.Id);
-                }
-                delivered++;
-            }
-            catch (Exception ex)
+            int delivered = 0;
+            foreach (var rem in due)
             {
-                _log.LogError(ex, "[reminders] Failed delivering reminder #{Id}", rem.Id);
+                try
+                {
+                    var (webSent, waSent, detail) = await DeliverNotificationAsync(
+                        title: "⏰ Haven Reminder",
+                        message: rem.Message,
+                        channel: rem.ChannelProvider ?? "all",
+                        target: rem.ChannelTarget,
+                        imageBase64: null,
+                        reminderId: rem.Id,
+                        userId: rem.UserId > 0 ? rem.UserId : null,
+                        ct: ct);
+
+                    var ch = (rem.ChannelProvider ?? "all").Trim().ToLowerInvariant();
+                    var succeeded = ch switch
+                    {
+                        "whatsapp" => waSent,
+                        "web" => webSent,
+                        _ => webSent || waSent
+                    };
+
+                    if (!succeeded)
+                    {
+                        _log.LogWarning("[reminders] Deferred reminder #{Id} (no active delivery channel succeeded: {Detail})", rem.Id, detail);
+                        continue;
+                    }
+
+                    if (rem.IntervalSeconds > 0)
+                    {
+                        var next = now.AddSeconds(rem.IntervalSeconds);
+                        await _db.RescheduleReminder(rem.Id, next);
+                    }
+                    else
+                    {
+                        await _db.MarkReminderSent(rem.Id);
+                    }
+                    delivered++;
+                }
+                catch (Exception ex)
+                {
+                    _log.LogError(ex, "[reminders] Failed delivering reminder #{Id}", rem.Id);
+                }
             }
+            return delivered;
         }
-        return delivered;
+        finally
+        {
+            _tickLock.Release();
+        }
     }
 
     public async Task<(bool WebSent, bool WhatsAppSent, string Detail)> DeliverNotificationAsync(
@@ -195,17 +221,18 @@ public sealed class ReminderSchedulerService : BackgroundService
         string? target = null,
         string? imageBase64 = null,
         int? reminderId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int? userId = null)
     {
         var ch = (channel ?? "all").Trim().ToLowerInvariant();
         bool webSent = false;
         bool waSent = false;
         var notes = new List<string>();
 
-        // 1. Real-time Web UI & Android WebSocket push
+        // 1. Real-time Web UI & Android WebSocket push (strictly scoped to reminder owner when userId is set)
         if (ch is "web" or "all")
         {
-            await _chat.BroadcastNotificationAsync(new
+            var payload = new
             {
                 type = "reminder",
                 id = reminderId,
@@ -213,17 +240,35 @@ public sealed class ReminderSchedulerService : BackgroundService
                 content = message,
                 image_base64 = imageBase64,
                 timestamp_utc = DateTimeOffset.UtcNow.ToString("o")
-            });
-            webSent = true;
-            notes.Add("web_ws");
+            };
+
+            if (userId.HasValue && userId.Value > 0)
+            {
+                var count = await _chat.SendToUserAsync(userId.Value, payload);
+                webSent = count > 0;
+                notes.Add(webSent ? $"web_ws(user:{userId.Value},sockets:{count})" : $"web_ws(user:{userId.Value},offline)");
+            }
+            else
+            {
+                var openBefore = _chat.CountOpenSockets();
+                await _chat.BroadcastNotificationAsync(payload);
+                webSent = openBefore > 0;
+                notes.Add(webSent ? "web_ws(broadcast)" : "web_ws(no_clients)");
+            }
         }
 
         // 2. WhatsApp proactive delivery (Cloud API, external bridge, or managed QR bridge)
         if (ch is "whatsapp" or "all")
         {
             var dest = target?.Trim();
-            if (string.IsNullOrWhiteSpace(dest) && _whatsapp.AllowedNumbers.Count > 0)
+            if (string.IsNullOrWhiteSpace(dest) && userId.HasValue && userId.Value > 0)
+            {
+                dest = await _db.GetExternalIdForUser(userId.Value, "whatsapp");
+            }
+            if (string.IsNullOrWhiteSpace(dest) && (!userId.HasValue || userId.Value <= 0) && _whatsapp.AllowedNumbers.Count > 0)
+            {
                 dest = _whatsapp.AllowedNumbers.First();
+            }
 
             if (!string.IsNullOrWhiteSpace(dest) && _whatsapp.Enabled)
             {

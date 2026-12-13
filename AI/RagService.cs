@@ -15,6 +15,7 @@ public class DocumentChunk
     public string Content { get; set; } = string.Empty;
     public float[]? Embedding { get; set; }
     public double Similarity { get; set; }
+    public int OwnerUserId { get; set; }
 }
 
 public sealed record IndexedDocumentSummary(
@@ -22,7 +23,8 @@ public sealed record IndexedDocumentSummary(
     string Filename,
     int ChunkCount,
     int EmbeddedChunkCount,
-    int TotalChars
+    int TotalChars,
+    int OwnerUserId = 0
 );
 
 /// <summary>
@@ -55,7 +57,7 @@ public partial class RagService
     }
 
     public async Task<(string DocumentId, int ChunkCount, int EmbeddedCount)> IndexDocumentAsync(
-        string filename, string content, CancellationToken ct = default)
+        string filename, string content, CancellationToken ct = default, int ownerUserId = 0)
     {
         var documentId = Guid.NewGuid().ToString("N")[..12];
         var chunks = ChunkText(content, chunkSize: 800, overlap: 120);
@@ -66,6 +68,7 @@ public partial class RagService
 
         foreach (var chunkText in chunks)
         {
+            ct.ThrowIfCancellationRequested();
             float[]? embedding = null;
             if (embeddingsAvailable)
             {
@@ -82,25 +85,27 @@ public partial class RagService
                         embeddingsAvailable = false;
                     }
                 }
+                catch (OperationCanceledException) { throw; }
                 catch
                 {
                     embeddingsAvailable = false;
                 }
             }
 
-            await SaveChunkAsync(documentId, filename, chunkText, embedding);
+            await SaveChunkAsync(documentId, filename, chunkText, embedding, ownerUserId);
         }
 
-        Console.WriteLine($"[rag] Indexed '{filename}' ({chunks.Count} chunks, {embeddedCount} vector-embedded, hybrid lexical ready).");
+        Console.WriteLine($"[rag] Indexed '{filename}' ({chunks.Count} chunks, {embeddedCount} vector-embedded, owner={ownerUserId}, hybrid lexical ready).");
         return (documentId, chunks.Count, embeddedCount);
     }
 
     public async Task<List<DocumentChunk>> SearchAsync(
-        string query, string? filename = null, int limit = 4, CancellationToken ct = default)
+        string query, string? filename = null, int limit = 4, CancellationToken ct = default,
+        int? ownerUserId = null, bool isAdmin = true)
     {
         if (string.IsNullOrWhiteSpace(query)) return [];
 
-        var candidates = await GetChunksAsync(filename);
+        var candidates = await GetChunksAsync(filename, ownerUserId, isAdmin);
         if (candidates.Count == 0) return [];
 
         var hasAnyVectors = candidates.Any(c => c.Embedding is { Length: > 0 });
@@ -154,19 +159,34 @@ public partial class RagService
             .ToList();
     }
 
-    public async Task<List<IndexedDocumentSummary>> ListDocumentsAsync()
+    public async Task<List<IndexedDocumentSummary>> ListDocumentsAsync(int? ownerUserId = null, bool isAdmin = true)
     {
         return await Task.Run(() =>
         {
             using var conn = _db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
+            var where = "";
+            if (!isAdmin)
+            {
+                if (ownerUserId.HasValue && ownerUserId.Value > 0)
+                {
+                    where = "WHERE owner_user_id = $uid OR owner_user_id = 0";
+                    cmd.Parameters.AddWithValue("$uid", ownerUserId.Value);
+                }
+                else
+                {
+                    where = "WHERE owner_user_id = 0";
+                }
+            }
+            cmd.CommandText = $"""
                 SELECT document_id,
                        filename,
                        COUNT(*) AS chunk_count,
                        SUM(CASE WHEN embedding IS NOT NULL AND length(embedding) > 0 THEN 1 ELSE 0 END) AS embedded_count,
-                       SUM(length(content)) AS total_chars
+                       SUM(length(content)) AS total_chars,
+                       MAX(owner_user_id) AS owner_user_id
                 FROM document_chunks
+                {where}
                 GROUP BY document_id, filename
                 ORDER BY MIN(id) DESC
                 """;
@@ -179,20 +199,32 @@ public partial class RagService
                     Filename: r.GetString(1),
                     ChunkCount: r.GetInt32(2),
                     EmbeddedChunkCount: r.IsDBNull(3) ? 0 : r.GetInt32(3),
-                    TotalChars: r.IsDBNull(4) ? 0 : r.GetInt32(4)
+                    TotalChars: r.IsDBNull(4) ? 0 : r.GetInt32(4),
+                    OwnerUserId: r.IsDBNull(5) ? 0 : r.GetInt32(5)
                 ));
             }
             return list;
         });
     }
 
-    public async Task<int> DeleteDocumentAsync(string documentIdOrFilename)
+    public async Task<int> DeleteDocumentAsync(string documentIdOrFilename, int? ownerUserId = null, bool isAdmin = true)
     {
         return await Task.Run(() =>
         {
+            if (!isAdmin && (!ownerUserId.HasValue || ownerUserId.Value <= 0))
+                return 0;
+
             using var conn = _db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM document_chunks WHERE document_id = $k OR filename = $k";
+            if (isAdmin)
+            {
+                cmd.CommandText = "DELETE FROM document_chunks WHERE document_id = $k OR filename = $k";
+            }
+            else
+            {
+                cmd.CommandText = "DELETE FROM document_chunks WHERE (document_id = $k OR filename = $k) AND owner_user_id = $uid";
+                cmd.Parameters.AddWithValue("$uid", ownerUserId!.Value);
+            }
             cmd.Parameters.AddWithValue("$k", documentIdOrFilename);
             return cmd.ExecuteNonQuery();
         });
@@ -440,7 +472,7 @@ public partial class RagService
 
     // ── Database Operations ──────────────────────────────────────────────────
 
-    private async Task SaveChunkAsync(string documentId, string filename, string content, float[]? embedding)
+    private async Task SaveChunkAsync(string documentId, string filename, string content, float[]? embedding, int ownerUserId = 0)
     {
         byte[]? byteBuffer = null;
         if (embedding is { Length: > 0 })
@@ -454,33 +486,46 @@ public partial class RagService
             using var conn = _db.Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO document_chunks (document_id, filename, content, embedding)
-                VALUES ($d, $f, $c, $e)
+                INSERT INTO document_chunks (document_id, filename, content, embedding, owner_user_id)
+                VALUES ($d, $f, $c, $e, $uid)
                 """;
             cmd.Parameters.AddWithValue("$d", documentId);
             cmd.Parameters.AddWithValue("$f", filename);
             cmd.Parameters.AddWithValue("$c", content);
             cmd.Parameters.AddWithValue("$e", (object?)byteBuffer ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$uid", Math.Max(0, ownerUserId));
             cmd.ExecuteNonQuery();
         });
     }
 
-    private async Task<List<DocumentChunk>> GetChunksAsync(string? filename = null)
+    private async Task<List<DocumentChunk>> GetChunksAsync(string? filename = null, int? ownerUserId = null, bool isAdmin = true)
     {
         return await Task.Run(() =>
         {
             using var conn = _db.Open();
             using var cmd = conn.CreateCommand();
 
-            if (string.IsNullOrEmpty(filename))
+            var conditions = new List<string>();
+            if (!string.IsNullOrEmpty(filename))
             {
-                cmd.CommandText = "SELECT id, document_id, filename, content, embedding FROM document_chunks";
-            }
-            else
-            {
-                cmd.CommandText = "SELECT id, document_id, filename, content, embedding FROM document_chunks WHERE filename = $f";
+                conditions.Add("filename = $f");
                 cmd.Parameters.AddWithValue("$f", filename);
             }
+            if (!isAdmin)
+            {
+                if (ownerUserId.HasValue && ownerUserId.Value > 0)
+                {
+                    conditions.Add("(owner_user_id = $uid OR owner_user_id = 0)");
+                    cmd.Parameters.AddWithValue("$uid", ownerUserId.Value);
+                }
+                else
+                {
+                    conditions.Add("owner_user_id = 0");
+                }
+            }
+
+            var whereClause = conditions.Count > 0 ? " WHERE " + string.Join(" AND ", conditions) : "";
+            cmd.CommandText = $"SELECT id, document_id, filename, content, embedding, owner_user_id FROM document_chunks{whereClause}";
 
             using var r = cmd.ExecuteReader();
             var list = new List<DocumentChunk>();
@@ -491,7 +536,8 @@ public partial class RagService
                     Id = r.GetInt32(0),
                     DocumentId = r.GetString(1),
                     Filename = r.GetString(2),
-                    Content = r.GetString(3)
+                    Content = r.GetString(3),
+                    OwnerUserId = r.IsDBNull(5) ? 0 : r.GetInt32(5)
                 };
 
                 if (!r.IsDBNull(4))

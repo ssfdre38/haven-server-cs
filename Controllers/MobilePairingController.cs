@@ -1,8 +1,10 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using System.Collections.Concurrent;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text;
 using System.IdentityModel.Tokens.Jwt;
@@ -143,6 +145,7 @@ public class MobilePairingController : ControllerBase
         });
     }
 
+    [EnableRateLimiting("auth")]
     [HttpPost("api/auth/mobile/pair/confirm")]
     public async Task<IActionResult> ConfirmPairing([FromBody] JsonElement body)
     {
@@ -189,13 +192,15 @@ public class MobilePairingController : ControllerBase
         });
     }
 
-    private string GeneratePairingCode()
+    private static string GeneratePairingCode()
     {
-        // Alphanumeric subset excluding confusing characters (I, O, 1, 0)
+        // Alphanumeric subset excluding confusing characters (I, O, 1, 0), generated via CSPRNG
         const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        var random = new Random();
-        return new string(Enumerable.Repeat(chars, 6)
-            .Select(s => s[random.Next(s.Length)]).ToArray());
+        return string.Create(6, chars, static (span, alphabet) =>
+        {
+            for (int i = 0; i < span.Length; i++)
+                span[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
+        });
     }
 
     private string GenerateLongLivedToken(User user)
@@ -203,11 +208,13 @@ public class MobilePairingController : ControllerBase
         var secret = _config["Jwt:Secret"] ?? throw new InvalidOperationException("Jwt:Secret not configured");
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
         var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+        var tokenVersion = _db.GetUserTokenVersionSync(user.Id);
         var claims = new[]
         {
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim(ClaimTypes.Name, user.Username),
             new Claim("is_admin", user.IsAdmin ? "true" : "false"),
+            new Claim("tv", tokenVersion.ToString()),
             new Claim("client_type", "mobile")
         };
         var token = new JwtSecurityToken(

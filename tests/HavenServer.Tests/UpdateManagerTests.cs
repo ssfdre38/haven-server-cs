@@ -108,6 +108,19 @@ public sealed class UpdateManagerTests
             var ex = Assert.Throws<InvalidOperationException>(() => UpdateManager.ExtractZipSafely(badZip, badDst));
             Assert.Contains("Zip-Slip", ex.Message);
             Assert.False(File.Exists(Path.Combine(root, "escaped.txt")));
+
+            // 3. Unix symbolic link archive entry (S_IFLNK = 0xA000) must be blocked
+            var symZip = Path.Combine(root, "symlink.zip");
+            var symDst = Path.Combine(root, "symlink_out");
+            using (var za = ZipFile.Open(symZip, ZipArchiveMode.Create))
+            {
+                var e = za.CreateEntry("link.txt");
+                e.ExternalAttributes = unchecked((int)(0xA1FFu << 16));
+                using var w = new StreamWriter(e.Open());
+                w.Write("/etc/passwd");
+            }
+            var symEx = Assert.Throws<InvalidOperationException>(() => UpdateManager.ExtractZipSafely(symZip, symDst));
+            Assert.Contains("Symbolic link", symEx.Message);
         }
         finally
         {

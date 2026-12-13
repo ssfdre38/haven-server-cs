@@ -67,13 +67,14 @@ public class IdentityResolver
                 provider, externalId, identity.UserId, user.Username, perms.Count);
 
             return new ResolvedIdentity(
-                UserId:       identity.UserId,
-                Username:     user.Username,
-                Permissions:  perms,
-                IsLinked:     true,
-                AgentAllowed: agentAllowed,
-                MaxTurns:     maxTurns,
-                DenyReason:   ""
+                UserId:        identity.UserId,
+                Username:      user.Username,
+                Permissions:   perms,
+                IsLinked:      true,
+                AgentAllowed:  agentAllowed,
+                MaxTurns:      maxTurns,
+                DenyReason:    "",
+                ToolAllowlist: toolAllowlist
             );
         }
 
@@ -102,13 +103,14 @@ public class IdentityResolver
             provider, externalId, channel.UnlinkedRoleId);
 
         return new ResolvedIdentity(
-            UserId:       null,
-            Username:     externalUsername,
-            Permissions:  perms,
-            IsLinked:     false,
-            AgentAllowed: channel.AgentEnabled && perms.Contains(Permissions.AgentMode),
-            MaxTurns:     Math.Min(channel.MaxTurns, 3), // cap unlinked users lower
-            DenyReason:   ""
+            UserId:        null,
+            Username:      externalUsername,
+            Permissions:   perms,
+            IsLinked:      false,
+            AgentAllowed:  channel.AgentEnabled && perms.Contains(Permissions.AgentMode),
+            MaxTurns:      Math.Min(channel.MaxTurns, 3), // cap unlinked users lower
+            DenyReason:    "",
+            ToolAllowlist: channel.ToolAllowlist ?? []
         );
     }
 

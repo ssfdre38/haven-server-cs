@@ -127,7 +127,8 @@ public sealed class TelegramBot : BackgroundService
                 conversationId: conversationId,
                 agentEnabled:   identity.AgentAllowed,
                 maxTurns:       identity.MaxTurns,
-                ct:             ct);
+                ct:             ct,
+                toolAllowlist:  identity.ToolAllowlist);
 
             if (string.IsNullOrWhiteSpace(response)) response = "…";
 

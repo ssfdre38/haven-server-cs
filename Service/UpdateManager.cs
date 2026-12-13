@@ -498,18 +498,16 @@ public sealed class UpdateManager
 
         var zipPath = Path.Combine(tempDir, assetName);
 
-        // 1. Resolve authoritative expected SHA-256 from the release's SHA256SUMS manifest(s)
+        // 1. Resolve authoritative expected SHA-256 from the release's SHA256SUMS manifest(s) — fail closed!
         UpdateProgress("downloading", "Fetching release checksums...", 2);
-        var expectedSha = await ResolveAuthoritativeSha256Async(downloadUrl, assetName, clientExpectedSha);
-        if (!string.IsNullOrWhiteSpace(expectedSha))
+        var expectedSha = await ResolveAuthoritativeSha256Async(downloadUrl, assetName);
+        if (!IsValidSha256Hex(expectedSha))
         {
-            SetExpectedSha(expectedSha);
-            AppendLog($"Authoritative SHA-256 loaded: {expectedSha[..16]}...");
+            throw new InvalidOperationException(
+                $"Refusing unverified OTA update: could not obtain an authoritative SHA-256 checksum for '{assetName}' from GitHub release SHA256SUMS.");
         }
-        else
-        {
-            AppendLog("No SHA256SUMS entry published for this asset; verifying ZIP structure instead.");
-        }
+        SetExpectedSha(expectedSha);
+        AppendLog($"Authoritative SHA-256 loaded: {expectedSha[..16]}...");
 
         // 2. Download ZIP with streaming byte progress
         UpdateProgress("downloading", $"Downloading {assetName}...", 5);
@@ -546,23 +544,13 @@ public sealed class UpdateManager
         // 3. Verify SHA-256 integrity BEFORE touching any live files
         UpdateProgress("verifying", "Computing SHA-256 digest...", 74);
         var actualSha = await ComputeFileSha256Async(zipPath);
-        bool verified = false;
-        if (!string.IsNullOrWhiteSpace(expectedSha))
+        if (!actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
         {
-            if (!actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(
-                    $"SHA-256 integrity mismatch! Expected {expectedSha}, got {actualSha}. Aborting update without modifying any files.");
-            }
-            verified = true;
-            SetChecksumResult(actualSha, true);
-            AppendLog($"SHA-256 verified OK ({actualSha[..16]}...).");
+            throw new InvalidOperationException(
+                $"SHA-256 integrity mismatch! Expected {expectedSha}, got {actualSha}. Aborting update without modifying any files.");
         }
-        else
-        {
-            SetChecksumResult(actualSha, false);
-            AppendLog($"SHA-256 computed: {actualSha[..16]}...");
-        }
+        SetChecksumResult(actualSha, true);
+        AppendLog($"SHA-256 verified OK ({actualSha[..16]}...).");
 
         // 4. Safe extraction with Zip-Slip protection
         UpdateProgress("extracting", "Extracting release archive safely...", 80);
@@ -656,7 +644,7 @@ public sealed class UpdateManager
             movedOld = true;
             File.Copy(newExeSource, currentExePath, overwrite: true);
             EnsureUnixExecutable(currentExePath);
-            AppendLog($"Binary swapped cleanly{(verified ? " (SHA-256 verified)" : "")}.");
+            AppendLog("Binary swapped cleanly (SHA-256 verified).");
         }
         catch (Exception swapEx)
         {
@@ -773,7 +761,18 @@ public sealed class UpdateManager
 
     // ── Checksum, Archive & File Helpers ────────────────────────────────────
 
-    private async Task<string> ResolveAuthoritativeSha256Async(string downloadUrl, string assetName, string? fallbackSha)
+    private static bool IsValidSha256Hex(string? s)
+    {
+        if (string.IsNullOrEmpty(s) || s.Length != 64) return false;
+        foreach (var ch in s)
+        {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+                return false;
+        }
+        return true;
+    }
+
+    private async Task<string> ResolveAuthoritativeSha256Async(string downloadUrl, string assetName)
     {
         try
         {
@@ -784,12 +783,12 @@ public sealed class UpdateManager
                 var checksums = await FetchChecksumsAsync(
                     [$"{baseUrl}SHA256SUMS-server.txt", $"{baseUrl}SHA256SUMS.txt"],
                     CancellationToken.None);
-                if (checksums.TryGetValue(assetName, out var found) && !string.IsNullOrWhiteSpace(found))
-                    return found;
+                if (checksums.TryGetValue(assetName, out var found) && IsValidSha256Hex(found))
+                    return found.Trim().ToLowerInvariant();
             }
         }
         catch { }
-        return (fallbackSha ?? "").Trim().ToLowerInvariant();
+        return "";
     }
 
     private async Task<Dictionary<string, string>> FetchChecksumsAsync(IEnumerable<string> urls, CancellationToken ct)
@@ -828,6 +827,8 @@ public sealed class UpdateManager
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
+    public const long MaxArchiveExtractedBytes = 1024L * 1024 * 1024; // 1 GB zip-bomb safety ceiling
+
     public static void ExtractZipSafely(string zipPath, string destinationDir)
     {
         Directory.CreateDirectory(destinationDir);
@@ -835,13 +836,22 @@ public sealed class UpdateManager
         if (!fullDest.EndsWith(Path.DirectorySeparatorChar))
             fullDest += Path.DirectorySeparatorChar;
 
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        long totalExtractedBytes = 0;
+        var buffer = new byte[81920];
+
         using var archive = ZipFile.OpenRead(zipPath);
         foreach (var entry in archive.Entries)
         {
             if (string.IsNullOrEmpty(entry.FullName)) continue;
 
+            // Reject symbolic links encoded in Unix ZIP external attributes (S_IFLNK = 0xA000)
+            var unixMode = (entry.ExternalAttributes >> 16) & 0xFFFF;
+            if ((unixMode & 0xF000) == 0xA000)
+                throw new InvalidOperationException($"Symbolic link archive entry '{entry.FullName}' is not permitted.");
+
             var targetPath = Path.GetFullPath(Path.Combine(destinationDir, entry.FullName));
-            if (!targetPath.StartsWith(fullDest, StringComparison.OrdinalIgnoreCase))
+            if (!targetPath.StartsWith(fullDest, pathComparison))
                 throw new InvalidOperationException($"Zip-Slip path traversal detected in archive entry '{entry.FullName}'.");
 
             if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
@@ -854,15 +864,22 @@ public sealed class UpdateManager
             if (!string.IsNullOrEmpty(parentDir))
                 Directory.CreateDirectory(parentDir);
 
-            entry.ExtractToFile(targetPath, overwrite: true);
+            using (var src = entry.Open())
+            using (var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                int read;
+                while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    totalExtractedBytes += read;
+                    if (totalExtractedBytes > MaxArchiveExtractedBytes)
+                        throw new InvalidOperationException($"Archive exceeds maximum safe uncompressed size ({MaxArchiveExtractedBytes / (1024 * 1024)} MB).");
+                    dst.Write(buffer, 0, read);
+                }
+            }
 
             // Restore Unix executable bits when present in ZIP external attributes
-            if (!OperatingSystem.IsWindows())
-            {
-                var unixMode = (entry.ExternalAttributes >> 16) & 0xFFFF;
-                if ((unixMode & 0x49) != 0) // any +x bit (0111)
-                    EnsureUnixExecutable(targetPath);
-            }
+            if (!OperatingSystem.IsWindows() && (unixMode & 0x49) != 0) // any +x bit (0111)
+                EnsureUnixExecutable(targetPath);
         }
     }
 

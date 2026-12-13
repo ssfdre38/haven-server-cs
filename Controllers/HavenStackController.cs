@@ -92,24 +92,24 @@ public class HavenStackController : ControllerBase
             {
                 online = llmOnline,
                 engine = llmEngineTask.Result ?? _profiler.ActiveLlmEngine,
-                url = _profiler.ActiveLlmUrl,
+                url = IsAdmin ? _profiler.ActiveLlmUrl : "",
                 model_count = llmModelCountTask.Result
             },
             diffusion = new
             {
                 online = diffOnline,
                 engine = diffOnline ? "haven-diffusion" : _profiler.ActiveDiffusionEngine,
-                url = _profiler.ActiveDiffusionUrl,
+                url = IsAdmin ? _profiler.ActiveDiffusionUrl : "",
                 model_count = diffModelsTask.Result.Count,
                 lora_count = diffLorasTask.Result.Count,
-                health = diffHealthTask.Result
+                health = IsAdmin ? diffHealthTask.Result : null
             },
             hmb = new
             {
                 online = hmbOnline,
-                stats = hmbStatsTask.Result
+                stats = IsAdmin ? hmbStatsTask.Result : null
             },
-            agy = _agy.GetStatusSnapshot()
+            agy = IsAdmin ? _agy.GetStatusSnapshot() : _agy.GetPublicStatusSnapshot()
         });
     }
 
@@ -119,7 +119,7 @@ public class HavenStackController : ControllerBase
     [HttpGet("agy/status")]
     public IActionResult GetAgyStatus()
     {
-        return Ok(_agy.GetStatusSnapshot());
+        return Ok(IsAdmin ? _agy.GetStatusSnapshot() : _agy.GetPublicStatusSnapshot());
     }
 
     [Authorize]
@@ -360,6 +360,9 @@ public class HavenStackController : ControllerBase
     [HttpPost("llm/load")]
     public async Task<IActionResult> LoadLlmModel([FromBody] LoadLlmModelRequest req, CancellationToken ct = default)
     {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges are required to load LLM models." });
+
         if (string.IsNullOrWhiteSpace(req.Model))
             return BadRequest(new { ok = false, error = "Field 'model' is required." });
 
@@ -407,6 +410,9 @@ public class HavenStackController : ControllerBase
     [HttpPost("hmb/memories")]
     public async Task<IActionResult> SaveHmb([FromBody] SaveHmbRequest req, CancellationToken ct = default)
     {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges are required to write to the shared 64-bit HMB vault." });
+
         if (string.IsNullOrWhiteSpace(req.Content))
             return BadRequest(new { ok = false, error = "Memory content is required." });
 
@@ -423,11 +429,11 @@ public class HavenStackController : ControllerBase
 
     // ── Built-In Sovereign Model Hub (1-Click Downloader) ─────────────────────
 
-    [AllowAnonymous]
+    [Authorize]
     [HttpGet("models/hub")]
     public IActionResult GetModelHub()
     {
-        return Ok(_modelHub.GetHubOverview());
+        return Ok(_modelHub.GetHubOverview(includeHostPaths: IsAdmin));
     }
 
     [Authorize]
@@ -548,6 +554,16 @@ public class HavenStackController : ControllerBase
     public IActionResult GetCompanion()
     {
         var p = _personality.GetProfile();
+        if (User?.Identity?.IsAuthenticated != true)
+        {
+            return Ok(new
+            {
+                name = p.Name,
+                avatar = p.Avatar,
+                tagline = p.Tagline
+            });
+        }
+
         return Ok(new
         {
             name = p.Name,

@@ -237,7 +237,8 @@ public sealed class DiscordBot : IHostedService, IAsyncDisposable
                 message:        userMessage,
                 conversationId: conversationId,
                 agentEnabled:   resolved.AgentAllowed,
-                maxTurns:       resolved.MaxTurns);
+                maxTurns:       resolved.MaxTurns,
+                toolAllowlist:  resolved.ToolAllowlist);
 
             await _db.AddAuditEntry("discord", channelId, externalId, externalUser,
                 resolved.UserId, "response", $"{response.Length} chars");

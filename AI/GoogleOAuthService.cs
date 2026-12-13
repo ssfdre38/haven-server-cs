@@ -475,20 +475,14 @@ public class GoogleOAuthService : IDisposable
                 state = parsedState;
         }
 
-        PendingAuth? pending = null;
-        if (!string.IsNullOrWhiteSpace(state))
-        {
-            if (!_pending.TryRemove(state, out pending))
-                throw new InvalidOperationException("Invalid or expired OAuth state token.");
-        }
-        else if (_pending.Count == 1)
-        {
-            var onlyKey = _pending.Keys.First();
-            _pending.TryRemove(onlyKey, out pending);
-        }
+        if (string.IsNullOrWhiteSpace(state))
+            throw new InvalidOperationException("Missing OAuth state token. Restart authorization and paste the full callback URL or include state.");
 
-        if (pending == null || pending.ExpiresAtUtc < DateTimeOffset.UtcNow)
-            throw new InvalidOperationException("No active OAuth session matched (or the session expired). Restart authorization.");
+        if (!_pending.TryRemove(state, out var pending))
+            throw new InvalidOperationException("Invalid or expired OAuth state token.");
+
+        if (pending.ExpiresAtUtc < DateTimeOffset.UtcNow)
+            throw new InvalidOperationException("OAuth session expired. Restart authorization.");
 
         var client = LoadClientConfig()
             ?? throw new InvalidOperationException("Google OAuth client configuration is missing.");
@@ -1010,17 +1004,8 @@ public class GoogleOAuthService : IDisposable
         }
     }
 
-    private static void WriteProtectedFile(string path, string content)
-    {
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllText(path, content);
-        if (!OperatingSystem.IsWindows())
-        {
-            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
-            catch { }
-        }
-    }
+    private static void WriteProtectedFile(string path, string content) =>
+        SecretProtector.WriteOwnerOnlyText(path, content);
 
     public void Dispose()
     {

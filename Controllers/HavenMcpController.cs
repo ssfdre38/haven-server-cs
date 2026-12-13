@@ -37,24 +37,33 @@ public sealed class HavenMcpController : ControllerBase
         var sessionId = Request.Headers["Mcp-Session-Id"].ToString();
         if (string.IsNullOrWhiteSpace(sessionId)) sessionId = null;
 
-        // 1. Check ephemeral internal ACP loopback token
+        // 1. Check per-worker scoped ACP loopback token (server-side bound UserId/IsAdmin — ignores spoofable headers)
         var authHeader = Request.Headers.Authorization.ToString();
         if (authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
         {
             var rawToken = authHeader["Bearer ".Length..].Trim();
-            if (_mcp.VerifyInternalToken(rawToken))
+            var remoteIp = HttpContext.Connection.RemoteIpAddress;
+            var isLocalOrigin = remoteIp == null ||
+                                IPAddress.IsLoopback(remoteIp) ||
+                                (remoteIp.IsIPv4MappedToIPv6 && IPAddress.IsLoopback(remoteIp.MapToIPv4())) ||
+                                (Program.StartupLocalIp != null && remoteIp.Equals(Program.StartupLocalIp));
+
+            if (_mcp.TryValidateWorkerToken(rawToken, out var workerUid, out var workerIsAdmin))
             {
-                var remoteIp = HttpContext.Connection.RemoteIpAddress;
-                var isLocalOrigin = remoteIp == null ||
-                                    IPAddress.IsLoopback(remoteIp) ||
-                                    (remoteIp.IsIPv4MappedToIPv6 && IPAddress.IsLoopback(remoteIp.MapToIPv4())) ||
-                                    (Program.StartupLocalIp != null && remoteIp.Equals(Program.StartupLocalIp));
                 if (!isLocalOrigin)
                     return false;
 
-                int.TryParse(Request.Headers["X-Haven-User-Id"].ToString(), out var uid);
-                var isAdmin = string.Equals(Request.Headers["X-Haven-Is-Admin"].ToString(), "true", StringComparison.OrdinalIgnoreCase);
-                callContext = new HavenMcpCallContext(uid, isAdmin, IsInternalAcp: true, SessionId: sessionId);
+                callContext = new HavenMcpCallContext(workerUid, workerIsAdmin, IsInternalAcp: true, SessionId: sessionId);
+                return true;
+            }
+
+            if (_mcp.VerifyInternalToken(rawToken))
+            {
+                if (!isLocalOrigin)
+                    return false;
+
+                // Legacy shared boot token never trusts X-Haven-Is-Admin / X-Haven-User-Id header elevation
+                callContext = new HavenMcpCallContext(0, false, IsInternalAcp: true, SessionId: sessionId);
                 return true;
             }
         }

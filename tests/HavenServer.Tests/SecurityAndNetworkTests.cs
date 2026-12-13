@@ -210,6 +210,97 @@ public sealed class SecurityAndNetworkTests
         }
     }
 
+    [Fact]
+    public async System.Threading.Tasks.Task HavenMcpServer_EnforcesRbacPerWorkerTokensAndRejectsZeroUserIdEscalation()
+    {
+        var tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "haven_mcp_rbac_" + System.Guid.NewGuid().ToString("N")[..8]);
+        System.IO.Directory.CreateDirectory(tmpDir);
+        var dbPath = System.IO.Path.Combine(tmpDir, "mcp.db");
+        try
+        {
+            var db = new AshServer.Data.Database(dbPath);
+            db.Initialize();
+            var cfg = new ConfigurationBuilder().Build();
+            var mcp = new AshServer.Mcp.HavenMcpServer(db, cfg);
+
+            // Per-worker token binds exact (UserId, IsAdmin) server-side and revokes cleanly
+            var wTok = mcp.IssueWorkerToken(userId: 42, isAdmin: false);
+            Assert.True(mcp.TryValidateWorkerToken(wTok, out var uid, out var isAdmin));
+            Assert.Equal(42, uid);
+            Assert.False(isAdmin);
+            mcp.RevokeWorkerToken(wTok);
+            Assert.False(mcp.TryValidateWorkerToken(wTok, out _, out _));
+
+            // Non-admin cannot invoke admin-only infrastructure tools
+            var nonAdminCtx = new AshServer.Mcp.HavenMcpCallContext(UserId: 42, IsAdmin: false, IsInternalAcp: false);
+            var gridRes = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"haven_grid_status","arguments":{}}}""", nonAdminCtx);
+            Assert.Contains("\"isError\":true", gridRes.JsonBody);
+
+            // Unauthenticated/unlinked UserId=0 cannot fall back to admin userId=1 for reminders or conversation search
+            var zeroCtx = new AshServer.Mcp.HavenMcpCallContext(UserId: 0, IsAdmin: false, IsInternalAcp: true);
+            var remRes = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"haven_reminders_list","arguments":{}}}""", zeroCtx);
+            Assert.Contains("\"isError\":true", remRes.JsonBody);
+            var searchRes = await mcp.HandleJsonRpcAsync("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"haven_search_conversations","arguments":{"query":"secret"}}}""", zeroCtx);
+            Assert.Contains("\"isError\":true", searchRes.JsonBody);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try { System.IO.Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Database_CancelReminder_IsolatesNonAdminAndUnlinkedTargets()
+    {
+        var tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "haven_rem_iso_" + System.Guid.NewGuid().ToString("N")[..8]);
+        System.IO.Directory.CreateDirectory(tmpDir);
+        var dbPath = System.IO.Path.Combine(tmpDir, "rem.db");
+        try
+        {
+            var db = new AshServer.Data.Database(dbPath);
+            db.Initialize();
+            var alice = await db.CreateUser("alice", "h", null, false);
+            var bob = await db.CreateUser("bob", "h", null, false);
+
+            var rAlice = await db.CreateReminder(alice.Id, "web", "", "Alice note", System.DateTimeOffset.UtcNow.AddHours(1));
+            var rUnlinked = await db.CreateReminder(0, "whatsapp", "15551234567", "WA note", System.DateTimeOffset.UtcNow.AddHours(1));
+
+            // Bob cannot cancel Alice's reminder OR an unlinked user_id=0 reminder
+            Assert.False(await db.CancelReminder(rAlice.Id, bob.Id));
+            Assert.False(await db.CancelReminder(rUnlinked.Id, bob.Id));
+
+            // Wrong WhatsApp phone cannot cancel unlinked reminder; matching phone can
+            Assert.False(await db.CancelReminder(rUnlinked.Id, userId: null, channelTarget: "15559999999"));
+            Assert.True(await db.CancelReminder(rUnlinked.Id, userId: null, channelTarget: "15551234567"));
+
+            // Alice can cancel her own reminder
+            Assert.True(await db.CancelReminder(rAlice.Id, alice.Id));
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try { System.IO.Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Theory]
+    [InlineData("powershell -Command Get-ChildItem")]
+    [InlineData("cmd.exe /c dir")]
+    [InlineData("python3 script.py")]
+    [InlineData("bash -c ls")]
+    public void AgyPolicyBuilder_SuggestRuleForRequest_RefusesBroadShellInterpreters(string commandLine)
+    {
+        var req = new AshServer.AI.AgyPermissionRequest(
+            ApprovalId: "a1", ConversationId: "c1", OwnerUserId: 1, ToolCallId: "tc1",
+            ToolName: "run_command", Kind: "execute", Title: "Run", Path: null,
+            DiffOld: null, DiffNew: null,
+            ArgsJson: System.Text.Json.JsonSerializer.Serialize(new { CommandLine = commandLine }),
+            Options: [], CreatedAtUtc: System.DateTimeOffset.UtcNow);
+
+        Assert.Null(AshServer.AI.AgyPolicyBuilder.SuggestRuleForRequest(req));
+    }
+
     private sealed class StubWebHostEnv : Microsoft.AspNetCore.Hosting.IWebHostEnvironment
     {
         public StubWebHostEnv(string root) { ContentRootPath = root; WebRootPath = root; }

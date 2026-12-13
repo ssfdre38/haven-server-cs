@@ -28,6 +28,9 @@ public class AgentRunner
     private readonly HavenDiffusionService? _diffusion;
     private readonly HavenHmbService?       _hmb;
     private readonly int _maxIterations;
+    private readonly HashSet<string>? _toolAllowlist;
+    private readonly int? _ownerUserId;
+    private readonly bool _isAdmin;
 
     public AgentRunner(
         IAiBackend backend,
@@ -37,7 +40,10 @@ public class AgentRunner
         RagService? rag = null,
         int maxIterations = MaxIterations,
         HavenDiffusionService? diffusion = null,
-        HavenHmbService? hmb = null)
+        HavenHmbService? hmb = null,
+        IEnumerable<string>? toolAllowlist = null,
+        int? ownerUserId = null,
+        bool isAdmin = true)
     {
         _backend = backend;
         _model   = model;
@@ -47,7 +53,17 @@ public class AgentRunner
         _diffusion = diffusion;
         _hmb     = hmb;
         _maxIterations = Math.Max(1, maxIterations);
+        var cleanAllow = toolAllowlist?
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        _toolAllowlist = cleanAllow is { Count: > 0 } ? cleanAllow : null;
+        _ownerUserId = ownerUserId;
+        _isAdmin = isAdmin;
     }
+
+    private bool IsToolPermitted(string toolName) =>
+        _toolAllowlist == null || _toolAllowlist.Contains(toolName);
 
     /// Merge built-in tool definitions with enabled plugin tools and MCP tools.
     private JsonElement BuildToolDefinitions()
@@ -121,24 +137,27 @@ public class AgentRunner
                   }
                 }
                 """));
-            builtins.Add(JsonSerializer.Deserialize<JsonElement>("""
-                {
-                  "type": "function",
-                  "function": {
-                    "name": "save_memory",
-                    "description": "Commit a permanent memory anchor into the shared 64-bit Hierarchical Memory Buffer (HMB) vault.",
-                    "parameters": {
-                      "type": "object",
-                      "properties": {
-                        "concept": { "type": "string", "description": "Short concept title for the memory anchor" },
-                        "content": { "type": "string", "description": "Content to preserve permanently in the vault" },
-                        "category": { "type": "string", "description": "Partition: CORE_IDENTITY, EPISODIC, SEMANTIC, or EMOTIONAL" }
-                      },
-                      "required": ["concept", "content"]
+            if (_isAdmin)
+            {
+                builtins.Add(JsonSerializer.Deserialize<JsonElement>("""
+                    {
+                      "type": "function",
+                      "function": {
+                        "name": "save_memory",
+                        "description": "Commit a permanent memory anchor into the shared 64-bit Hierarchical Memory Buffer (HMB) vault.",
+                        "parameters": {
+                          "type": "object",
+                          "properties": {
+                            "concept": { "type": "string", "description": "Short concept title for the memory anchor" },
+                            "content": { "type": "string", "description": "Content to preserve permanently in the vault" },
+                            "category": { "type": "string", "description": "Partition: CORE_IDENTITY, EPISODIC, SEMANTIC, or EMOTIONAL" }
+                          },
+                          "required": ["concept", "content"]
+                        }
+                      }
                     }
-                  }
-                }
-                """));
+                    """));
+            }
         }
 
         if (_plugins != null)
@@ -176,11 +195,23 @@ public class AgentRunner
             }
         }
 
+        if (_toolAllowlist != null)
+        {
+            builtins = builtins.Where(b =>
+                b.TryGetProperty("function", out var bf) &&
+                bf.TryGetProperty("name", out var bn) &&
+                bn.GetString() is string toolName &&
+                _toolAllowlist.Contains(toolName)).ToList();
+        }
+
         return JsonSerializer.Deserialize<JsonElement>(JsonSerializer.Serialize(builtins));
     }
 
     private async Task<string> DispatchTool(string name, JsonElement args)
     {
+        if (!IsToolPermitted(name))
+            return $"Tool '{name}' is not permitted in this channel.";
+
         if (name == "search_documents" && _rag != null)
         {
             var query = args.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "";
@@ -188,7 +219,7 @@ public class AgentRunner
             
             if (string.IsNullOrWhiteSpace(query)) return "No query provided.";
             
-            var results = await _rag.SearchAsync(query, filename);
+            var results = await _rag.SearchAsync(query, filename, limit: 4, ct: default, ownerUserId: _ownerUserId, isAdmin: _isAdmin);
             if (results.Count == 0) return "No matching document snippets found.";
             
             var sb = new System.Text.StringBuilder();
@@ -222,6 +253,7 @@ public class AgentRunner
 
         if (name == "save_memory" && _hmb != null)
         {
+            if (!_isAdmin) return "Administrator privileges are required to commit shared HMB memories.";
             var concept = args.TryGetProperty("concept", out var c) ? c.GetString() ?? "Memory Anchor" : "Memory Anchor";
             var content = args.TryGetProperty("content", out var ct) ? ct.GetString() ?? "" : "";
             var category = args.TryGetProperty("category", out var cat) ? cat.GetString() ?? "EPISODIC" : "EPISODIC";

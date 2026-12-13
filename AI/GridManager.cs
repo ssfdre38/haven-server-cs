@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -112,7 +113,7 @@ public class GridManager
 
     public async Task<string> GeneratePairingTokenAsync()
     {
-        var token = Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         await Task.Run(() =>
         {
             using var conn = _db.Open();
@@ -130,23 +131,14 @@ public class GridManager
 
     private async Task<bool> ValidatePairingTokenAsync(string token)
     {
+        if (string.IsNullOrWhiteSpace(token)) return false;
         return await Task.Run(() =>
         {
             using var conn = _db.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(1) FROM grid_tokens WHERE token = $t AND expires_at > datetime('now')";
-            cmd.Parameters.AddWithValue("$t", token.Trim().ToUpperInvariant());
-            var count = Convert.ToInt32(cmd.ExecuteScalar());
-
-            if (count > 0)
-            {
-                using var consumeCmd = conn.CreateCommand();
-                consumeCmd.CommandText = "DELETE FROM grid_tokens WHERE token = $t";
-                consumeCmd.Parameters.AddWithValue("$t", token.Trim().ToUpperInvariant());
-                consumeCmd.ExecuteNonQuery();
-                return true;
-            }
-            return false;
+            using var consumeCmd = conn.CreateCommand();
+            consumeCmd.CommandText = "DELETE FROM grid_tokens WHERE token = $t AND expires_at > datetime('now')";
+            consumeCmd.Parameters.AddWithValue("$t", token.Trim().ToUpperInvariant());
+            return consumeCmd.ExecuteNonQuery() > 0;
         });
     }
 
@@ -156,24 +148,31 @@ public class GridManager
         {
             using var conn = _db.Open();
             using var cmd = conn.CreateCommand();
+            var storedSecret = _db.Secrets.Protect(secret) ?? secret;
             cmd.CommandText = "INSERT OR REPLACE INTO grid_workers (id, name, secret, created_at) VALUES ($i, $n, $s, datetime('now'))";
             cmd.Parameters.AddWithValue("$i", id);
             cmd.Parameters.AddWithValue("$n", name);
-            cmd.Parameters.AddWithValue("$s", secret);
+            cmd.Parameters.AddWithValue("$s", storedSecret);
             cmd.ExecuteNonQuery();
         });
     }
 
     private async Task<bool> ValidateWorkerCredentialsAsync(string id, string secret)
     {
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(secret)) return false;
         return await Task.Run(() =>
         {
             using var conn = _db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(1) FROM grid_workers WHERE id = $i AND secret = $s";
+            cmd.CommandText = "SELECT secret FROM grid_workers WHERE id = $i";
             cmd.Parameters.AddWithValue("$i", id);
-            cmd.Parameters.AddWithValue("$s", secret);
-            return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
+            var stored = cmd.ExecuteScalar() as string;
+            if (string.IsNullOrEmpty(stored)) return false;
+            if (!_db.Secrets.TryUnprotect(stored, out var plain) || string.IsNullOrEmpty(plain))
+                return false;
+            var a = Encoding.UTF8.GetBytes(plain);
+            var b = Encoding.UTF8.GetBytes(secret);
+            return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
         });
     }
 

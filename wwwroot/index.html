@@ -2017,7 +2017,9 @@ let companionProfile = {
 
 async function loadCompanionProfile() {
   try {
-    const res = await fetch('/api/companion');
+    const res = await fetch('/api/companion', {
+      headers: token ? { Authorization: 'Bearer ' + token } : {}
+    });
     if (!res.ok) return;
     const d = await res.json();
     companionProfile = {

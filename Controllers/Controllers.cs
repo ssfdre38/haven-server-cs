@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using AshServer.AI;
 using AshServer.Auth;
 using AshServer.Data;
@@ -8,6 +9,8 @@ using AshServer.Models;
 using AshServer.Service;
 using System.Diagnostics;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace AshServer.Controllers;
@@ -36,6 +39,7 @@ public class AuthController : ControllerBase
         version = UpdateManager.CurrentVersion
     });
 
+    [EnableRateLimiting("auth")]
     [HttpPost("register")]
     public async Task<IActionResult> Register([FromForm] RegisterRequest req)
     {
@@ -49,6 +53,7 @@ public class AuthController : ControllerBase
         return Ok(new LoginResponse(token, await _auth.ToInfoWithPerms(user!)));
     }
 
+    [EnableRateLimiting("auth")]
     [HttpPost("login")]
     public async Task<IActionResult> Login([FromForm] LoginRequest req)
     {
@@ -117,6 +122,7 @@ public class ConversationsController : ControllerBase
     public ConversationsController(Database db) { _db = db; }
 
     private int UserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+    private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
 
     [HttpGet]
     public async Task<IActionResult> List() =>
@@ -164,6 +170,9 @@ public class ConversationsController : ControllerBase
     [HttpGet("{id}/export")]
     public async Task<IActionResult> Export(string id, [FromQuery] string format = "json")
     {
+        if (!IsAdmin && !await _db.UserHasPermission(UserId, AshServer.Auth.Permissions.HistoryExport))
+            return StatusCode(403, new { error = "You do not have permission to export conversation history." });
+
         var conv = await _db.GetConversation(id, UserId);
         if (conv == null) return NotFound();
         var messages = await _db.GetMessages(id);
@@ -297,11 +306,18 @@ public class ModelsController : ControllerBase
     [Authorize]
     public async Task Chat([FromBody] ChatRequest req, CancellationToken ct)
     {
+        var permissions = await _db.GetUserPermissions(UserId);
+        if (!IsAdmin && !permissions.Contains(AshServer.Auth.Permissions.ApiAccess))
+        {
+            Response.StatusCode = 403;
+            await Response.WriteAsync("[ERROR] Your account does not have chat access.\n", ct);
+            return;
+        }
+
         var modelId = req.Model ?? _config["DefaultModel"] ?? "";
         var effectivePrompt = req.Prompt;
         string? effectiveEffort = null;
         var hasImages = !string.IsNullOrEmpty(req.Image);
-        var permissions = await _db.GetUserPermissions(UserId);
         AshServer.AI.AutoRouteDecision? activeAutoRoute = null;
 
         if (AshServer.AI.SmartAutoRouter.IsAutoModel(modelId))
@@ -436,6 +452,9 @@ public class ModelsController : ControllerBase
     [Authorize]
     public async Task<IActionResult> ExecuteToolEndpoint([FromBody] ExecuteToolRequest req)
     {
+        if (!IsAdmin && !await _db.UserHasPermission(UserId, AshServer.Auth.Permissions.AgentMode))
+            return StatusCode(403, new { error = "Agent mode permission is required to execute tools." });
+
         if (string.IsNullOrWhiteSpace(req.Tool))
             return BadRequest(new { error = "tool is required" });
             
@@ -565,10 +584,13 @@ public class ModelsController : ControllerBase
             if (fs.Length > maxTextBytes)
                 textContent += $"\n\n[... file truncated at 100 KB, {fs.Length:N0} bytes total ...]";
 
-            // Trigger background semantic indexing for RAG
+            // Trigger background semantic indexing for RAG scoped to the uploading user
+            var ownerUid = UserId;
+            var uploadedName = file.FileName;
+            var contentCopy = textContent;
             _ = Task.Run(async () =>
             {
-                try { await _ragService.IndexDocumentAsync(file.FileName, textContent); }
+                try { await _ragService.IndexDocumentAsync(uploadedName, contentCopy, CancellationToken.None, ownerUserId: ownerUid); }
                 catch { }
             });
         }
@@ -590,7 +612,7 @@ public class ModelsController : ControllerBase
     [Authorize]
     public async Task<IActionResult> ListRagDocuments()
     {
-        var docs = await _ragService.ListDocumentsAsync();
+        var docs = await _ragService.ListDocumentsAsync(UserId, IsAdmin);
         return Ok(new { ok = true, count = docs.Count, documents = docs });
     }
 
@@ -608,7 +630,7 @@ public class ModelsController : ControllerBase
         if (string.IsNullOrWhiteSpace(filename) || string.IsNullOrWhiteSpace(content))
             return BadRequest(new { error = "Both 'filename' and 'content' are required." });
 
-        var (docId, chunks, embedded) = await _ragService.IndexDocumentAsync(filename, content, ct);
+        var (docId, chunks, embedded) = await _ragService.IndexDocumentAsync(filename, content, ct, ownerUserId: UserId);
         return Ok(new { ok = true, document_id = docId, filename, chunk_count = chunks, embedded_count = embedded });
     }
 
@@ -627,7 +649,7 @@ public class ModelsController : ControllerBase
         if (string.IsNullOrWhiteSpace(query))
             return BadRequest(new { error = "'query' is required." });
 
-        var hits = await _ragService.SearchAsync(query, filename, limit, ct);
+        var hits = await _ragService.SearchAsync(query, filename, limit, ct, ownerUserId: UserId, isAdmin: IsAdmin);
         return Ok(new
         {
             ok = true,
@@ -648,7 +670,7 @@ public class ModelsController : ControllerBase
     [Authorize]
     public async Task<IActionResult> DeleteRagDocument(string id)
     {
-        var deleted = await _ragService.DeleteDocumentAsync(id);
+        var deleted = await _ragService.DeleteDocumentAsync(id, ownerUserId: UserId, isAdmin: IsAdmin);
         return Ok(new { ok = true, deleted_chunks = deleted });
     }
 
@@ -1910,14 +1932,14 @@ public class AdminController : ControllerBase
 
         if (existing != null)
         {
-            return Ok(new { ok = true, already_exists = true, backend = existing });
+            return Ok(new { ok = true, already_exists = true, backend = MapBackendSummary(existing) });
         }
 
         var created = await _db.CreateBackend(displayName, "haven_cpp", baseUrl, null);
         _backends.Invalidate();
         _log.LogInformation("[mesh] Registered mesh peer LLM backend '{Name}' at {Url}", displayName, baseUrl);
 
-        return Ok(new { ok = true, already_exists = false, backend = created });
+        return Ok(new { ok = true, already_exists = false, backend = MapBackendSummary(created) });
     }
 
     [HttpPost("updates/apply")]
@@ -2273,6 +2295,7 @@ public class LinkController : ControllerBase
 {
     private readonly Database _db;
     private int UserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+    private bool IsAdmin => User.FindFirstValue("is_admin") == "true";
 
     public LinkController(Database db) => _db = db;
 
@@ -2326,13 +2349,15 @@ public class BotController : ControllerBase
 
     public BotController(Database db, IConfiguration config) { _db = db; _config = config; }
 
-    // Bot authenticates with a shared secret from appsettings
+    // Bot authenticates with a shared secret from appsettings (constant-time comparison)
     private bool IsBotAuthorized()
     {
-        var secret = _config["Bot:Secret"];
+        var secret = _config["ThirdPartyChat:BotLinkSecret"] ?? _config["Bot:Secret"];
         if (string.IsNullOrWhiteSpace(secret)) return false;
-        Request.Headers.TryGetValue("X-Bot-Secret", out var provided);
-        return provided == secret;
+        var provided = Request.Headers["X-Bot-Secret"].FirstOrDefault() ?? "";
+        var a = Encoding.UTF8.GetBytes(secret);
+        var b = Encoding.UTF8.GetBytes(provided);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     /// <summary>

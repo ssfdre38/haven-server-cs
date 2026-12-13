@@ -193,7 +193,8 @@ public record ResolvedIdentity(
     bool IsLinked,
     bool AgentAllowed,
     int MaxTurns,
-    string DenyReason   // empty = allowed
+    string DenyReason,   // empty = allowed
+    List<string>? ToolAllowlist = null
 )
 {
     public bool IsAllowed => string.IsNullOrEmpty(DenyReason);

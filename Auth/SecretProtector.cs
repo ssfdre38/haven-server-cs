@@ -157,15 +157,42 @@ public sealed class SecretProtector
                 serialized = Convert.ToBase64String(fresh);
             }
 
-            File.WriteAllText(path, serialized);
-            if (!OperatingSystem.IsWindows())
-            {
-                try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
-                catch { }
-            }
+            WriteOwnerOnlyText(path, serialized);
 
             _masterKey = fresh;
             return _masterKey;
+        }
+    }
+
+    /// <summary>
+    /// Writes sensitive text atomically with owner-only 0600 permissions from creation on Unix,
+    /// eliminating any race window where a newly created key/token file is world-readable.
+    /// </summary>
+    public static void WriteOwnerOnlyText(string path, string content)
+    {
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content);
+        if (!OperatingSystem.IsWindows())
+        {
+            var opts = new FileStreamOptions
+            {
+                Mode = FileMode.Create,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            };
+            using var fs = new FileStream(path, opts);
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush();
+            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+            catch { }
+        }
+        else
+        {
+            File.WriteAllBytes(path, bytes);
         }
     }
 

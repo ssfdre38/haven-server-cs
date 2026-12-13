@@ -103,4 +103,90 @@ public sealed class DatabaseAndRagTests
             Directory.Delete(dir, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task Database_EnforcesForeignKeysCascadeAndRevokesTokenVersionOnPasswordOrAdminChange()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"haven_fk_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(dir, "fk.db");
+
+        try
+        {
+            var db = new Database(dbPath);
+            db.Initialize();
+
+            var user = await db.CreateUser("alice", "hash1", "alice@example.com", isAdmin: true);
+            var s0 = await db.GetUserAuthState(user.Id);
+            Assert.NotNull(s0);
+            Assert.Equal(1, s0!.TokenVersion);
+            Assert.True(s0.IsAdmin);
+
+            // Password change must bump token_version
+            await db.UpdateUserPassword(user.Id, "hash2");
+            var s1 = await db.GetUserAuthState(user.Id);
+            Assert.Equal(2, s1!.TokenVersion);
+
+            // Admin demotion must bump token_version and update live IsAdmin
+            await db.ToggleAdmin(user.Id, isAdmin: false);
+            var s2 = await db.GetUserAuthState(user.Id);
+            Assert.Equal(3, s2!.TokenVersion);
+            Assert.False(s2.IsAdmin);
+
+            // Deleting user must cascade conversations via PRAGMA foreign_keys = ON
+            var convId = await db.CreateConversation(user.Id, "Alice Private Chat");
+            await db.AddMessage(convId, "user", "secret note");
+            Assert.Single(await db.GetConversations(user.Id));
+
+            await db.DeleteUser(user.Id);
+            Assert.Null(await db.GetUserAuthState(user.Id));
+            Assert.Empty(await db.GetConversations(user.Id));
+            Assert.Empty(await db.GetMessages(convId));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RagService_IsolatesDocumentsPerUserAndProtectsFromCrossTenantDelete()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"haven_rag_iso_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(dir, "rag_iso.db");
+
+        try
+        {
+            var db = new Database(dbPath);
+            db.Initialize();
+            var grid = new GridManager(db);
+            var backends = new BackendManager(db, grid);
+            var rag = new RagService(db, backends);
+
+            var (docA, _, _) = await rag.IndexDocumentAsync("alice_secret.txt", "Project Orion launch coordinates 9941", ownerUserId: 10);
+            var (docB, _, _) = await rag.IndexDocumentAsync("bob_notes.txt", "Bob bakery sourdough recipe hydration", ownerUserId: 20);
+
+            // Bob cannot list, search, or delete Alice's document
+            var bobDocs = await rag.ListDocumentsAsync(ownerUserId: 20, isAdmin: false);
+            Assert.Single(bobDocs);
+            Assert.Equal(docB, bobDocs[0].DocumentId);
+
+            var bobSearch = await rag.SearchAsync("Orion launch coordinates 9941", ownerUserId: 20, isAdmin: false);
+            Assert.Empty(bobSearch);
+
+            Assert.Equal(0, await rag.DeleteDocumentAsync(docA, ownerUserId: 20, isAdmin: false));
+
+            // Alice can see and search her own document; Admin sees both
+            var aliceSearch = await rag.SearchAsync("Orion launch coordinates 9941", ownerUserId: 10, isAdmin: false);
+            Assert.NotEmpty(aliceSearch);
+            Assert.Equal(2, (await rag.ListDocumentsAsync(isAdmin: true)).Count);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
 }

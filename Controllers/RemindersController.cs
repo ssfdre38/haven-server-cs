@@ -91,7 +91,17 @@ public sealed class RemindersController : ControllerBase
         }
 
         var channel = string.IsNullOrWhiteSpace(req.Channel) ? "all" : req.Channel.Trim().ToLowerInvariant();
-        var row = await _db.CreateReminder(UserId, channel, req.Target?.Trim() ?? "", msg, dueUtc, intervalSec);
+        string effectiveTarget;
+        if (IsAdmin)
+        {
+            effectiveTarget = req.Target?.Trim() ?? "";
+        }
+        else
+        {
+            // Non-admin users may only target their own linked WhatsApp number (prevents SMS/WhatsApp relay abuse)
+            effectiveTarget = (await _db.GetExternalIdForUser(UserId, "whatsapp")) ?? "";
+        }
+        var row = await _db.CreateReminder(UserId, channel, effectiveTarget, msg, dueUtc, intervalSec);
         return Ok(new
         {
             ok = true,

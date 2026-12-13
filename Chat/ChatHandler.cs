@@ -37,7 +37,9 @@ public class ChatHandler
     private readonly HavenHmbService? _hmb;
     private readonly AgyCliSubsystem? _agy;
     private readonly SmartAutoRouter? _autoRouter;
-    private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _activeSockets = new();
+    private const int MaxWsPayloadBytes = 20 * 1024 * 1024; // 20 MB cap (supports up to 4 base64 vision images safely)
+    private sealed record ActiveSocketEntry(int UserId, SemaphoreSlim SendLock);
+    private readonly ConcurrentDictionary<WebSocket, ActiveSocketEntry> _activeSockets = new();
 
     public ChatHandler(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp, IMemoryCache convCache,
@@ -76,13 +78,37 @@ public class ChatHandler
 
     public Task BroadcastNotificationAsync(object payload) => BroadcastAsync(payload);
 
+    public async Task<int> SendToUserAsync(int userId, object payload)
+    {
+        if (userId <= 0) return 0;
+        int sent = 0;
+        foreach (var kv in _activeSockets.ToArray())
+        {
+            if (kv.Value.UserId != userId) continue;
+            var ws = kv.Key;
+            if (ws.State != WebSocketState.Open) continue;
+            try
+            {
+                await SendJsonLocked(ws, kv.Value.SendLock, payload, CancellationToken.None);
+                sent++;
+            }
+            catch { }
+        }
+        return sent;
+    }
+
+    public int CountOpenSockets(int? userId = null) =>
+        _activeSockets.Count(kv =>
+            kv.Key.State == WebSocketState.Open &&
+            (!userId.HasValue || kv.Value.UserId == userId.Value));
+
     private async Task BroadcastAsync(object payload)
     {
         foreach (var kv in _activeSockets.ToArray())
         {
             var ws = kv.Key;
             if (ws.State != WebSocketState.Open) continue;
-            try { await SendJsonLocked(ws, kv.Value, payload, CancellationToken.None); }
+            try { await SendJsonLocked(ws, kv.Value.SendLock, payload, CancellationToken.None); }
             catch { }
         }
     }
@@ -97,7 +123,7 @@ public class ChatHandler
         bool HasPerm(string perm) => isAdmin || (permissions?.Contains(perm) ?? false);
 
         var sendLock = new SemaphoreSlim(1, 1);
-        _activeSockets[ws] = sendLock;
+        _activeSockets[ws] = new ActiveSocketEntry(userId, sendLock);
 
         try
         {
@@ -117,12 +143,31 @@ public class ChatHandler
             {
                 using var ms = new MemoryStream();
                 WebSocketReceiveResult result;
+                bool messageTooBig = false;
                 do
                 {
                     result = await ws.ReceiveAsync(buf, cts.Token);
                     if (result.MessageType == WebSocketMessageType.Close) return;
+                    if (ms.Length + result.Count > MaxWsPayloadBytes)
+                    {
+                        messageTooBig = true;
+                        break;
+                    }
                     ms.Write(buf, 0, result.Count);
                 } while (!result.EndOfMessage);
+
+                if (messageTooBig)
+                {
+                    await sendLock.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        if (ws.State == WebSocketState.Open)
+                            await ws.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Payload exceeds 20 MB limit", CancellationToken.None);
+                    }
+                    catch { }
+                    finally { sendLock.Release(); }
+                    return;
+                }
 
                 JsonDocument doc;
                 try { doc = JsonDocument.Parse(ms.ToArray()); }
@@ -212,7 +257,8 @@ public class ChatHandler
                             }
                             else
                             {
-                                var created = await _db.CreateReminder(userId, "all", "", spec.Message, spec.DueAtUtc, spec.IntervalSeconds);
+                                var linkedWa = userId > 0 ? await _db.GetExternalIdForUser(userId, "whatsapp") : null;
+                                var created = await _db.CreateReminder(userId, "all", linkedWa ?? "", spec.Message, spec.DueAtUtc, spec.IntervalSeconds);
                                 reply = $"⏰ Reminder **#{created.Id}** scheduled {spec.HumanSummary}: _{created.Message}_ (delivers to Web UI & WhatsApp if enabled).";
                             }
                         }
@@ -410,7 +456,16 @@ public class ChatHandler
                                 else if (agentMode)
                                 {
                                     var (backend, modelName) = await _backends.Resolve(effectiveModelId);
-                                    var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, diffusion: _diffusion, hmb: _hmb);
+                                    var runner = new AgentRunner(
+                                        backend,
+                                        modelName,
+                                        _plugins,
+                                        _mcp,
+                                        _rag,
+                                        diffusion: _diffusion,
+                                        hmb: _hmb,
+                                        ownerUserId: userId > 0 ? userId : null,
+                                        isAdmin: isAdmin);
                                     await foreach (var evt in runner.Run(messages, turnCts.Token).WithCancellation(turnCts.Token))
                                     {
                                         switch (evt.Type)
@@ -497,9 +552,16 @@ public class ChatHandler
 
                         if (!string.IsNullOrEmpty(responseText))
                         {
-                            // Autonomically commit any [REMEMBER: ...] tags to shared 64-bit HMB vault
-                            if (_hmb != null && _config.GetValue("HavenStack:HmbAutoRecall", true))
-                                _ = Task.Run(() => _hmb.CommitRememberTagsAsync(responseText));
+                            // Autonomically commit any [REMEMBER: ...] tags to shared 64-bit HMB vault (admins only)
+                            if (_hmb != null && isAdmin && _config.GetValue("HavenStack:HmbAutoRecall", true))
+                            {
+                                var textCopy = responseText;
+                                _ = Task.Run(async () =>
+                                {
+                                    try { await _hmb.CommitRememberTagsAsync(textCopy); }
+                                    catch (Exception ex) { _log.LogDebug(ex, "[hmb] Background remember tag commit failed"); }
+                                });
+                            }
 
                             await _db.AddMessage(conversationId, "assistant", responseText);
                             lock (history) { history.Add(new ChatMessage("assistant", responseText)); }

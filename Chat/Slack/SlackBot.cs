@@ -154,7 +154,8 @@ public sealed class SlackBot : IHostedService
                 message:        text,
                 conversationId: conversationId,
                 agentEnabled:   identity.AgentAllowed,
-                maxTurns:       identity.MaxTurns);
+                maxTurns:       identity.MaxTurns,
+                toolAllowlist:  identity.ToolAllowlist);
 
             if (string.IsNullOrWhiteSpace(response)) response = "…";
 

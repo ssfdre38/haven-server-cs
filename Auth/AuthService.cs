@@ -77,11 +77,13 @@ public class AuthService
     {
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_jwtSecret));
         var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+        var tokenVersion = _db.GetUserTokenVersionSync(user.Id);
         var claims = new[]
         {
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim(ClaimTypes.Name, user.Username),
             new Claim("is_admin", user.IsAdmin ? "true" : "false"),
+            new Claim("tv", tokenVersion.ToString()),
         };
         var token = new JwtSecurityToken(
             claims: claims,

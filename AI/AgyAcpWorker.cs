@@ -107,9 +107,11 @@ public static class AgyPolicyBuilder
         "haven_server.db",
         "haven_server.db-wal",
         "haven_server.db-shm",
+        "haven_server_backup_*.db",
         "ash_server.db",
         "ash_server.db-wal",
         "ash_server.db-shm",
+        "ash_server_backup_*.db",
         ".haven_master.key",
         "google_oauth.json",
         "google_oauth_tokens.json",
@@ -117,6 +119,16 @@ public static class AgyPolicyBuilder
         "google_client_secret.json",
         "client_secret.json"
     ];
+
+    private static readonly HashSet<string> UnsafeAutoAllowCommandExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "sh", "bash", "zsh", "dash", "fish", "ksh",
+        "python", "python3", "python.exe", "python3.exe", "py", "py.exe",
+        "node", "node.exe", "deno", "bun", "perl", "ruby", "php",
+        "wscript", "wscript.exe", "cscript", "cscript.exe", "mshta", "mshta.exe",
+        "rundll32", "rundll32.exe", "regsvr32", "regsvr32.exe", "curl", "wget", "Invoke-Expression", "iex"
+    };
 
     public static bool IsValidRule(string? rule) =>
         !string.IsNullOrWhiteSpace(rule) && ValidRuleRegex.IsMatch(rule.Trim());
@@ -344,7 +356,12 @@ public static class AgyPolicyBuilder
                 {
                     var firstToken = cmd.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim('"', '\'');
                     if (!string.IsNullOrWhiteSpace(firstToken) && !firstToken.Contains(')') && !firstToken.Contains('('))
+                    {
+                        var exeName = Path.GetFileName(firstToken);
+                        if (UnsafeAutoAllowCommandExecutables.Contains(exeName) || UnsafeAutoAllowCommandExecutables.Contains(firstToken))
+                            return null;
                         return $"command({firstToken})";
+                    }
                 }
             }
             catch { }
@@ -436,6 +453,7 @@ internal sealed class AgyAcpWorker : IAgyWorker
     private readonly List<string> _additionalDirs;
     private readonly string? _havenMcpUrl;
     private readonly string? _havenMcpToken;
+    private readonly Action? _onDispose;
     private readonly int _sessionOwnerUserId;
     private readonly bool _sessionOwnerIsAdmin;
     private readonly string? _systemPromptAppend;
@@ -484,7 +502,8 @@ internal sealed class AgyAcpWorker : IAgyWorker
         string? havenMcpToken = null,
         int ownerUserId = 0,
         bool ownerIsAdmin = false,
-        string? systemPromptAppend = null)
+        string? systemPromptAppend = null,
+        Action? onDispose = null)
     {
         _key = key;
         _binaryPath = binaryPath;
@@ -502,6 +521,7 @@ internal sealed class AgyAcpWorker : IAgyWorker
         _sessionOwnerUserId = ownerUserId;
         _sessionOwnerIsAdmin = ownerIsAdmin;
         _systemPromptAppend = string.IsNullOrWhiteSpace(systemPromptAppend) ? null : systemPromptAppend.Trim();
+        _onDispose = onDispose;
 
         StartProcess();
     }
@@ -639,9 +659,7 @@ internal sealed class AgyAcpWorker : IAgyWorker
                     url = _havenMcpUrl,
                     headers = new object[]
                     {
-                        new { name = "Authorization", value = $"Bearer {_havenMcpToken}" },
-                        new { name = "X-Haven-User-Id", value = _sessionOwnerUserId.ToString() },
-                        new { name = "X-Haven-Is-Admin", value = _sessionOwnerIsAdmin ? "true" : "false" }
+                        new { name = "Authorization", value = $"Bearer {_havenMcpToken}" }
                     }
                 }
             }
@@ -1122,6 +1140,7 @@ internal sealed class AgyAcpWorker : IAgyWorker
     public void Dispose()
     {
         _isClosed = true;
+        try { _onDispose?.Invoke(); } catch { }
         try { _stdin?.Dispose(); } catch { }
         try
         {

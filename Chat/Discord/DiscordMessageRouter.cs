@@ -73,7 +73,8 @@ public class DiscordMessageRouter
         int    maxTurns,
         CancellationToken ct = default,
         string? modelOverride = null,
-        List<string>? images = null)
+        List<string>? images = null,
+        List<string>? toolAllowlist = null)
     {
         bool HasPerm(string p) => isAdmin || permissions.Contains(p);
 
@@ -147,7 +148,15 @@ public class DiscordMessageRouter
                 if (_agy.AdminOnly && !isAdmin && !HasPerm(AshServer.Auth.Permissions.AgyAccess))
                     throw new InvalidOperationException("Antigravity CLI (agy) models require Administrator privileges or the 'agy_access' permission.");
 
-                await foreach (var evt in _agy.StreamTurnAsync(conversationId, modelId, aiMessages, autoEffort, ct).WithCancellation(ct))
+                await foreach (var evt in _agy.StreamTurnAsync(
+                    conversationId,
+                    modelId,
+                    aiMessages,
+                    autoEffort,
+                    interactiveApprovals: false,
+                    ownerUserId: userId,
+                    ownerIsAdmin: isAdmin,
+                    ct: ct).WithCancellation(ct))
                 {
                     if (evt.Kind == "delta" && !string.IsNullOrEmpty(evt.Text))
                         responseText += evt.Text;
@@ -158,7 +167,18 @@ public class DiscordMessageRouter
             else if (useAgent)
             {
                 var (backend, modelName) = await _backends.Resolve(modelId);
-                var runner = new AgentRunner(backend, modelName, _plugins, _mcp, _rag, maxIterations: maxTurns, diffusion: _diffusion, hmb: _hmb);
+                var runner = new AgentRunner(
+                    backend,
+                    modelName,
+                    _plugins,
+                    _mcp,
+                    _rag,
+                    maxIterations: maxTurns,
+                    diffusion: _diffusion,
+                    hmb: _hmb,
+                    toolAllowlist: toolAllowlist,
+                    ownerUserId: userId > 0 ? userId : null,
+                    isAdmin: isAdmin);
                 await foreach (var evt in runner.Run(aiMessages).WithCancellation(ct))
                 {
                     switch (evt.Type)
@@ -181,8 +201,8 @@ public class DiscordMessageRouter
         }
         catch (OperationCanceledException) { throw; }
 
-        // Commit any [REMEMBER: ...] anchors into shared 64-bit HMB vault and clean tags for chat output
-        if (!string.IsNullOrEmpty(responseText) && _hmb != null && _config.GetValue("HavenStack:HmbAutoRecall", true))
+        // Commit any [REMEMBER: ...] anchors into shared 64-bit HMB vault and clean tags for chat output (admins only for global vault writes)
+        if (!string.IsNullOrEmpty(responseText) && _hmb != null && isAdmin && _config.GetValue("HavenStack:HmbAutoRecall", true))
         {
             var (cleaned, _) = await _hmb.CommitRememberTagsAsync(responseText, ct);
             if (!string.IsNullOrWhiteSpace(cleaned))

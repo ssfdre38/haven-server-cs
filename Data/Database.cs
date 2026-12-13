@@ -13,6 +13,7 @@ public class Database
     private readonly string _connectionString;
     private readonly SecretProtector _secrets;
     public string DbPath { get; }
+    public SecretProtector Secrets => _secrets;
 
     public Database(string dbPath, SecretProtector? secrets = null)
     {
@@ -35,6 +36,9 @@ public class Database
     {
         var conn = new SqliteConnection(_connectionString);
         conn.Open();
+        using var pragma = conn.CreateCommand();
+        pragma.CommandText = "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;";
+        pragma.ExecuteNonQuery();
         return conn;
     }
 
@@ -262,7 +266,74 @@ public class Database
         cmd.ExecuteNonQuery();
 
         SeedSystemRoles(conn);
+        EnsureSchemaMigrations(conn);
         MigratePlaintextBackendKeys(conn);
+        MigratePlaintextGridWorkerSecrets(conn);
+    }
+
+    private static bool ColumnExists(SqliteConnection conn, string table, string column)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"PRAGMA table_info({table});";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static void EnsureSchemaMigrations(SqliteConnection conn)
+    {
+        if (!ColumnExists(conn, "users", "token_version"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;";
+            alter.ExecuteNonQuery();
+        }
+
+        if (!ColumnExists(conn, "document_chunks", "owner_user_id"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE document_chunks ADD COLUMN owner_user_id INTEGER NOT NULL DEFAULT 0;";
+            alter.ExecuteNonQuery();
+        }
+
+        using var idx = conn.CreateCommand();
+        idx.CommandText = "CREATE INDEX IF NOT EXISTS idx_document_chunks_owner ON document_chunks(owner_user_id);";
+        idx.ExecuteNonQuery();
+    }
+
+    private void MigratePlaintextGridWorkerSecrets(SqliteConnection conn)
+    {
+        var toEncrypt = new List<(string Id, string Secret)>();
+        using (var sel = conn.CreateCommand())
+        {
+            sel.CommandText = "SELECT id, secret FROM grid_workers WHERE secret IS NOT NULL AND secret != ''";
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                var id = r.GetString(0);
+                var raw = r.GetString(1);
+                if (!SecretProtector.IsProtected(raw))
+                    toEncrypt.Add((id, raw));
+            }
+        }
+
+        foreach (var (id, raw) in toEncrypt)
+        {
+            try
+            {
+                var enc = _secrets.Protect(raw);
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE grid_workers SET secret = $s WHERE id = $id";
+                upd.Parameters.AddWithValue("$s", enc!);
+                upd.Parameters.AddWithValue("$id", id);
+                upd.ExecuteNonQuery();
+            }
+            catch { }
+        }
     }
 
     private void MigratePlaintextBackendKeys(SqliteConnection conn)
@@ -370,11 +441,47 @@ public class Database
         return user;
     });
 
+    public sealed record UserAuthState(int Id, string Username, bool IsAdmin, int TokenVersion);
+
+    public Task<UserAuthState?> GetUserAuthState(int id) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, username, is_admin, token_version FROM users WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return (UserAuthState?)null;
+        return new UserAuthState(
+            r.GetInt32(0),
+            r.GetString(1),
+            r.GetInt32(2) != 0,
+            r.IsDBNull(3) ? 1 : r.GetInt32(3));
+    });
+
+    public int GetUserTokenVersionSync(int userId)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT token_version FROM users WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", userId);
+        var val = cmd.ExecuteScalar();
+        return val is null or DBNull ? 1 : Convert.ToInt32(val);
+    }
+
+    public Task IncrementTokenVersion(int userId) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", userId);
+        cmd.ExecuteNonQuery();
+    });
+
     public Task UpdateUserPassword(int userId, string newHash) => Task.Run(() =>
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE users SET password_hash = $h WHERE id = $id";
+        cmd.CommandText = "UPDATE users SET password_hash = $h, token_version = COALESCE(token_version, 1) + 1 WHERE id = $id";
         cmd.Parameters.AddWithValue("$h", newHash);
         cmd.Parameters.AddWithValue("$id", userId);
         cmd.ExecuteNonQuery();
@@ -414,7 +521,7 @@ public class Database
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE users SET is_admin = $a WHERE id = $id";
+        cmd.CommandText = "UPDATE users SET is_admin = $a, token_version = COALESCE(token_version, 1) + 1 WHERE id = $id";
         cmd.Parameters.AddWithValue("$a", isAdmin ? 1 : 0);
         cmd.Parameters.AddWithValue("$id", userId);
         cmd.ExecuteNonQuery();
@@ -1355,14 +1462,30 @@ public class Database
         cmd.ExecuteNonQuery();
     });
 
-    public Task<bool> CancelReminder(int id, int? userId = null) => Task.Run(() =>
+    public Task<string?> GetExternalIdForUser(int userId, string provider) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT external_id FROM external_identities WHERE user_id = $uid AND provider = $p ORDER BY id DESC LIMIT 1";
+        cmd.Parameters.AddWithValue("$uid", userId);
+        cmd.Parameters.AddWithValue("$p", provider);
+        var val = cmd.ExecuteScalar();
+        return val is null or DBNull ? null : Convert.ToString(val);
+    });
+
+    public Task<bool> CancelReminder(int id, int? userId = null, string? channelTarget = null) => Task.Run(() =>
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         if (userId.HasValue && userId.Value > 0)
         {
-            cmd.CommandText = "UPDATE reminders SET status = 'cancelled' WHERE id = $id AND (user_id = $uid OR user_id = 0) AND status = 'pending'";
+            cmd.CommandText = "UPDATE reminders SET status = 'cancelled' WHERE id = $id AND user_id = $uid AND status = 'pending'";
             cmd.Parameters.AddWithValue("$uid", userId.Value);
+        }
+        else if (!string.IsNullOrWhiteSpace(channelTarget))
+        {
+            cmd.CommandText = "UPDATE reminders SET status = 'cancelled' WHERE id = $id AND user_id = 0 AND channel_target = $tgt AND status = 'pending'";
+            cmd.Parameters.AddWithValue("$tgt", channelTarget);
         }
         else
         {

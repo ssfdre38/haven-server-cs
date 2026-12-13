@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
@@ -83,6 +84,19 @@ public sealed class HavenMcpServer
     public string InternalAcpToken { get; } =
         "hv_mcp_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
 
+    /// <summary>
+    /// Per-worker scoped ACP tokens binding each resident worker to its authoritative server-side (UserId, IsAdmin) identity.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, (int UserId, bool IsAdmin)> _workerTokens = new(StringComparer.Ordinal);
+
+    private static readonly HashSet<string> AdminOnlyTools = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "haven_mesh_status",
+        "haven_grid_status",
+        "haven_channels_status",
+        "haven_hmb_remember"
+    };
+
     public HavenMcpServer(
         Database db,
         IConfiguration config,
@@ -123,6 +137,34 @@ public sealed class HavenMcpServer
         var a = Encoding.UTF8.GetBytes(InternalAcpToken);
         var b = Encoding.UTF8.GetBytes(token.Trim());
         return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    public string IssueWorkerToken(int userId, bool isAdmin)
+    {
+        var token = "hv_mcpw_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        _workerTokens[token] = (Math.Max(0, userId), isAdmin);
+        return token;
+    }
+
+    public void RevokeWorkerToken(string? token)
+    {
+        if (!string.IsNullOrWhiteSpace(token))
+            _workerTokens.TryRemove(token.Trim(), out _);
+    }
+
+    public bool TryValidateWorkerToken(string? token, out int userId, out bool isAdmin)
+    {
+        userId = 0;
+        isAdmin = false;
+        if (string.IsNullOrWhiteSpace(token)) return false;
+        var trimmed = token.Trim();
+        if (_workerTokens.TryGetValue(trimmed, out var scope))
+        {
+            userId = scope.UserId;
+            isAdmin = scope.IsAdmin;
+            return true;
+        }
+        return false;
     }
 
     public static IReadOnlyList<string> ReadOnlyToolNames { get; } =
@@ -294,7 +336,7 @@ public sealed class HavenMcpServer
 
                     case "tools/list":
                     {
-                        var tools = BuildAllToolDefinitions();
+                        var tools = await BuildAllToolDefinitionsAsync(ctx);
                         return JsonRpcOk(idRaw!, new { tools }, ctx.SessionId);
                     }
 
@@ -399,9 +441,21 @@ public sealed class HavenMcpServer
 
     // ── Tool Definitions ──────────────────────────────────────────────────────
 
-    private List<object> BuildAllToolDefinitions()
+    private async Task<List<object>> BuildAllToolDefinitionsAsync(HavenMcpCallContext ctx)
     {
-        var list = new List<object>(BuildBuiltinToolDefs());
+        var list = new List<object>();
+        foreach (var def in BuildBuiltinToolDefs())
+        {
+            var nameProp = def.GetType().GetProperty("name")?.GetValue(def) as string;
+            if (!ctx.IsAdmin && nameProp != null && AdminOnlyTools.Contains(nameProp))
+                continue;
+            list.Add(def);
+        }
+
+        var canRunAgentTools = ctx.IsAdmin ||
+            (ctx.UserId > 0 && await _db.UserHasPermission(ctx.UserId, AshServer.Auth.Permissions.AgentMode));
+        if (!canRunAgentTools)
+            return list;
 
         foreach (var pm in BuildPluginToolMappings())
         {
@@ -620,7 +674,7 @@ public sealed class HavenMcpServer
         switch (toolName)
         {
             case "haven_get_stack_status":
-                return (JsonSerializer.Serialize(await BuildStackStatusObjectAsync(ct), PrettyJson), false);
+                return (JsonSerializer.Serialize(await BuildStackStatusObjectAsync(ctx, ct), PrettyJson), false);
 
             case "haven_list_models":
                 return (JsonSerializer.Serialize(await BuildModelsObjectAsync(ct), PrettyJson), false);
@@ -663,6 +717,7 @@ public sealed class HavenMcpServer
 
             case "haven_hmb_remember":
             {
+                if (!ctx.IsAdmin) return ("Administrator privileges are required to write to the shared 64-bit HMB vault.", true);
                 if (_hmb == null) return ("64-bit HMB service is not configured on this server.", true);
                 var concept = StrArg(args, "concept");
                 var content = StrArg(args, "content");
@@ -683,7 +738,7 @@ public sealed class HavenMcpServer
                 return (JsonSerializer.Serialize(new
                 {
                     online = true,
-                    vault_path = _profiler?.SharedHmbVaultPath ?? "",
+                    vault_path = ctx.IsAdmin ? (_profiler?.SharedHmbVaultPath ?? "") : "",
                     stats
                 }, PrettyJson), false);
             }
@@ -727,7 +782,7 @@ public sealed class HavenMcpServer
             case "haven_rag_list_documents":
             {
                 if (_rag == null) return ("RAG service is not configured on this server.", true);
-                var docs = await _rag.ListDocumentsAsync();
+                var docs = await _rag.ListDocumentsAsync(ctx.UserId > 0 ? ctx.UserId : null, ctx.IsAdmin);
                 return (JsonSerializer.Serialize(new
                 {
                     count = docs.Count,
@@ -749,7 +804,7 @@ public sealed class HavenMcpServer
                 if (string.IsNullOrWhiteSpace(query)) return ("'query' is required.", true);
                 var filename = StrArg(args, "filename");
                 var limit = Math.Clamp(IntArg(args, "limit", 5), 1, 20);
-                var hits = await _rag.SearchAsync(query, filename, limit, ct);
+                var hits = await _rag.SearchAsync(query, filename, limit, ct, ctx.UserId > 0 ? ctx.UserId : null, ctx.IsAdmin);
                 if (hits.Count == 0)
                     return ($"No RAG document chunks matched \"{query}\".", false);
                 return (JsonSerializer.Serialize(new
@@ -768,6 +823,7 @@ public sealed class HavenMcpServer
 
             case "haven_grid_status":
             {
+                if (!ctx.IsAdmin) return ("Administrator privileges are required to inspect Compute Grid workers.", true);
                 var workers = _grid?.ActiveWorkers ?? [];
                 return (JsonSerializer.Serialize(new
                 {
@@ -797,6 +853,7 @@ public sealed class HavenMcpServer
 
             case "haven_mesh_status":
             {
+                if (!ctx.IsAdmin) return ("Administrator privileges are required to inspect Mesh VPN topology.", true);
                 if (_mesh == null) return ("Mesh VPN service is not configured on this server.", true);
                 var snap = await _mesh.GetStatusAsync(ct);
                 return (JsonSerializer.Serialize(new
@@ -836,11 +893,14 @@ public sealed class HavenMcpServer
             }
 
             case "haven_channels_status":
-                return (JsonSerializer.Serialize(await BuildCapabilitiesObjectAsync(), PrettyJson), false);
+                if (!ctx.IsAdmin) return ("Administrator privileges are required to inspect messaging channels and MCP inventory.", true);
+                return (JsonSerializer.Serialize(await BuildCapabilitiesObjectAsync(ctx), PrettyJson), false);
 
             case "haven_reminders_list":
             {
-                int? filterUid = ctx.IsAdmin ? null : (ctx.UserId > 0 ? ctx.UserId : null);
+                if (!ctx.IsAdmin && ctx.UserId <= 0)
+                    return ("An authenticated Haven user account is required to list reminders.", true);
+                int? filterUid = ctx.IsAdmin ? null : ctx.UserId;
                 var pending = await _db.GetPendingReminders(filterUid);
                 return (JsonSerializer.Serialize(new
                 {
@@ -860,6 +920,8 @@ public sealed class HavenMcpServer
 
             case "haven_reminders_create":
             {
+                if (ctx.UserId <= 0)
+                    return ("An authenticated Haven user account is required to create reminders.", true);
                 var message = StrArg(args, "message")?.Trim();
                 var when = StrArg(args, "when")?.Trim();
                 var dueRaw = StrArg(args, "due_at_utc")?.Trim();
@@ -888,8 +950,8 @@ public sealed class HavenMcpServer
                     return ("Provide either 'when' (e.g. 'in 30m', 'at 14:30') or ISO-8601 'due_at_utc'.", true);
                 }
 
-                var uid = ctx.UserId > 0 ? ctx.UserId : 1;
-                var created = await _db.CreateReminder(uid, "all", "", message, dueAtUtc, intervalSeconds);
+                var linkedWa = await _db.GetExternalIdForUser(ctx.UserId, "whatsapp");
+                var created = await _db.CreateReminder(ctx.UserId, "all", linkedWa ?? "", message, dueAtUtc, intervalSeconds);
                 return (JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -903,20 +965,23 @@ public sealed class HavenMcpServer
 
             case "haven_reminders_cancel":
             {
+                if (!ctx.IsAdmin && ctx.UserId <= 0)
+                    return ("An authenticated Haven user account is required to cancel reminders.", true);
                 var id = IntArg(args, "id", 0);
                 if (id <= 0) return ("Valid positive 'id' is required.", true);
-                int? scopeUid = ctx.IsAdmin ? null : (ctx.UserId > 0 ? ctx.UserId : 1);
+                int? scopeUid = ctx.IsAdmin ? null : ctx.UserId;
                 var ok = await _db.CancelReminder(id, scopeUid);
                 return (ok ? $"Cancelled reminder #{id}." : $"Reminder #{id} not found or not pending.", !ok);
             }
 
             case "haven_search_conversations":
             {
+                if (ctx.UserId <= 0)
+                    return ("An authenticated Haven user account is required to search conversation history.", true);
                 var query = StrArg(args, "query")?.Trim();
                 if (string.IsNullOrWhiteSpace(query)) return ("'query' is required.", true);
                 var limit = Math.Clamp(IntArg(args, "limit", 10), 1, 20);
-                var uid = ctx.UserId > 0 ? ctx.UserId : 1;
-                var hits = await _db.SearchConversations(uid, query, limit);
+                var hits = await _db.SearchConversations(ctx.UserId, query, limit);
                 return (JsonSerializer.Serialize(new
                 {
                     query,
@@ -949,11 +1014,16 @@ public sealed class HavenMcpServer
         // Dynamic Haven Plugin bridge (including built-in core-tools plugin handlers)
         if (toolName.StartsWith("haven_plugin_", StringComparison.OrdinalIgnoreCase) && _plugins != null)
         {
+            var canRunTools = ctx.IsAdmin ||
+                (ctx.UserId > 0 && await _db.UserHasPermission(ctx.UserId, AshServer.Auth.Permissions.AgentMode));
+            if (!canRunTools)
+                return ("Agent mode permission is required to execute Haven plugin tools.", true);
+
             var mapping = BuildPluginToolMappings().FirstOrDefault(m => m.McpName.Equals(toolName, StringComparison.OrdinalIgnoreCase));
             if (mapping != null)
             {
                 var output = AshServer.Agent.AgentTools.IsBuiltinTool(mapping.OriginalName)
-                    ? await AshServer.Agent.AgentTools.Execute(mapping.OriginalName, args)
+                    ? await AshServer.Agent.AgentTools.Execute(mapping.OriginalName, args, ct)
                     : await _plugins.ExecuteTool(mapping.OriginalName, args);
                 return (output, false);
             }
@@ -962,6 +1032,11 @@ public sealed class HavenMcpServer
         // Dynamic External MCP Server bridge
         if (toolName.StartsWith("haven_mcp_", StringComparison.OrdinalIgnoreCase) && _externalMcp != null)
         {
+            var canRunTools = ctx.IsAdmin ||
+                (ctx.UserId > 0 && await _db.UserHasPermission(ctx.UserId, AshServer.Auth.Permissions.AgentMode));
+            if (!canRunTools)
+                return ("Agent mode permission is required to execute external MCP server tools.", true);
+
             var mapping = BuildExternalMcpToolMappings().FirstOrDefault(m => m.McpName.Equals(toolName, StringComparison.OrdinalIgnoreCase));
             if (mapping != null)
             {
@@ -975,7 +1050,7 @@ public sealed class HavenMcpServer
 
     // ── Shared Data Builders (Tools + Resources) ──────────────────────────────
 
-    private async Task<object> BuildStackStatusObjectAsync(CancellationToken ct)
+    private async Task<object> BuildStackStatusObjectAsync(HavenMcpCallContext ctx, CancellationToken ct)
     {
         var llmProbe = _profiler != null
             ? SafeAsync(() => _profiler.ProbeHealthEngineAsync(_profiler.ActiveLlmUrl, ct), null)
@@ -997,7 +1072,7 @@ public sealed class HavenMcpServer
             : Task.FromResult(new List<string>());
         var backendsDb = SafeAsync(() => _db.GetAllBackends(), new List<AshServer.Models.AiBackend>());
         var ragDocs = _rag != null
-            ? SafeAsync(() => _rag.ListDocumentsAsync(), new List<IndexedDocumentSummary>())
+            ? SafeAsync(() => _rag.ListDocumentsAsync(ctx.UserId > 0 ? ctx.UserId : null, ctx.IsAdmin), new List<IndexedDocumentSummary>())
             : Task.FromResult(new List<IndexedDocumentSummary>());
 
         await Task.WhenAll(llmProbe, diffHealth, hmbStats, allModels, diffModels, diffLoras, backendsDb, ragDocs);
@@ -1013,8 +1088,8 @@ public sealed class HavenMcpServer
                 name = "haven-server-cs",
                 version = UpdateManager.CurrentVersion,
                 runtime = ".NET 10",
-                bound = Program.StartupBoundSummary,
-                local_url = Program.StartupLocalBaseUrl,
+                bound = ctx.IsAdmin ? Program.StartupBoundSummary : "configured",
+                local_url = ctx.IsAdmin ? Program.StartupLocalBaseUrl : "",
                 uptime_seconds = uptimeSeconds,
                 mcp_endpoint = "/mcp"
             },
@@ -1037,28 +1112,30 @@ public sealed class HavenMcpServer
             {
                 online = llmProbe.Result != null,
                 engine = llmProbe.Result ?? _profiler?.ActiveLlmEngine ?? "offline",
-                url = _profiler?.ActiveLlmUrl ?? "",
-                configured_backends = backendsDb.Result.Select(b => new
-                {
-                    id = b.Id,
-                    name = b.Name,
-                    type = b.Type,
-                    enabled = b.Enabled
-                }).ToList(),
+                url = ctx.IsAdmin ? (_profiler?.ActiveLlmUrl ?? "") : "",
+                configured_backends = ctx.IsAdmin
+                    ? backendsDb.Result.Select(b => new
+                    {
+                        id = b.Id,
+                        name = b.Name,
+                        type = b.Type,
+                        enabled = b.Enabled
+                    }).ToList()
+                    : [],
                 discovered_model_count = allModels.Result.Count
             },
             diffusion = new
             {
                 online = diffHealth.Result != null,
                 engine = diffHealth.Result != null ? "haven-diffusion" : (_profiler?.ActiveDiffusionEngine ?? "offline"),
-                url = _profiler?.ActiveDiffusionUrl ?? "",
+                url = ctx.IsAdmin ? (_profiler?.ActiveDiffusionUrl ?? "") : "",
                 model_count = diffModels.Result.Count,
                 lora_count = diffLoras.Result.Count
             },
             hmb = new
             {
                 online = hmbStats.Result != null,
-                vault_path = _profiler?.SharedHmbVaultPath ?? "",
+                vault_path = ctx.IsAdmin ? (_profiler?.SharedHmbVaultPath ?? "") : "",
                 stats = hmbStats.Result
             },
             rag = new
@@ -1070,7 +1147,7 @@ public sealed class HavenMcpServer
             {
                 active_workers = _grid?.ActiveWorkers.Count ?? 0
             },
-            agy_subsystem = _agy?.GetStatusSnapshot(),
+            agy_subsystem = ctx.IsAdmin ? _agy?.GetStatusSnapshot() : _agy?.GetPublicStatusSnapshot(),
             plugins_enabled = _plugins?.EnabledCount ?? 0,
             external_mcp_connected = _externalMcp?.GetServerInfos().Count(s => s.Connected) ?? 0
         };
@@ -1107,17 +1184,17 @@ public sealed class HavenMcpServer
         };
     }
 
-    private async Task<object> BuildCapabilitiesObjectAsync()
+    private async Task<object> BuildCapabilitiesObjectAsync(HavenMcpCallContext ctx)
     {
         var ragDocs = _rag != null
-            ? await SafeAsync(() => _rag.ListDocumentsAsync(), new List<IndexedDocumentSummary>())
+            ? await SafeAsync(() => _rag.ListDocumentsAsync(ctx.UserId > 0 ? ctx.UserId : null, ctx.IsAdmin), new List<IndexedDocumentSummary>())
             : new List<IndexedDocumentSummary>();
         var plugins = _plugins?.Plugins ?? [];
         var extMcp = _externalMcp?.GetServerInfos() ?? [];
 
         return new
         {
-            channels = new
+            channels = ctx.IsAdmin ? new
             {
                 whatsapp = new
                 {
@@ -1138,8 +1215,8 @@ public sealed class HavenMcpServer
                 {
                     enabled = _slack?.Enabled ?? false
                 }
-            },
-            plugins = plugins.Select(p => new
+            } : null,
+            plugins = plugins.Where(p => ctx.IsAdmin || p.Enabled).Select(p => new
             {
                 id = p.Id,
                 name = p.Name,
@@ -1147,15 +1224,17 @@ public sealed class HavenMcpServer
                 enabled = p.Enabled,
                 tools = p.Tools.Select(t => t.Name).ToList()
             }).ToList(),
-            external_mcp_servers = extMcp.Select(s => new
-            {
-                id = s.Id,
-                name = s.Name,
-                type = s.Type,
-                connected = s.Connected,
-                tool_count = s.ToolCount,
-                tools = s.Tools
-            }).ToList(),
+            external_mcp_servers = ctx.IsAdmin
+                ? extMcp.Select(s => new
+                {
+                    id = s.Id,
+                    name = s.Name,
+                    type = s.Type,
+                    connected = s.Connected,
+                    tool_count = s.ToolCount,
+                    tools = s.Tools
+                }).ToList()
+                : [],
             rag_documents = ragDocs.Select(d => new
             {
                 document_id = d.DocumentId,
@@ -1169,10 +1248,10 @@ public sealed class HavenMcpServer
     {
         return uri switch
         {
-            "haven://status" => (JsonSerializer.Serialize(await BuildStackStatusObjectAsync(ct), PrettyJson), true),
+            "haven://status" => (JsonSerializer.Serialize(await BuildStackStatusObjectAsync(ctx, ct), PrettyJson), true),
             "haven://companion" => (JsonSerializer.Serialize(_personality?.GetProfile() ?? new SoulConfig(), PrettyJson), true),
             "haven://models" => (JsonSerializer.Serialize(await BuildModelsObjectAsync(ct), PrettyJson), true),
-            "haven://capabilities" => (JsonSerializer.Serialize(await BuildCapabilitiesObjectAsync(), PrettyJson), true),
+            "haven://capabilities" => (JsonSerializer.Serialize(await BuildCapabilitiesObjectAsync(ctx), PrettyJson), true),
             _ => ("", false)
         };
     }

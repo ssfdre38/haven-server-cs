@@ -369,33 +369,47 @@ public class OpenAiGatewayController : ControllerBase
         if (req.Messages == null || req.Messages.Count == 0)
             return BadRequest(new { error = "Messages array cannot be empty." });
 
-        var chatMessages = new List<ChatMessage>(req.Messages.Count);
-        foreach (var m in req.Messages)
-        {
-            var (text, images) = ParseOpenAiContent(m.Content);
-            chatMessages.Add(new ChatMessage(m.Role.ToLowerInvariant(), text, images));
-        }
-
-        var lastMessage = chatMessages[^1].Content ?? "";
-
-        var guardResult = _promptGuard.Check(lastMessage, "HavenOpenAiGateway");
-        if (!guardResult.Safe)
-        {
-            return StatusCode(403, new
-            {
-                error = "Prompt Injection Blocked",
-                rule = guardResult.Rule,
-                reason = guardResult.Reason
-            });
-        }
-
-        string targetModel = req.Model ?? "default";
-        string? explicitEffort = !string.IsNullOrWhiteSpace(req.ThinkingEffort) ? req.ThinkingEffort : req.ReasoningEffort;
-        string? effectiveEffort = explicitEffort;
         var isAdmin = User.FindFirstValue("is_admin") == "true";
         HashSet<string>? permissions = null;
         if (int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid))
             permissions = await _db.GetUserPermissions(uid);
+
+        if (!isAdmin && !(permissions?.Contains(AshServer.Auth.Permissions.ApiAccess) ?? false))
+            return StatusCode(403, new { error = "Your account does not have API chat access." });
+
+        var chatMessages = new List<ChatMessage>(req.Messages.Count);
+        foreach (var m in req.Messages)
+        {
+            var role = (m.Role ?? "user").Trim().ToLowerInvariant();
+            var (text, images) = ParseOpenAiContent(m.Content);
+
+            if (role == "system" && !isAdmin && !(permissions?.Contains(AshServer.Auth.Permissions.SystemPrompt) ?? false))
+            {
+                return StatusCode(403, new { error = "Custom system prompts require Administrator privileges or the 'system_prompt' permission." });
+            }
+
+            if ((role == "user" || role == "system") && !string.IsNullOrWhiteSpace(text))
+            {
+                var guardResult = _promptGuard.Check(text, "HavenOpenAiGateway");
+                if (!guardResult.Safe)
+                {
+                    return StatusCode(403, new
+                    {
+                        error = "Prompt Injection Blocked",
+                        rule = guardResult.Rule,
+                        reason = guardResult.Reason
+                    });
+                }
+            }
+
+            chatMessages.Add(new ChatMessage(role, text, images));
+        }
+
+        var lastMessage = chatMessages[^1].Content ?? "";
+
+        string targetModel = req.Model ?? "default";
+        string? explicitEffort = !string.IsNullOrWhiteSpace(req.ThinkingEffort) ? req.ThinkingEffort : req.ReasoningEffort;
+        string? effectiveEffort = explicitEffort;
 
         var lastMsgObj = chatMessages[^1];
         var hasImages = lastMsgObj.Images is { Count: > 0 };
@@ -607,6 +621,14 @@ public class OpenAiGatewayController : ControllerBase
     [HttpPost("agent/run")]
     public async Task<IActionResult> RunAgent([FromBody] HavenAgentRunRequest req, CancellationToken ct)
     {
+        var isAdmin = User.FindFirstValue("is_admin") == "true";
+        if (!isAdmin &&
+            (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid) ||
+             !await _db.UserHasPermission(uid, AshServer.Auth.Permissions.AgentMode)))
+        {
+            return StatusCode(403, new { error = "Agent mode permission is required." });
+        }
+
         if (string.IsNullOrWhiteSpace(req.Goal))
             return BadRequest(new { error = "Agent goal is required." });
 

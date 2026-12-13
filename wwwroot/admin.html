@@ -2165,7 +2165,10 @@ document.addEventListener('visibilitychange', () => {
 
 async function loadAgyStatus(syncFormInputs = false) {
   try {
-    const resp = await fetch('/api/agy/status', { cache: 'no-store' });
+    const resp = await fetch('/api/agy/status', {
+      cache: 'no-store',
+      headers: token ? { Authorization: `Bearer ${token}` } : {}
+    });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const agy = await resp.json();
     renderAgyStatus(agy, syncFormInputs);
@@ -2182,7 +2185,10 @@ async function loadAgyStatus(syncFormInputs = false) {
 
 async function loadHavenStackStatus(syncFormInputs = false) {
   try {
-    const resp = await fetch('/api/stack/status', { cache: 'no-store' });
+    const resp = await fetch('/api/stack/status', {
+      cache: 'no-store',
+      headers: token ? { Authorization: `Bearer ${token}` } : {}
+    });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const st = await resp.json();
     const llm = st.llm || {};
@@ -5300,7 +5306,9 @@ async function adminHubDelete(modelId, modelName) {
 
 async function loadAdminCompanion() {
   try {
-    const resp = await fetch('/api/companion');
+    const resp = await fetch('/api/companion', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {}
+    });
     if (!resp.ok) return;
     const c = await resp.json();
     document.getElementById('adm-c-name').value = c.name || 'Haven';

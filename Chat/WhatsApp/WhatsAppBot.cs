@@ -519,7 +519,9 @@ public sealed class WhatsAppBot : IHostedService
                 if (arg.StartsWith("cancel ", StringComparison.OrdinalIgnoreCase) &&
                     int.TryParse(arg[7..].Trim().TrimStart('#'), out var cancelId))
                 {
-                    var removed = await _db.CancelReminder(cancelId, effectiveUserId > 0 ? effectiveUserId : null);
+                    int? scopeUid = isAdmin ? null : (effectiveUserId > 0 ? effectiveUserId : null);
+                    string? scopeTarget = !isAdmin && effectiveUserId <= 0 ? phone : null;
+                    var removed = await _db.CancelReminder(cancelId, scopeUid, scopeTarget);
                     return await EmitTextReplyAsync(msg, removed ? $"✅ Cancelled reminder #{cancelId}." : $"❌ Reminder #{cancelId} not found.", sendReply, ct);
                 }
 
@@ -607,7 +609,8 @@ public sealed class WhatsAppBot : IHostedService
                 maxTurns: maxTurns,
                 ct: ct,
                 modelOverride: modelOverride,
-                images: images);
+                images: images,
+                toolAllowlist: identity.ToolAllowlist);
 
             if (string.IsNullOrWhiteSpace(response)) response = "…";
 

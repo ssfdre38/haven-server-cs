@@ -302,6 +302,13 @@ public class Program
                     builder.Configuration.GetValue("RateLimit:Http:WindowSeconds", 60));
                 policy.QueueLimit = 0;
             });
+            opts.AddFixedWindowLimiter("auth", policy =>
+            {
+                policy.PermitLimit = builder.Configuration.GetValue("RateLimit:Auth:PermitLimit", 20);
+                policy.Window = TimeSpan.FromSeconds(
+                    builder.Configuration.GetValue("RateLimit:Auth:WindowSeconds", 60));
+                policy.QueueLimit = 0;
+            });
         });
 
         builder.Services.AddControllers()
@@ -320,14 +327,39 @@ public class Program
                     ValidateIssuer = false,
                     ValidateAudience = false,
                 };
-                // Allow token from WebSocket query string
                 opts.Events = new JwtBearerEvents
                 {
-                    OnMessageReceived = ctx =>
+                    OnTokenValidated = async ctx =>
                     {
-                        var token = ctx.Request.Query["token"].ToString();
-                        if (!string.IsNullOrEmpty(token)) ctx.Token = token;
-                        return Task.CompletedTask;
+                        var uidRaw = ctx.Principal?.FindFirstValue(ClaimTypes.NameIdentifier);
+                        if (!int.TryParse(uidRaw, out var uid) || uid <= 0)
+                        {
+                            ctx.Fail("Invalid user identifier claim.");
+                            return;
+                        }
+
+                        var dbSvc = ctx.HttpContext.RequestServices.GetRequiredService<Database>();
+                        var state = await dbSvc.GetUserAuthState(uid);
+                        if (state == null)
+                        {
+                            ctx.Fail("User account no longer exists.");
+                            return;
+                        }
+
+                        var tvClaim = ctx.Principal?.FindFirstValue("tv");
+                        if (!string.IsNullOrEmpty(tvClaim) &&
+                            (!int.TryParse(tvClaim, out var tv) || tv != state.TokenVersion))
+                        {
+                            ctx.Fail("Token has been revoked.");
+                            return;
+                        }
+
+                        if (ctx.Principal?.Identity is ClaimsIdentity identity)
+                        {
+                            var existingAdmin = identity.FindFirst("is_admin");
+                            if (existingAdmin != null) identity.RemoveClaim(existingAdmin);
+                            identity.AddClaim(new Claim("is_admin", state.IsAdmin ? "true" : "false"));
+                        }
                     }
                 };
             });
@@ -401,25 +433,46 @@ public class Program
 
             var ws = await ctx.WebSockets.AcceptWebSocketAsync();
 
+            bool isAdmin = false;
+            HashSet<string>? permissions = null;
+
             if (requireAuth)
             {
-                // Read first message — it must be {"token":"..."}
+                // Read first message — it must be {"token":"..."} within 5s and 16 KB
+                const int maxPreAuthBytes = 16 * 1024;
                 var buf = new byte[4096];
                 WebSocketReceiveResult result;
                 using var ms = new MemoryStream();
-                do
+                using var authCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                authCts.CancelAfter(TimeSpan.FromSeconds(5));
+                try
                 {
-                    result = await ws.ReceiveAsync(buf, CancellationToken.None);
-                    if (result.MessageType == WebSocketMessageType.Close) return;
-                    ms.Write(buf, 0, result.Count);
-                } while (!result.EndOfMessage);
+                    do
+                    {
+                        result = await ws.ReceiveAsync(buf, authCts.Token);
+                        if (result.MessageType == WebSocketMessageType.Close) return;
+                        if (ms.Length + result.Count > maxPreAuthBytes)
+                        {
+                            await ws.CloseAsync(WebSocketCloseStatus.MessageTooBig, "auth payload too large", CancellationToken.None);
+                            return;
+                        }
+                        ms.Write(buf, 0, result.Count);
+                    } while (!result.EndOfMessage);
+                }
+                catch
+                {
+                    try { await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "auth timeout", CancellationToken.None); } catch { }
+                    return;
+                }
 
                 string? jwtToken = null;
                 try
                 {
-                    var doc = JsonDocument.Parse(ms.ToArray());
-                    doc.RootElement.TryGetProperty("token", out var t);
-                    jwtToken = t.GetString();
+                    using var doc = JsonDocument.Parse(ms.ToArray());
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                        doc.RootElement.TryGetProperty("token", out var t) &&
+                        t.ValueKind == JsonValueKind.String)
+                        jwtToken = t.GetString();
                 }
                 catch { }
 
@@ -429,6 +482,7 @@ public class Program
                     return;
                 }
 
+                string? tokenVersionClaim = null;
                 try
                 {
                     var tokenHandler = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler();
@@ -441,30 +495,34 @@ public class Program
                     }, out _);
                     userId = int.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier)!);
                     username = principal.FindFirstValue(ClaimTypes.Name)!;
+                    tokenVersionClaim = principal.FindFirstValue("tv");
                 }
                 catch
                 {
                     await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "unauthorized", CancellationToken.None);
                     return;
                 }
-            }
 
-            // Load user permissions for this session
-            bool isAdmin = false;
-            HashSet<string>? permissions = null;
-            if (!requireAuth)
+                var authState = await dbSvc.GetUserAuthState(userId);
+                if (authState == null ||
+                    (!string.IsNullOrEmpty(tokenVersionClaim) &&
+                     (!int.TryParse(tokenVersionClaim, out var tv) || tv != authState.TokenVersion)))
+                {
+                    await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "unauthorized", CancellationToken.None);
+                    return;
+                }
+
+                username = authState.Username;
+                isAdmin = authState.IsAdmin;
+                permissions = isAdmin
+                    ? [.. AshServer.Auth.Permissions.All]
+                    : await dbSvc.GetUserPermissions(userId);
+            }
+            else
             {
                 // No-auth mode: treat the local connection as having full access
                 isAdmin = true;
                 permissions = [.. AshServer.Auth.Permissions.All];
-            }
-            else if (userId > 0)
-            {
-                var user = await dbSvc.GetUserById(userId);
-                isAdmin = user?.IsAdmin ?? false;
-                permissions = isAdmin
-                    ? [.. AshServer.Auth.Permissions.All]
-                    : await dbSvc.GetUserPermissions(userId);
             }
 
             await chat.Handle(ctx, ws, userId, username, isAdmin, permissions);

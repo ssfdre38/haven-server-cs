@@ -499,7 +499,7 @@ public class HavenModelHubService
         }
     }
 
-    public object GetHubOverview()
+    public object GetHubOverview(bool includeHostPaths = true)
     {
         var profile = _profiler.LastProfile ?? _profiler.ProfileSystem();
         var ramGb = Math.Round(profile.TotalRamGb, 1);
@@ -543,8 +543,8 @@ public class HavenModelHubService
                 fits_hardware = fits,
                 hardware_note = hwNote,
                 installed = installedPath != null,
-                installed_path = installedPath,
-                can_delete = canDelete,
+                installed_path = includeHostPaths ? installedPath : null,
+                can_delete = includeHostPaths && canDelete,
                 active_job_id = activeJob?.Id,
                 active_status = activeJob?.Status,
                 active_percent = activeJob?.Percent ?? 0
@@ -568,19 +568,21 @@ public class HavenModelHubService
                 recommended_llm_id = starterLlmId,
                 recommended_diffusion_id = "dreamshaper8-lcm-safetensors"
             },
-            directories = new
-            {
-                llm = llmDir,
-                diffusion = diffDir,
-                lora = loraDir
-            },
+            directories = includeHostPaths
+                ? new
+                {
+                    llm = llmDir,
+                    diffusion = diffDir,
+                    lora = loraDir
+                }
+                : null,
             installed_count = items.Count(i => i.installed),
             models = items,
-            downloads = GetDownloadsSnapshot()
+            downloads = GetDownloadsSnapshot(includeHostPaths)
         };
     }
 
-    public IReadOnlyList<object> GetDownloadsSnapshot()
+    public IReadOnlyList<object> GetDownloadsSnapshot(bool includeHostPaths = true)
     {
         return _jobs.Values
             .OrderByDescending(j => j.StartedAt)
@@ -592,7 +594,7 @@ public class HavenModelHubService
                 name = j.Name,
                 filename = j.Filename,
                 category = j.Category,
-                destination_path = j.DestinationPath,
+                destination_path = includeHostPaths ? j.DestinationPath : null,
                 status = j.Status,
                 bytes_downloaded = j.BytesDownloaded,
                 total_bytes = j.TotalBytes,

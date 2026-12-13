@@ -302,12 +302,35 @@ public sealed class AgyCliSubsystem : IDisposable
     {
         try
         {
+            var extraRoots = new List<string>();
+            var dbPath = _config["DatabasePath"]?.Trim();
+            if (!string.IsNullOrWhiteSpace(dbPath))
+            {
+                try
+                {
+                    var dbDir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
+                    if (!string.IsNullOrWhiteSpace(dbDir)) extraRoots.Add(dbDir);
+                }
+                catch { }
+            }
+            var oauthDir = _config["GoogleOAuth:DataDir"]?.Trim();
+            if (!string.IsNullOrWhiteSpace(oauthDir))
+            {
+                try { extraRoots.Add(Path.GetFullPath(oauthDir)); } catch { }
+            }
+            var uploadsDir = _config["UploadsDir"] ?? _config["Uploads:Directory"];
+            if (!string.IsNullOrWhiteSpace(uploadsDir))
+            {
+                try { extraRoots.Add(Path.GetFullPath(uploadsDir.Trim())); } catch { }
+            }
+
             var json = AgyPolicyBuilder.BuildPolicySettingsJson(
                 PermissionMode,
                 ProtectHavenFiles,
                 AllowRules,
                 AskRules,
-                DenyRules);
+                DenyRules,
+                extraRoots);
             PolicySettingsPath = AgyPolicyBuilder.WriteIsolatedPolicyFile(json);
         }
         catch (Exception ex)
@@ -355,6 +378,9 @@ public sealed class AgyCliSubsystem : IDisposable
 
         if (!actorIsAdmin && entry.Request.OwnerUserId != actorUserId)
             return (false, "You are not authorized to resolve this permission request.", null);
+
+        if (rememberRule && !actorIsAdmin)
+            return (false, "Administrator privileges are required to save persistent AGY allow/deny rules.", null);
 
         if (!_pendingApprovals.TryRemove(approvalId, out entry))
             return (false, $"Pending approval '{approvalId}' was already resolved.", null);
@@ -1552,6 +1578,28 @@ public sealed class AgyCliSubsystem : IDisposable
         };
     }
 
+    /// <summary>
+    /// Redacted status snapshot for unauthenticated or non-admin callers (omits host filesystem paths,
+    /// worker PIDs/keys, internal URLs, and allow/deny policy rules).
+    /// </summary>
+    public object GetPublicStatusSnapshot()
+    {
+        var groups = _cachedGroups;
+        var canServe = CanServeModels;
+        return new
+        {
+            detected = IsDetected,
+            active = IsActive,
+            enabled = Enabled,
+            ready = IsReady,
+            checking = _isChecking,
+            lifecycle_state = _lifecycleState,
+            sleeping = IsSleeping,
+            authenticated = IsAuthenticated,
+            model_count = canServe ? groups.Count : 0
+        };
+    }
+
     public (bool Ok, string Message) UpdateConfig(
         bool? enabled,
         string? permissionMode,
@@ -2012,29 +2060,42 @@ public sealed class AgyCliSubsystem : IDisposable
                     AdditionalDirs)
                 : null;
 
-            worker = useAcp
-                ? new AgyAcpWorker(
-                    key: workerKey,
-                    binaryPath: BinaryPath!,
-                    model: model,
-                    effort: effectiveEffort,
-                    permissionMode: PermissionMode,
-                    workspaceDir: resolvedWs,
-                    additionalDirs: AdditionalDirs,
-                    havenMcpUrl: HavenMcpUrl,
-                    havenMcpToken: _havenMcpServer?.InternalAcpToken,
-                    ownerUserId: ownerUserId,
-                    ownerIsAdmin: ownerIsAdmin,
-                    systemPromptAppend: systemPromptAppend)
-                : new AgyResidentWorker(
-                    key: workerKey,
-                    binaryPath: BinaryPath!,
-                    model: model,
-                    effort: effectiveEffort,
-                    permissionMode: PermissionMode,
-                    workspaceDir: resolvedWs,
-                    policySettingsPath: PolicySettingsPath,
-                    additionalDirs: AdditionalDirs);
+            var workerMcpToken = useAcp && _havenMcpServer != null
+                ? _havenMcpServer.IssueWorkerToken(ownerUserId, ownerIsAdmin)
+                : null;
+
+            try
+            {
+                worker = useAcp
+                    ? new AgyAcpWorker(
+                        key: workerKey,
+                        binaryPath: BinaryPath!,
+                        model: model,
+                        effort: effectiveEffort,
+                        permissionMode: PermissionMode,
+                        workspaceDir: resolvedWs,
+                        additionalDirs: AdditionalDirs,
+                        havenMcpUrl: HavenMcpUrl,
+                        havenMcpToken: workerMcpToken,
+                        ownerUserId: ownerUserId,
+                        ownerIsAdmin: ownerIsAdmin,
+                        systemPromptAppend: systemPromptAppend,
+                        onDispose: workerMcpToken != null ? () => _havenMcpServer?.RevokeWorkerToken(workerMcpToken) : null)
+                    : new AgyResidentWorker(
+                        key: workerKey,
+                        binaryPath: BinaryPath!,
+                        model: model,
+                        effort: effectiveEffort,
+                        permissionMode: PermissionMode,
+                        workspaceDir: resolvedWs,
+                        policySettingsPath: PolicySettingsPath,
+                        additionalDirs: AdditionalDirs);
+            }
+            catch
+            {
+                if (workerMcpToken != null) _havenMcpServer?.RevokeWorkerToken(workerMcpToken);
+                throw;
+            }
 
             if (isPersistent)
                 _workers[workerKey] = worker;
