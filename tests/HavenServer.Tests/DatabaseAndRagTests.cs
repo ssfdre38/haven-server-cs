@@ -189,4 +189,37 @@ public sealed class DatabaseAndRagTests
             Directory.Delete(dir, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task Database_ExternalConversationUpsertsOnResetAndBlankSearchDoesNotThrow()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"haven_ext_conv_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(dir, "ext.db");
+
+        try
+        {
+            var db = new Database(dbPath);
+            db.Initialize();
+            var user = await db.CreateUser("daniel", "h", null, true);
+
+            var conv1 = await db.CreateConversation(user.Id, "WA Thread 1");
+            var conv2 = await db.CreateConversation(user.Id, "WA Thread 2");
+
+            await db.CreateExternalConversation("whatsapp", "15551234567", conv1);
+            await db.CreateExternalConversation("whatsapp", "15551234567", conv2);
+
+            var active = await db.GetConversationsForExternalChannel("whatsapp", "15551234567");
+            Assert.Single(active);
+            Assert.Equal(conv2, active[0].Id);
+
+            // Blank FTS5 search must short-circuit cleanly without throwing SQLite syntax error
+            Assert.Empty(await db.SearchConversations(user.Id, "   "));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
 }

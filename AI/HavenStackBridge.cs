@@ -210,7 +210,8 @@ public class HavenDiffusionService
                 data[0].TryGetProperty("url", out var urlEl))
             {
                 var rel = urlEl.GetString() ?? "";
-                var fname = Path.GetFileName(rel);
+                var rawFname = Path.GetFileName(rel);
+                var fname = !string.IsNullOrWhiteSpace(rawFname) ? Uri.UnescapeDataString(rawFname) : "";
                 if (!string.IsNullOrWhiteSpace(fname))
                     galleryUrl = $"/api/diffusion/gallery/{Uri.EscapeDataString(fname)}";
             }
@@ -373,17 +374,20 @@ public class HavenHmbService
 
             var sb = new StringBuilder();
             sb.AppendLine("[Shared 64-Bit HMB Companion Memory Recall]:");
-            int count = 0;
+            int added = 0;
             foreach (var m in matches.EnumerateArray())
             {
-                if (++count > maxMatches) break;
+                if (added >= maxMatches) break;
                 var cat = m.TryGetProperty("category", out var c) ? c.GetString() : "EPISODIC";
                 var concept = m.TryGetProperty("concept", out var cn) ? cn.GetString() : "Anchor";
                 var text = m.TryGetProperty("content", out var ctEl) ? ctEl.GetString() : "";
                 if (!string.IsNullOrWhiteSpace(text))
+                {
                     sb.AppendLine($"• [{cat}] {concept}: {text}");
+                    added++;
+                }
             }
-            if (count == 0) return null;
+            if (added == 0) return null;
             sb.AppendLine("[End Shared Memory Context — You may save important new long-term facts with [REMEMBER: CATEGORY | Title | Content]]");
             return sb.ToString().TrimEnd();
         }

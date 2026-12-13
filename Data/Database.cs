@@ -416,28 +416,35 @@ public class Database
     public Task<User> CreateUser(string username, string passwordHash, string? email, bool isAdmin = false) => Task.Run(() =>
     {
         using var conn = Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO users (username, password_hash, email, is_admin)
-            VALUES ($u, $p, $e, $a);
-            SELECT id, username, password_hash, email, is_admin, created_at FROM users WHERE id = last_insert_rowid();
-            """;
-        cmd.Parameters.AddWithValue("$u", username);
-        cmd.Parameters.AddWithValue("$p", passwordHash);
-        cmd.Parameters.AddWithValue("$e", (object?)email ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$a", isAdmin ? 1 : 0);
-        using var r = cmd.ExecuteReader();
-        r.Read();
-        var user = MapUser(r)!;
-        r.Dispose();
-        cmd.Dispose();
+        using var tx = conn.BeginTransaction();
+        User user;
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO users (username, password_hash, email, is_admin)
+                VALUES ($u, $p, $e, $a);
+                SELECT id, username, password_hash, email, is_admin, created_at FROM users WHERE id = last_insert_rowid();
+                """;
+            cmd.Parameters.AddWithValue("$u", username);
+            cmd.Parameters.AddWithValue("$p", passwordHash);
+            cmd.Parameters.AddWithValue("$e", (object?)email ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$a", isAdmin ? 1 : 0);
+            using var r = cmd.ExecuteReader();
+            r.Read();
+            user = MapUser(r)!;
+        }
 
-        // Auto-assign 'user' system role (id=1) to every new user
-        using var cmd2 = conn.CreateCommand();
-        cmd2.CommandText = "INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES ($u, 1)";
-        cmd2.Parameters.AddWithValue("$u", user.Id);
-        cmd2.ExecuteNonQuery();
+        // Auto-assign 'user' system role (id=1) to every new user atomically
+        using (var cmd2 = conn.CreateCommand())
+        {
+            cmd2.Transaction = tx;
+            cmd2.CommandText = "INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES ($u, 1)";
+            cmd2.Parameters.AddWithValue("$u", user.Id);
+            cmd2.ExecuteNonQuery();
+        }
 
+        tx.Commit();
         return user;
     });
 
@@ -620,6 +627,10 @@ public class Database
     public Task<List<(Conversation Conv, Message Msg)>> SearchConversations(int userId, string query, int limit = 20)
         => Task.Run(() =>
         {
+            var trimmed = query?.Trim() ?? "";
+            if (string.IsNullOrEmpty(trimmed))
+                return new List<(Conversation, Message)>();
+
             using var conn = Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -636,7 +647,7 @@ public class Database
             // Sanitize FTS5 query: escape special characters then wrap in double-quotes
             // for phrase search, then add * for prefix matching.
             // FTS5 special chars: " ( ) * ^ - OR AND NOT
-            var sanitizedQuery = "\"" + query.Replace("\"", "\"\"") + "\"*";
+            var sanitizedQuery = "\"" + trimmed.Replace("\"", "\"\"") + "\"*";
             cmd.Parameters.AddWithValue("@q", sanitizedQuery);
             cmd.Parameters.AddWithValue("@uid", userId);
             cmd.Parameters.AddWithValue("@limit", limit);
@@ -679,7 +690,11 @@ public class Database
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "INSERT OR IGNORE INTO external_conversations (provider, channel_key, conv_id) VALUES ($p, $k, $c)";
+        cmd.CommandText = """
+            INSERT INTO external_conversations (provider, channel_key, conv_id)
+            VALUES ($p, $k, $c)
+            ON CONFLICT(provider, channel_key) DO UPDATE SET conv_id = excluded.conv_id
+            """;
         cmd.Parameters.AddWithValue("$p", provider);
         cmd.Parameters.AddWithValue("$k", channelKey);
         cmd.Parameters.AddWithValue("$c", convId);
@@ -1033,19 +1048,25 @@ public class Database
 
     private static void SetRolePermissionsSync(SqliteConnection conn, int roleId, List<string> permissions)
     {
-        using var del = conn.CreateCommand();
-        del.CommandText = "DELETE FROM role_permissions WHERE role_id = $rid";
-        del.Parameters.AddWithValue("$rid", roleId);
-        del.ExecuteNonQuery();
+        using var tx = conn.BeginTransaction();
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM role_permissions WHERE role_id = $rid";
+            del.Parameters.AddWithValue("$rid", roleId);
+            del.ExecuteNonQuery();
+        }
 
         foreach (var perm in permissions.Distinct())
         {
             using var ins = conn.CreateCommand();
+            ins.Transaction = tx;
             ins.CommandText = "INSERT OR IGNORE INTO role_permissions (role_id, permission) VALUES ($rid, $p)";
             ins.Parameters.AddWithValue("$rid", roleId);
             ins.Parameters.AddWithValue("$p", perm);
             ins.ExecuteNonQuery();
         }
+        tx.Commit();
     }
 
     // ── User ↔ Role assignments ────────────────────────────────────────────

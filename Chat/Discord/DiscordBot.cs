@@ -89,7 +89,16 @@ public sealed class DiscordBot : IHostedService, IAsyncDisposable
         _client = new DiscordSocketClient(socketCfg);
         _client.Log             += OnLog;
         _client.Ready           += OnReady;
-        _client.MessageReceived += OnMessageReceived;
+        _client.MessageReceived += rawMsg =>
+        {
+            // Offload heavy AI/DB routing off Discord.Net's gateway thread
+            _ = Task.Run(async () =>
+            {
+                try { await OnMessageReceived(rawMsg); }
+                catch (Exception ex) { _logger.LogError(ex, "[discord] Unhandled exception processing message"); }
+            });
+            return Task.CompletedTask;
+        };
 
         await _client.LoginAsync(TokenType.Bot, token);
         await _client.StartAsync();
@@ -141,8 +150,9 @@ public sealed class DiscordBot : IHostedService, IAsyncDisposable
         var externalId     = msg.Author.Id.ToString();
         var externalUser   = msg.Author.Username;
         bool isDm          = msg.Channel is IDMChannel;
-        bool mentionsBot   = _client is not null
-                             && msg.MentionedUsers.Any(u => u.Id == _client.CurrentUser.Id);
+        var botUserId      = _client?.CurrentUser?.Id;
+        bool mentionsBot   = botUserId.HasValue
+                             && msg.MentionedUsers.Any(u => u.Id == botUserId.Value);
         bool hasPrefix     = content.StartsWith(prefix, StringComparison.Ordinal);
 
         // ── Link command ────────────────────────────────────────────────────
@@ -306,6 +316,12 @@ public sealed class DiscordBot : IHostedService, IAsyncDisposable
         }
 
         var (userId, provider) = result.Value;
+        if (!string.Equals(provider, "discord", StringComparison.OrdinalIgnoreCase))
+        {
+            await msg.Channel.SendMessageAsync(
+                $"❌ That link code was issued for `{provider}`, not Discord. Generate a Discord link code from your profile.");
+            return;
+        }
         await _db.AddIdentity(userId, provider, externalId, externalUser);
         await _db.AddAuditEntry("discord", msg.Channel.Id.ToString(), externalId, externalUser,
             userId, "identity_linked");

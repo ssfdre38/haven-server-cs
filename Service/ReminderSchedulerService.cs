@@ -98,9 +98,13 @@ public sealed class ReminderSchedulerService : BackgroundService
             if (hh is >= 0 and <= 23)
             {
                 var nowLocal = DateTimeOffset.Now;
-                var targetLocal = new DateTimeOffset(nowLocal.Year, nowLocal.Month, nowLocal.Day, hh, mm, 0, nowLocal.Offset);
+                var targetDateTime = new DateTime(nowLocal.Year, nowLocal.Month, nowLocal.Day, hh, mm, 0, DateTimeKind.Unspecified);
+                var targetLocal = new DateTimeOffset(targetDateTime, TimeZoneInfo.Local.GetUtcOffset(targetDateTime));
                 if (targetLocal <= nowLocal)
-                    targetLocal = targetLocal.AddDays(1);
+                {
+                    targetDateTime = targetDateTime.AddDays(1);
+                    targetLocal = new DateTimeOffset(targetDateTime, TimeZoneInfo.Local.GetUtcOffset(targetDateTime));
+                }
                 var msg = mAt.Groups[4].Value.Trim();
                 if (!string.IsNullOrWhiteSpace(msg))
                 {
@@ -112,14 +116,23 @@ public sealed class ReminderSchedulerService : BackgroundService
         return null;
     }
 
-    private static TimeSpan ToSpan(int amount, string unit) => unit.ToLowerInvariant()[0] switch
+    private static readonly TimeSpan MaxReminderSpan = TimeSpan.FromDays(365);
+
+    private static TimeSpan ToSpan(int amount, string unit)
     {
-        's' => TimeSpan.FromSeconds(amount),
-        'm' => TimeSpan.FromMinutes(amount),
-        'h' => TimeSpan.FromHours(amount),
-        'd' => TimeSpan.FromDays(amount),
-        _ => TimeSpan.Zero
-    };
+        if (amount <= 0) return TimeSpan.Zero;
+        double seconds = unit.ToLowerInvariant()[0] switch
+        {
+            's' => amount,
+            'm' => amount * 60.0,
+            'h' => amount * 3600.0,
+            'd' => amount * 86400.0,
+            _ => 0
+        };
+        if (seconds <= 0 || seconds > MaxReminderSpan.TotalSeconds)
+            return TimeSpan.Zero;
+        return TimeSpan.FromSeconds(seconds);
+    }
 
     private static string ShortUnit(string unit) => unit.ToLowerInvariant()[0] switch
     {

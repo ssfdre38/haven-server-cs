@@ -79,6 +79,7 @@ public sealed class WhatsAppBot : IHostedService
     private readonly ConcurrentDictionary<string, byte> _seenMessageIds = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> _seenOrder = new();
 
+    private readonly object _configReloadLock = new();
     private long _messagesReceived;
     private long _messagesReplied;
     private DateTimeOffset _lastMessageUtc = DateTimeOffset.MinValue;
@@ -161,6 +162,14 @@ public sealed class WhatsAppBot : IHostedService
     /// Reloads WhatsApp settings immediately from config.json (if present) falling back to IConfiguration.
     /// </summary>
     public void ReloadConfig()
+    {
+        lock (_configReloadLock)
+        {
+            ReloadConfigInternal();
+        }
+    }
+
+    private void ReloadConfigInternal()
     {
         JsonObject? fileSection = null;
         try
@@ -721,22 +730,30 @@ public sealed class WhatsAppBot : IHostedService
         bool sendReply,
         CancellationToken ct)
     {
+        bool allSent = true;
         if (sendReply)
         {
             if (msg.Source == "cloud_api" && IsCloudApiConfigured)
             {
                 foreach (var chunk in SplitMessage(text, 4000))
-                    await SendCloudApiTextAsync(msg.SenderPhone, chunk, ct);
+                {
+                    if (!await SendCloudApiTextAsync(msg.SenderPhone, chunk, ct))
+                        allSent = false;
+                }
             }
             else if (msg.Source == "bridge" && !string.IsNullOrWhiteSpace(BridgeUrl))
             {
                 foreach (var chunk in SplitMessage(text, 4000))
-                    await SendBridgeReplyAsync(msg.ChatId, msg.SenderPhone, chunk, msg.MessageId, null, null, ct);
+                {
+                    if (!await SendBridgeReplyAsync(msg.ChatId, msg.SenderPhone, chunk, msg.MessageId, null, null, ct))
+                        allSent = false;
+                }
             }
         }
 
-        Interlocked.Increment(ref _messagesReplied);
-        return new WhatsAppReplyResult(true, false, ReplyText: text);
+        if (allSent)
+            Interlocked.Increment(ref _messagesReplied);
+        return new WhatsAppReplyResult(allSent, false, ReplyText: text);
     }
 
     public Task<(bool Ok, string Detail)> SendTestMessageAsync(string toPhone, string text, CancellationToken ct = default) =>

@@ -80,7 +80,13 @@ public record RoleUpdateRequest(string? Name, string? Description, string? Color
 
 // ── Chat DTOs ──────────────────────────────────────────────────────────────
 
-public record ChatMessage(string Role, string Content, List<string>? Images = null);
+public record ChatMessage(
+    string Role,
+    string Content,
+    List<string>? Images = null,
+    JsonElement? ToolCalls = null,
+    string? ToolCallId = null
+);
 
 // ── Admin DTOs ─────────────────────────────────────────────────────────────
 

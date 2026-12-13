@@ -78,9 +78,11 @@ public class DiscordMessageRouter
     {
         bool HasPerm(string p) => isAdmin || permissions.Contains(p);
 
-        // Load history — warm from DB if cache is cold
+        // Load history — warm from DB if cache is cold (synchronized check)
         var history = _cache.GetOrAdd(conversationId, _ => []);
-        if (history.Count == 0)
+        bool isEmpty;
+        lock (history) { isEmpty = history.Count == 0; }
+        if (isEmpty)
         {
             var dbMsgs = await _db.GetMessages(conversationId);
             lock (history)
@@ -190,6 +192,8 @@ public class DiscordMessageRouter
                             if (!string.IsNullOrEmpty(evt.Content))
                                 responseText = evt.Content;
                             break;
+                        case "error":
+                            throw new InvalidOperationException(evt.Content ?? "Agent execution failed.");
                     }
                 }
             }

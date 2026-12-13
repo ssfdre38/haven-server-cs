@@ -22,6 +22,8 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
     private readonly IConfiguration _config;
     private readonly ILogger<WhatsAppBridgeSupervisor> _log;
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _startLock = new(1, 1);
+    private readonly SemaphoreSlim _stdinLock = new(1, 1);
     private readonly ConcurrentQueue<string> _recentLogs = new();
 
     private Process? _proc;
@@ -37,7 +39,17 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
     public string? BridgeDir { get; }
     public bool IsNodeDetected => !string.IsNullOrWhiteSpace(NodePath);
     public bool IsBridgeScriptFound => !string.IsNullOrWhiteSpace(BridgeDir) && File.Exists(Path.Combine(BridgeDir, "index.js"));
-    public bool IsConnected => _state == "connected" && _proc is { HasExited: false };
+    public bool IsConnected => _state == "connected" && TryGetAlivePid() != null;
+
+    private int? TryGetAlivePid()
+    {
+        lock (_lock)
+        {
+            if (_proc == null) return null;
+            try { return _proc.HasExited ? null : _proc.Id; }
+            catch { return null; }
+        }
+    }
 
     public WhatsAppBridgeSupervisor(IConfiguration config, ILogger<WhatsAppBridgeSupervisor> log)
     {
@@ -100,87 +112,99 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
         if (!IsBridgeScriptFound)
             return (false, "Bridge script 'scripts/whatsapp-bridge/index.js' was not found next to the server.");
 
-        lock (_lock)
-        {
-            if (_proc is { HasExited: false })
-                return (true, $"WhatsApp QR bridge is already running (state={_state}).");
-            _state = "starting";
-            _qrDataUrl = null;
-            _connectedJid = null;
-            _lastError = null;
-        }
-
-        // Auto-enable bridge mode & ensure a shared secret exists
-        var secret = EnsureBridgeSecretAndEnable(bot);
-
-        // Auto-install node_modules on first run
-        var nodeModules = Path.Combine(BridgeDir!, "node_modules", "@whiskeysockets", "baileys");
-        if (!Directory.Exists(nodeModules))
-        {
-            if (string.IsNullOrWhiteSpace(NpmPath))
-            {
-                _state = "error";
-                _lastError = "npm not found on PATH to install Baileys bridge dependencies.";
-                return (false, _lastError);
-            }
-
-            _state = "installing";
-            AppendLog("Installing WhatsApp bridge dependencies (npm install)…");
-            var installOk = await RunNpmInstallAsync(ct);
-            if (!installOk)
-            {
-                _state = "error";
-                return (false, _lastError ?? "npm install failed for scripts/whatsapp-bridge.");
-            }
-        }
-
-        var port = _config.GetValue("Port", 18799);
-        var psi = new ProcessStartInfo
-        {
-            FileName = NodePath!,
-            Arguments = "index.js",
-            WorkingDirectory = BridgeDir!,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8
-        };
-        psi.Environment["HAVEN_URL"] = $"http://127.0.0.1:{port}";
-        psi.Environment["HAVEN_WA_SECRET"] = secret;
-        psi.Environment["HAVEN_WA_EMIT_QR_JSON"] = "1";
-        psi.Environment["WA_AUTH_DIR"] = Path.Combine(BridgeDir!, "auth_state");
-
+        await _startLock.WaitAsync(ct);
         try
         {
-            var proc = Process.Start(psi);
-            if (proc == null)
-            {
-                _state = "error";
-                _lastError = "Failed to spawn node WhatsApp bridge process.";
-                return (false, _lastError);
-            }
+            if (_disposed)
+                return (false, "WhatsApp bridge supervisor is shutting down.");
+
+            if (TryGetAlivePid() != null)
+                return (true, $"WhatsApp QR bridge is already running (state={_state}).");
 
             lock (_lock)
             {
-                _proc = proc;
-                _stdin = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
                 _state = "starting";
+                _qrDataUrl = null;
+                _connectedJid = null;
+                _lastError = null;
             }
 
-            AppendLog($"Started WhatsApp QR bridge (PID {proc.Id}). Waiting for QR or saved session…");
-            _ = Task.Run(() => ReadStdoutLoopAsync(proc));
-            _ = Task.Run(() => ReadStderrLoopAsync(proc));
+            // Auto-enable bridge mode & ensure a shared secret exists
+            var secret = EnsureBridgeSecretAndEnable(bot);
 
-            return (true, "WhatsApp QR bridge started — waiting for QR code or session restore.");
+            // Auto-install node_modules on first run
+            var nodeModules = Path.Combine(BridgeDir!, "node_modules", "@whiskeysockets", "baileys");
+            if (!Directory.Exists(nodeModules))
+            {
+                if (string.IsNullOrWhiteSpace(NpmPath))
+                {
+                    _state = "error";
+                    _lastError = "npm not found on PATH to install Baileys bridge dependencies.";
+                    return (false, _lastError);
+                }
+
+                _state = "installing";
+                AppendLog("Installing WhatsApp bridge dependencies (npm install)…");
+                var installOk = await RunNpmInstallAsync(ct);
+                if (!installOk)
+                {
+                    _state = "error";
+                    return (false, _lastError ?? "npm install failed for scripts/whatsapp-bridge.");
+                }
+            }
+
+            var port = _config.GetValue("Port", 18799);
+            var psi = new ProcessStartInfo
+            {
+                FileName = NodePath!,
+                Arguments = "index.js",
+                WorkingDirectory = BridgeDir!,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            psi.Environment["HAVEN_URL"] = $"http://127.0.0.1:{port}";
+            psi.Environment["HAVEN_WA_SECRET"] = secret;
+            psi.Environment["HAVEN_WA_EMIT_QR_JSON"] = "1";
+            psi.Environment["WA_AUTH_DIR"] = Path.Combine(BridgeDir!, "auth_state");
+
+            try
+            {
+                var proc = Process.Start(psi);
+                if (proc == null)
+                {
+                    _state = "error";
+                    _lastError = "Failed to spawn node WhatsApp bridge process.";
+                    return (false, _lastError);
+                }
+
+                lock (_lock)
+                {
+                    _proc = proc;
+                    _stdin = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
+                    _state = "starting";
+                }
+
+                AppendLog($"Started WhatsApp QR bridge (PID {proc.Id}). Waiting for QR or saved session…");
+                _ = Task.Run(() => ReadStdoutLoopAsync(proc));
+                _ = Task.Run(() => ReadStderrLoopAsync(proc));
+
+                return (true, "WhatsApp QR bridge started — waiting for QR code or session restore.");
+            }
+            catch (Exception ex)
+            {
+                _state = "error";
+                _lastError = ex.Message;
+                return (false, $"Failed to start WhatsApp bridge: {ex.Message}");
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            _state = "error";
-            _lastError = ex.Message;
-            return (false, $"Failed to start WhatsApp bridge: {ex.Message}");
+            _startLock.Release();
         }
     }
 
@@ -246,20 +270,28 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
             using var p = Process.Start(psi);
             if (p == null) { _lastError = "Failed to spawn npm install."; return false; }
 
-            var outTask = p.StandardOutput.ReadToEndAsync(ct);
-            var errTask = p.StandardError.ReadToEndAsync(ct);
-            await p.WaitForExitAsync(ct);
-            var stderr = await errTask;
-            await outTask;
-
-            if (p.ExitCode != 0)
+            try
             {
-                _lastError = $"npm install exited with code {p.ExitCode}: {stderr.Trim()}";
-                AppendLog(_lastError);
-                return false;
+                var outTask = p.StandardOutput.ReadToEndAsync(ct);
+                var errTask = p.StandardError.ReadToEndAsync(ct);
+                await p.WaitForExitAsync(ct);
+                var stderr = await errTask;
+                await outTask;
+
+                if (p.ExitCode != 0)
+                {
+                    _lastError = $"npm install exited with code {p.ExitCode}: {stderr.Trim()}";
+                    AppendLog(_lastError);
+                    return false;
+                }
+                AppendLog("Dependencies installed successfully.");
+                return true;
             }
-            AppendLog("Dependencies installed successfully.");
-            return true;
+            catch
+            {
+                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+                throw;
+            }
         }
         catch (Exception ex)
         {
@@ -273,11 +305,9 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
     {
         try
         {
-            while (!proc.HasExited)
+            string? line;
+            while ((line = await proc.StandardOutput.ReadLineAsync()) != null)
             {
-                var line = await proc.StandardOutput.ReadLineAsync();
-                if (line == null) break;
-
                 if (line.StartsWith(EventPrefix, StringComparison.Ordinal))
                 {
                     HandleBridgeEventJson(line[EventPrefix.Length..]);
@@ -291,6 +321,7 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
         catch { }
         finally
         {
+            StreamWriter? oldStdin = null;
             lock (_lock)
             {
                 if (ReferenceEquals(_proc, proc))
@@ -298,10 +329,13 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
                     if (_state is not ("logged_out" or "stopped"))
                         _state = "stopped";
                     _qrDataUrl = null;
+                    oldStdin = _stdin;
                     _stdin = null;
                     _proc = null;
                 }
             }
+            try { oldStdin?.Dispose(); } catch { }
+            try { proc.Dispose(); } catch { }
             AppendLog("Bridge process exited.");
         }
     }
@@ -310,10 +344,9 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
     {
         try
         {
-            while (!proc.HasExited)
+            string? line;
+            while ((line = await proc.StandardError.ReadLineAsync()) != null)
             {
-                var line = await proc.StandardError.ReadLineAsync();
-                if (line == null) break;
                 AppendLog("[err] " + line);
             }
         }
@@ -364,16 +397,20 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
         string? audioMime = null,
         CancellationToken ct = default)
     {
-        StreamWriter? writer;
-        lock (_lock)
-        {
-            if (_proc == null || _proc.HasExited || _stdin == null || _state != "connected")
-                return false;
-            writer = _stdin;
-        }
+        if (_disposed) return false;
 
+        await _stdinLock.WaitAsync(ct);
         try
         {
+            StreamWriter? writer;
+            lock (_lock)
+            {
+                if (_proc == null || _stdin == null || _state != "connected")
+                    return false;
+                try { if (_proc.HasExited) return false; } catch { return false; }
+                writer = _stdin;
+            }
+
             var cmd = JsonSerializer.Serialize(new
             {
                 type = "send",
@@ -391,20 +428,28 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
             _lastError = ex.Message;
             return false;
         }
+        finally
+        {
+            _stdinLock.Release();
+        }
     }
 
     public (bool Ok, string Message) Stop()
     {
         Process? toKill;
+        StreamWriter? oldStdin;
         lock (_lock)
         {
             toKill = _proc;
+            oldStdin = _stdin;
             _proc = null;
             _stdin = null;
             _state = "stopped";
             _qrDataUrl = null;
             _connectedJid = null;
         }
+
+        try { oldStdin?.Dispose(); } catch { }
 
         if (toKill != null)
         {
@@ -444,7 +489,7 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
         connected = IsConnected,
         qr_data_url = _qrDataUrl,
         connected_jid = _connectedJid,
-        pid = _proc is { HasExited: false } p ? p.Id : (int?)null,
+        pid = TryGetAlivePid(),
         last_error = _lastError,
         recent_logs = _recentLogs.ToArray()
     };
@@ -454,5 +499,7 @@ public sealed class WhatsAppBridgeSupervisor : IDisposable
         if (_disposed) return;
         _disposed = true;
         Stop();
+        try { _startLock.Dispose(); } catch { }
+        try { _stdinLock.Dispose(); } catch { }
     }
 }

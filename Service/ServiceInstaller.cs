@@ -228,8 +228,9 @@ WantedBy=multi-user.target
             RedirectStandardError  = true,
         };
         using var proc = Process.Start(psi) ?? throw new Exception($"Failed to start {cmd}");
+        var stderrTask = Task.Run(() => proc.StandardError.ReadToEnd());
         var stdout = proc.StandardOutput.ReadToEnd();
-        var stderr = proc.StandardError.ReadToEnd();
+        var stderr = stderrTask.GetAwaiter().GetResult();
         proc.WaitForExit();
 
         if (!string.IsNullOrWhiteSpace(stdout)) Console.WriteLine(stdout.TrimEnd());

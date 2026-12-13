@@ -21,14 +21,50 @@ public sealed class ConnectedWorker
     public string RemoteIp { get; set; } = string.Empty;
     public WebSocket WebSocket { get; set; } = null!;
     public SemaphoreSlim SendLock { get; } = new(1, 1);
-    public HardwareProfile Hardware { get; set; } = new();
-    public List<string> Models { get; set; } = [];
-    public bool DiffusionOnline { get; set; }
-    public string LlmEngine { get; set; } = "unknown";
-    public string Version { get; set; } = "";
+    public HardwareProfile Hardware
+    {
+        get => _hardware;
+        set => _hardware = value;
+    }
+    private volatile HardwareProfile _hardware = new();
+
+    public List<string> Models
+    {
+        get => _models;
+        set => _models = value;
+    }
+    private volatile List<string> _models = [];
+
+    public bool DiffusionOnline
+    {
+        get => _diffusionOnline;
+        set => _diffusionOnline = value;
+    }
+    private volatile bool _diffusionOnline;
+
+    public string LlmEngine
+    {
+        get => _llmEngine;
+        set => _llmEngine = value;
+    }
+    private volatile string _llmEngine = "unknown";
+
+    public string Version
+    {
+        get => _version;
+        set => _version = value;
+    }
+    private volatile string _version = "";
+
     public double? LatencyMs { get; set; }
     public DateTime ConnectedAt { get; set; } = DateTime.UtcNow;
-    public DateTime LastHeartbeat { get; set; } = DateTime.UtcNow;
+
+    private long _lastHeartbeatTicks = DateTime.UtcNow.Ticks;
+    public DateTime LastHeartbeat
+    {
+        get => new(Interlocked.Read(ref _lastHeartbeatTicks), DateTimeKind.Utc);
+        set => Interlocked.Exchange(ref _lastHeartbeatTicks, value.Ticks);
+    }
     public int ActiveConnections;
     public long TotalRequestsServed;
 
@@ -183,11 +219,16 @@ public class GridManager
             worker.FailAllPending(reason);
             try
             {
-                if (worker.WebSocket.State == WebSocketState.Open || worker.WebSocket.State == WebSocketState.CloseReceived)
+                await worker.SendLock.WaitAsync(TimeSpan.FromSeconds(2));
+                try
                 {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    await worker.WebSocket.CloseAsync(WebSocketCloseStatus.PolicyViolation, reason, cts.Token);
+                    if (worker.WebSocket.State == WebSocketState.Open || worker.WebSocket.State == WebSocketState.CloseReceived)
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        await worker.WebSocket.CloseAsync(WebSocketCloseStatus.PolicyViolation, reason, cts.Token);
+                    }
                 }
+                finally { worker.SendLock.Release(); }
             }
             catch { }
         }
@@ -289,8 +330,17 @@ public class GridManager
                 if (msgType == WebSocketMessageType.Close || raw == null)
                     break;
 
-                using var doc = JsonDocument.Parse(raw);
+                JsonDocument doc;
+                try { doc = JsonDocument.Parse(raw); }
+                catch (JsonException jex)
+                {
+                    Console.Error.WriteLine($"[grid] Ignoring malformed JSON frame from worker '{worker.Name}': {jex.Message}");
+                    continue;
+                }
+                using (doc)
+                {
                 var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
 
                 if (!root.TryGetProperty("type", out var typeEl)) continue;
                 var type = typeEl.GetString();
@@ -363,6 +413,7 @@ public class GridManager
                         toolTcs.TrySetResult(raw);
                     }
                 }
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -389,10 +440,30 @@ public class GridManager
             {
                 try
                 {
-                    using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-                    await ws.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "Server shutting down", closeCts.Token);
+                    if (worker != null)
+                    {
+                        await worker.SendLock.WaitAsync(TimeSpan.FromMilliseconds(500));
+                        try
+                        {
+                            if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+                            {
+                                using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                                await ws.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "Server shutting down", closeCts.Token);
+                            }
+                        }
+                        finally { worker.SendLock.Release(); }
+                    }
+                    else
+                    {
+                        using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                        await ws.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "Server shutting down", closeCts.Token);
+                    }
                 }
                 catch { }
+            }
+            if (worker != null)
+            {
+                try { worker.SendLock.Dispose(); } catch { }
             }
         }
     }
@@ -493,6 +564,7 @@ public class GridManager
             channel.Writer.TryComplete();
         });
 
+        bool completedNormally = false;
         try
         {
             await worker.SendJsonAsync(new
@@ -500,7 +572,7 @@ public class GridManager
                 type = "chat",
                 request_id = requestId,
                 model,
-                messages = messages.Select(m => new { role = m.Role, content = m.Content })
+                messages = messages.Select(m => new { role = m.Role, content = m.Content, images = m.Images })
             }, ct);
 
             await foreach (var ev in channel.Reader.ReadAllAsync(ct))
@@ -512,16 +584,26 @@ public class GridManager
                 }
                 else if (ev.Type == "done")
                 {
+                    completedNormally = true;
                     yield break;
                 }
                 else if (ev.Type == "error")
                 {
+                    completedNormally = true;
                     throw new InvalidOperationException(string.IsNullOrEmpty(ev.Content) ? "Remote worker inference failed." : ev.Content);
                 }
             }
+            completedNormally = true;
         }
         finally
         {
+            if (!completedNormally && !ct.IsCancellationRequested)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await worker.SendJsonAsync(new { type = "cancel", request_id = requestId }); } catch { }
+                });
+            }
             Interlocked.Decrement(ref worker.ActiveConnections);
             worker.PendingStreams.TryRemove(requestId, out _);
             channel.Writer.TryComplete();
@@ -560,7 +642,7 @@ public class GridManager
                 type = "chat_with_tools",
                 request_id = requestId,
                 model,
-                messages = messages.Select(m => new { role = m.Role, content = m.Content }),
+                messages = messages.Select(m => new { role = m.Role, content = m.Content, images = m.Images }),
                 tools
             }, ct);
 

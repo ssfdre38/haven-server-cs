@@ -65,6 +65,7 @@ public partial class RagService
 
         int embeddedCount = 0;
         bool embeddingsAvailable = true;
+        var prepared = new List<(string Content, float[]? Embedding)>(chunks.Count);
 
         foreach (var chunkText in chunks)
         {
@@ -92,8 +93,10 @@ public partial class RagService
                 }
             }
 
-            await SaveChunkAsync(documentId, filename, chunkText, embedding, ownerUserId);
+            prepared.Add((chunkText, embedding));
         }
+
+        await SaveChunksBatchAsync(documentId, filename, prepared, ownerUserId);
 
         Console.WriteLine($"[rag] Indexed '{filename}' ({chunks.Count} chunks, {embeddedCount} vector-embedded, owner={ownerUserId}, hybrid lexical ready).");
         return (documentId, chunks.Count, embeddedCount);
@@ -265,9 +268,11 @@ public partial class RagService
                         if (vec != null) return vec;
                     }
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { /* try next backend */ }
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[rag] Embedding generation failed: {ex.Message}");
@@ -278,7 +283,10 @@ public partial class RagService
 
     private static async Task<float[]?> TryOpenAiEmbeddingsAsync(string baseUrl, string? apiKey, string text, CancellationToken ct)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/v1/embeddings");
+        var embedUrl = baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
+            ? $"{baseUrl}/embeddings"
+            : $"{baseUrl}/v1/embeddings";
+        using var req = new HttpRequestMessage(HttpMethod.Post, embedUrl);
         req.Content = JsonContent.Create(new { input = text, model = "default" });
         if (!string.IsNullOrWhiteSpace(apiKey))
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
@@ -472,29 +480,46 @@ public partial class RagService
 
     // ── Database Operations ──────────────────────────────────────────────────
 
-    private async Task SaveChunkAsync(string documentId, string filename, string content, float[]? embedding, int ownerUserId = 0)
+    private async Task SaveChunksBatchAsync(
+        string documentId,
+        string filename,
+        List<(string Content, float[]? Embedding)> chunks,
+        int ownerUserId = 0)
     {
-        byte[]? byteBuffer = null;
-        if (embedding is { Length: > 0 })
-        {
-            byteBuffer = new byte[embedding.Length * sizeof(float)];
-            Buffer.BlockCopy(embedding, 0, byteBuffer, 0, byteBuffer.Length);
-        }
-
         await Task.Run(() =>
         {
             using var conn = _db.Open();
+            using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 INSERT INTO document_chunks (document_id, filename, content, embedding, owner_user_id)
                 VALUES ($d, $f, $c, $e, $uid)
                 """;
-            cmd.Parameters.AddWithValue("$d", documentId);
-            cmd.Parameters.AddWithValue("$f", filename);
-            cmd.Parameters.AddWithValue("$c", content);
-            cmd.Parameters.AddWithValue("$e", (object?)byteBuffer ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$uid", Math.Max(0, ownerUserId));
-            cmd.ExecuteNonQuery();
+            var pDoc = cmd.Parameters.Add("$d", Microsoft.Data.Sqlite.SqliteType.Text);
+            var pFile = cmd.Parameters.Add("$f", Microsoft.Data.Sqlite.SqliteType.Text);
+            var pContent = cmd.Parameters.Add("$c", Microsoft.Data.Sqlite.SqliteType.Text);
+            var pEmb = cmd.Parameters.Add("$e", Microsoft.Data.Sqlite.SqliteType.Blob);
+            var pUid = cmd.Parameters.Add("$uid", Microsoft.Data.Sqlite.SqliteType.Integer);
+
+            pDoc.Value = documentId;
+            pFile.Value = filename;
+            pUid.Value = Math.Max(0, ownerUserId);
+
+            foreach (var (content, embedding) in chunks)
+            {
+                byte[]? byteBuffer = null;
+                if (embedding is { Length: > 0 })
+                {
+                    byteBuffer = new byte[embedding.Length * sizeof(float)];
+                    Buffer.BlockCopy(embedding, 0, byteBuffer, 0, byteBuffer.Length);
+                }
+                pContent.Value = content;
+                pEmb.Value = (object?)byteBuffer ?? DBNull.Value;
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
         });
     }
 

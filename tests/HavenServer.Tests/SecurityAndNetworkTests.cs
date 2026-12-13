@@ -301,6 +301,25 @@ public sealed class SecurityAndNetworkTests
         Assert.Null(AshServer.AI.AgyPolicyBuilder.SuggestRuleForRequest(req));
     }
 
+    [Fact]
+    public void ReminderScheduler_RejectsOverflowDurationsAndAutoRouterAvoidsAutoDefaultLoop()
+    {
+        // Overflowing duration (e.g. 999999999 days) must return null instead of throwing OverflowException
+        Assert.Null(AshServer.Service.ReminderSchedulerService.ParseReminderCommand("/remind in 999999999d impossible"));
+        Assert.NotNull(AshServer.Service.ReminderSchedulerService.ParseReminderCommand("/remind in 15m check build"));
+
+        // When no models exist and configuredDefault is "auto", step 9 fallback must NOT return "auto"
+        var decision = AshServer.AI.SmartAutoRouter.RouteWithCandidates(
+            prompt: "hello",
+            localModels: [],
+            bestGridTarget: null,
+            bestAgyModel: null,
+            agyPermitted: false,
+            agyQuotaHealthy: false,
+            configuredDefault: "auto");
+        Assert.Equal("", decision.TargetModelId);
+    }
+
     private sealed class StubWebHostEnv : Microsoft.AspNetCore.Hosting.IWebHostEnvironment
     {
         public StubWebHostEnv(string root) { ContentRootPath = root; WebRootPath = root; }

@@ -24,7 +24,7 @@ public record ModelDescriptor(
 
 public interface IAiBackend
 {
-    Task<List<string>> ListModels();
+    Task<List<string>> ListModels(CancellationToken ct = default);
     IAsyncEnumerable<string> StreamChat(string model, List<ChatMessage> messages, CancellationToken ct = default);
     Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default);
 }
@@ -41,11 +41,12 @@ public class OllamaBackend : IAiBackend
         _baseUrl = baseUrl.TrimEnd('/');
     }
 
-    public async Task<List<string>> ListModels()
+    public async Task<List<string>> ListModels(CancellationToken ct = default)
     {
-        var resp = await Http.GetAsync($"{_baseUrl}/api/tags");
+        using var resp = await Http.GetAsync($"{_baseUrl}/api/tags", ct);
         resp.EnsureSuccessStatusCode();
-        var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         return doc.RootElement.GetProperty("models")
             .EnumerateArray()
             .Select(m => m.GetProperty("name").GetString()!)
@@ -107,10 +108,10 @@ public class OllamaBackend : IAiBackend
             stream = false
         });
 
-        var content = new StringContent(payload, Encoding.UTF8, "application/json");
-        var resp = await Http.PostAsync($"{_baseUrl}/api/chat", content);
+        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var resp = await Http.PostAsync($"{_baseUrl}/api/chat", content, ct);
         resp.EnsureSuccessStatusCode();
-        var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
         return doc.RootElement.GetProperty("message").Clone();
     }
 }
@@ -154,13 +155,14 @@ public class OpenAiCompatBackend : IAiBackend
         }
     }
 
-    public virtual async Task<List<string>> ListModels()
+    public virtual async Task<List<string>> ListModels(CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, BuildEndpointUrl("/models"));
         ApplyAuthHeaders(req);
-        var resp = await _http.SendAsync(req);
+        using var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
-        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
             return new List<string>();
         var list = new List<string>();
@@ -214,7 +216,25 @@ public class OpenAiCompatBackend : IAiBackend
         var result = new List<object>(messages.Count);
         foreach (var m in messages)
         {
-            if (m.Images is { Count: > 0 })
+            if (m.ToolCalls.HasValue && m.ToolCalls.Value.ValueKind == JsonValueKind.Array)
+            {
+                result.Add(new
+                {
+                    role = m.Role,
+                    content = string.IsNullOrEmpty(m.Content) ? null : m.Content,
+                    tool_calls = m.ToolCalls.Value
+                });
+            }
+            else if (string.Equals(m.Role, "tool", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(m.ToolCallId))
+            {
+                result.Add(new
+                {
+                    role = "tool",
+                    tool_call_id = m.ToolCallId,
+                    content = m.Content
+                });
+            }
+            else if (m.Images is { Count: > 0 })
             {
                 var parts = new List<object>();
                 if (!string.IsNullOrEmpty(m.Content))
@@ -335,7 +355,7 @@ public class OpenAiCompatBackend : IAiBackend
         };
         ApplyAuthHeaders(req);
 
-        var resp = await _http.SendAsync(req, ct);
+        using var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
 
         var jsonStr = await resp.Content.ReadAsStringAsync(ct);
@@ -380,7 +400,7 @@ public class AzureOpenAiBackend : OpenAiCompatBackend
         return $"{basePart}/openai/v1{v1RelativePath}{queryPart}";
     }
 
-    public override async Task<List<string>> ListModels()
+    public override async Task<List<string>> ListModels(CancellationToken ct = default)
     {
         var qIdx = _baseUrl.IndexOf('?');
         var basePart = (qIdx >= 0 ? _baseUrl[..qIdx] : _baseUrl).TrimEnd('/');
@@ -393,7 +413,7 @@ public class AzureOpenAiBackend : OpenAiCompatBackend
                 return [depName];
         }
 
-        return await base.ListModels();
+        return await base.ListModels(ct);
     }
 }
 
@@ -405,14 +425,14 @@ public class HavenCppBackend : OpenAiCompatBackend
 
     public HavenCppBackend(string baseUrl, string? apiKey) : base(baseUrl, apiKey) { }
 
-    public override async Task<List<string>> ListModels()
+    public override async Task<List<string>> ListModels(CancellationToken ct = default)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
-        if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
-        using var resp = await Http.SendAsync(req);
+        using var req = new HttpRequestMessage(HttpMethod.Get, BuildEndpointUrl("/models"));
+        ApplyAuthHeaders(req);
+        using var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
-        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
             return new List<string>();
 
@@ -441,14 +461,13 @@ public class HavenCppBackend : OpenAiCompatBackend
                 return (true, _activeModel!);
 
             var payload = JsonSerializer.Serialize(new { model });
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/models/load")
+            using var req = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUrl("/models/load"))
             {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
-            if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+            ApplyAuthHeaders(req);
 
-            using var resp = await Http.SendAsync(req, ct);
+            using var resp = await _http.SendAsync(req, ct);
             var body = await resp.Content.ReadAsStringAsync(ct);
             if (resp.IsSuccessStatusCode)
             {
@@ -473,7 +492,7 @@ public class HavenCppBackend : OpenAiCompatBackend
             // Refresh active model once if unknown
             if (_activeModel == null)
             {
-                try { await ListModels(); } catch { }
+                try { await ListModels(ct); } catch { }
             }
             if (!string.Equals(_activeModel, model, StringComparison.OrdinalIgnoreCase))
             {
@@ -492,7 +511,7 @@ public class HavenCppBackend : OpenAiCompatBackend
         {
             if (_activeModel == null)
             {
-                try { await ListModels(); } catch { }
+                try { await ListModels(ct); } catch { }
             }
             if (!string.Equals(_activeModel, model, StringComparison.OrdinalIgnoreCase))
             {
@@ -600,14 +619,15 @@ public class AnthropicBackend : IAiBackend
         return normalized.Select(item => (object)new { role = item.Role, content = item.Blocks }).ToList();
     }
 
-    public async Task<List<string>> ListModels()
+    public async Task<List<string>> ListModels(CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
         req.Headers.Add("x-api-key", _apiKey);
         req.Headers.Add("anthropic-version", AnthropicVersion);
-        using var resp = await _http.SendAsync(req);
-        await EnsureSuccessAsync(resp, CancellationToken.None);
-        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        using var resp = await _http.SendAsync(req, ct);
+        await EnsureSuccessAsync(resp, ct);
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         return doc.RootElement.GetProperty("data")
             .EnumerateArray()
             .Select(m => m.GetProperty("id").GetString()!)
@@ -761,7 +781,8 @@ public class AnthropicBackend : IAiBackend
         if (toolCalls.Count > 0)
             resultObj["tool_calls"] = toolCalls;
 
-        return JsonDocument.Parse(JsonSerializer.Serialize(resultObj)).RootElement.Clone();
+        using var outDoc = JsonDocument.Parse(JsonSerializer.Serialize(resultObj));
+        return outDoc.RootElement.Clone();
     }
 }
 
@@ -840,12 +861,13 @@ public class GeminiBackend : IAiBackend
         throw new HttpRequestException($"Gemini API error {(int)resp.StatusCode}: {detail}", null, resp.StatusCode);
     }
 
-    public async Task<List<string>> ListModels()
+    public async Task<List<string>> ListModels(CancellationToken ct = default)
     {
-        using var req = await CreateRequestAsync(HttpMethod.Get, "/v1beta/models", null, CancellationToken.None);
-        using var resp = await _http.SendAsync(req);
-        await EnsureSuccessAsync(resp, CancellationToken.None);
-        var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        using var req = await CreateRequestAsync(HttpMethod.Get, "/v1beta/models", null, ct);
+        using var resp = await _http.SendAsync(req, ct);
+        await EnsureSuccessAsync(resp, ct);
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         return doc.RootElement.GetProperty("models")
             .EnumerateArray()
             .Select(m => m.GetProperty("name").GetString()!.Replace("models/", ""))
@@ -885,14 +907,19 @@ public class GeminiBackend : IAiBackend
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         var systemMsg = messages.FirstOrDefault(m => m.Role == "system");
-        var contents  = messages
-            .Where(m => m.Role != "system")
-            .Select(m => new
+        var contents = new List<object>();
+        foreach (var m in messages.Where(m => m.Role != "system"))
+        {
+            var role = m.Role == "assistant" ? "model" : "user";
+            var text = m.Role == "tool"
+                ? $"[Tool Result: {m.Content}]"
+                : (m.Role == "assistant" && string.IsNullOrWhiteSpace(m.Content) ? "[Executing tool calls...]" : m.Content);
+            contents.Add(new
             {
-                role  = m.Role == "assistant" ? "model" : "user",
-                parts = BuildGeminiParts(m.Content, m.Images)
-            })
-            .ToList();
+                role,
+                parts = BuildGeminiParts(text, m.Images)
+            });
+        }
 
         var payload = new Dictionary<string, object> { ["contents"] = contents };
         if (systemMsg != null)
@@ -1036,7 +1063,9 @@ public class GeminiBackend : IAiBackend
                 if (part.TryGetProperty("functionCall", out var funcCall))
                 {
                     var name = funcCall.GetProperty("name").GetString();
-                    var args = funcCall.GetProperty("args").Clone();
+                    var argsJson = funcCall.TryGetProperty("args", out var argsEl) && argsEl.ValueKind != JsonValueKind.Null
+                        ? argsEl.GetRawText()
+                        : "{}";
                     
                     toolCallsList.Add(new
                     {
@@ -1045,7 +1074,7 @@ public class GeminiBackend : IAiBackend
                         function = new
                         {
                             name,
-                            arguments = JsonSerializer.Serialize(args)
+                            arguments = argsJson
                         }
                     });
                 }
@@ -1068,7 +1097,8 @@ public class GeminiBackend : IAiBackend
         }
 
         var serialized = JsonSerializer.Serialize(resultObj);
-        return JsonDocument.Parse(serialized).RootElement.Clone();
+        using var outDoc = JsonDocument.Parse(serialized);
+        return outDoc.RootElement.Clone();
     }
 }
 
@@ -1081,7 +1111,7 @@ public class BackendManager
     private readonly GoogleOAuthService? _oauth;
     private readonly AgyCliSubsystem? _agy;
     private readonly IConfiguration? _config;
-    private List<(AiBackend Row, IAiBackend Instance)>? _cache;
+    private volatile List<(AiBackend Row, IAiBackend Instance)>? _cache;
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
@@ -1125,15 +1155,19 @@ public class BackendManager
         _cache = null;
     }
 
-    private async Task EnsureLoaded()
+    private async Task<List<(AiBackend Row, IAiBackend Instance)>> EnsureLoadedAsync()
     {
-        if (_cache != null) return;
+        var snap = _cache;
+        if (snap != null) return snap;
         await _lock.WaitAsync();
         try
         {
-            if (_cache != null) return;
+            snap = _cache;
+            if (snap != null) return snap;
             var rows = await _db.GetEnabledBackends();
-            _cache = rows.Select(r => (r, MakeBackend(r, _oauth))).ToList();
+            snap = rows.Select(r => (r, MakeBackend(r, _oauth))).ToList();
+            _cache = snap;
+            return snap;
         }
         finally { _lock.Release(); }
     }
@@ -1260,26 +1294,21 @@ public class BackendManager
         return (null, modelId);
     }
 
-    public async Task<List<ModelDescriptor>> ListAllModels(int perBackendTimeoutMs = 4000, bool wakeAgy = true)
+    public async Task<List<ModelDescriptor>> ListAllModels(int perBackendTimeoutMs = 4000, bool wakeAgy = true, CancellationToken ct = default)
     {
-        await EnsureLoaded();
+        var cache = await EnsureLoadedAsync();
         var results = new List<ModelDescriptor>();
 
-        if (_cache!.Count > 0)
+        if (cache.Count > 0)
         {
-            var tasks = _cache!.Select(async entry =>
+            var tasks = cache.Select(async entry =>
             {
                 var (row, instance) = entry;
                 try
                 {
-                    var listTask = instance.ListModels();
-                    var completed = await Task.WhenAny(listTask, Task.Delay(perBackendTimeoutMs));
-                    if (completed != listTask)
-                    {
-                        Console.Error.WriteLine($"[backends] timed out ({perBackendTimeoutMs}ms) listing from '{row.Name}' ({row.BaseUrl})");
-                        return new List<ModelDescriptor>();
-                    }
-                    var names = await listTask;
+                    using var perCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    perCts.CancelAfter(perBackendTimeoutMs);
+                    var names = await instance.ListModels(perCts.Token);
                     var activeModel = instance is OpenAiCompatBackend oai ? oai.ActiveModel : null;
                     var isCloud = IsCloudBackend(row.Type, row.BaseUrl);
                     return names
@@ -1292,6 +1321,11 @@ public class BackendManager
                             row.Type,
                             IsActive: !string.IsNullOrEmpty(activeModel) && string.Equals(activeModel, n, StringComparison.OrdinalIgnoreCase),
                             IsCloud: isCloud)).ToList();
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    Console.Error.WriteLine($"[backends] timed out ({perBackendTimeoutMs}ms) listing from '{row.Name}' ({row.BaseUrl})");
+                    return new List<ModelDescriptor>();
                 }
                 catch (Exception ex)
                 {
@@ -1371,19 +1405,18 @@ public class BackendManager
     /// Lists only locally configured AI backend models (excluding Grid workers and AGY)
     /// so a Grid worker can advertise its real hosted models to its Master without recursion.
     /// </summary>
-    public async Task<List<string>> ListLocalModelsForGridAsync(int perBackendTimeoutMs = 2500)
+    public async Task<List<string>> ListLocalModelsForGridAsync(int perBackendTimeoutMs = 2500, CancellationToken ct = default)
     {
-        await EnsureLoaded();
-        if (_cache == null || _cache.Count == 0) return [];
+        var cache = await EnsureLoadedAsync();
+        if (cache.Count == 0) return [];
 
-        var tasks = _cache.Select(async entry =>
+        var tasks = cache.Select(async entry =>
         {
             try
             {
-                var listTask = entry.Instance.ListModels();
-                if (await Task.WhenAny(listTask, Task.Delay(perBackendTimeoutMs)) != listTask)
-                    return new List<string>();
-                return await listTask;
+                using var perCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                perCts.CancelAfter(perBackendTimeoutMs);
+                return await entry.Instance.ListModels(perCts.Token);
             }
             catch { return new List<string>(); }
         }).ToList();
@@ -1399,10 +1432,10 @@ public class BackendManager
     /// Resolves a model strictly against local configured backends (never recursing into Compute Grid).
     /// Used by GridWorkerService when executing inference jobs sent by the Master.
     /// </summary>
-    public async Task<(IAiBackend backend, string modelName)> ResolveLocalOnlyAsync(string modelId)
+    public async Task<(IAiBackend backend, string modelName)> ResolveLocalOnlyAsync(string modelId, CancellationToken ct = default)
     {
-        await EnsureLoaded();
-        if (_cache == null || _cache.Count == 0)
+        var cache = await EnsureLoadedAsync();
+        if (cache.Count == 0)
             throw new InvalidOperationException("No local AI backends are configured on this worker node.");
 
         var isDefault = string.IsNullOrWhiteSpace(modelId) ||
@@ -1413,42 +1446,42 @@ public class BackendManager
             var (backendId, parsedName) = ParseModelId(modelId);
             if (backendId.HasValue)
             {
-                var byId = _cache.FirstOrDefault(e => e.Row.Id == backendId.Value);
+                var byId = cache.FirstOrDefault(e => e.Row.Id == backendId.Value);
                 if (byId != default) return (byId.Instance, parsedName);
             }
 
-            foreach (var entry in _cache)
+            foreach (var entry in cache)
             {
                 try
                 {
-                    var listTask = entry.Instance.ListModels();
-                    if (await Task.WhenAny(listTask, Task.Delay(2500)) != listTask) continue;
-                    var models = await listTask;
+                    using var perCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    perCts.CancelAfter(2500);
+                    var models = await entry.Instance.ListModels(perCts.Token);
                     var exact = models.FirstOrDefault(m => m.Equals(parsedName, StringComparison.OrdinalIgnoreCase));
                     if (exact != null) return (entry.Instance, exact);
                 }
                 catch { }
             }
-            return (_cache[0].Instance, parsedName);
+            return (cache[0].Instance, parsedName);
         }
 
         // Pick first model advertised by the first responsive local backend
-        foreach (var entry in _cache)
+        foreach (var entry in cache)
         {
             try
             {
-                var listTask = entry.Instance.ListModels();
-                if (await Task.WhenAny(listTask, Task.Delay(2500)) != listTask) continue;
-                var models = await listTask;
+                using var perCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                perCts.CancelAfter(2500);
+                var models = await entry.Instance.ListModels(perCts.Token);
                 if (models.Count > 0) return (entry.Instance, models[0]);
             }
             catch { }
         }
 
-        return (_cache[0].Instance, "default");
+        return (cache[0].Instance, "default");
     }
 
-    public async Task<(IAiBackend backend, string modelName)> Resolve(string modelId)
+    public async Task<(IAiBackend backend, string modelName)> Resolve(string modelId, CancellationToken ct = default)
     {
         if (IsAgyModel(modelId))
         {
@@ -1478,26 +1511,25 @@ public class BackendManager
             }
         }
 
-        await EnsureLoaded();
+        var cache = await EnsureLoadedAsync();
         var (backendId, modelName) = ParseModelId(modelId);
 
         if (backendId.HasValue)
         {
-            var entry = _cache!.FirstOrDefault(e => e.Row.Id == backendId.Value);
+            var entry = cache.FirstOrDefault(e => e.Row.Id == backendId.Value);
             if (entry != default) return (entry.Instance, modelName);
         }
 
         // Dynamically find if any local backend explicitly supports/advertises this modelName (parallel with timeout)
-        if (!string.IsNullOrEmpty(modelId) && _cache!.Count > 0)
+        if (!string.IsNullOrEmpty(modelId) && cache.Count > 0)
         {
-            var probeTasks = _cache!.Select(async entry =>
+            var probeTasks = cache.Select(async entry =>
             {
                 try
                 {
-                    var listTask = entry.Instance.ListModels();
-                    if (await Task.WhenAny(listTask, Task.Delay(3000)) != listTask)
-                        return ((IAiBackend?)null, (string?)null);
-                    var models = await listTask;
+                    using var perCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    perCts.CancelAfter(3000);
+                    var models = await entry.Instance.ListModels(perCts.Token);
                     if (models.Any(m => string.Equals(m, modelId, StringComparison.OrdinalIgnoreCase)))
                         return ((IAiBackend?)entry.Instance, (string?)modelId);
                 }
@@ -1520,7 +1552,7 @@ public class BackendManager
         }
 
         // Fallback: first available configured backend
-        if (_cache!.Count > 0) return (_cache![0].Instance, modelId);
+        if (cache.Count > 0) return (cache[0].Instance, modelId);
 
         throw new InvalidOperationException(
             "No AI backends are configured. Add a backend via the admin panel (/admin/backends).");
@@ -1530,8 +1562,8 @@ public class BackendManager
         string modelId, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var (backend, modelName) = await Resolve(modelId);
-        await foreach (var token in backend.StreamChat(modelName, messages).WithCancellation(ct))
+        var (backend, modelName) = await Resolve(modelId, ct);
+        await foreach (var token in backend.StreamChat(modelName, messages, ct).WithCancellation(ct))
             yield return token;
     }
 }
@@ -1547,7 +1579,7 @@ public class GridWorkerBackend : IAiBackend
         _worker = worker;
     }
 
-    public Task<List<string>> ListModels()
+    public Task<List<string>> ListModels(CancellationToken ct = default)
     {
         return Task.FromResult(new List<string> { "default" });
     }

@@ -450,10 +450,17 @@ public class GoogleOAuthService : IDisposable
         return new GoogleOAuthStartResult(authUrl, redirectUri, state, client.ClientType, loopbackStarted);
     }
 
-    public async Task<GoogleOAuthTokenState> CompleteAuthorizationAsync(
+    public Task<GoogleOAuthTokenState> CompleteAuthorizationAsync(
         string? codeOrRedirectUrl,
         string? state = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        CompleteAuthorizationInternalAsync(codeOrRedirectUrl, state, stopLoopback: true, ct);
+
+    private async Task<GoogleOAuthTokenState> CompleteAuthorizationInternalAsync(
+        string? codeOrRedirectUrl,
+        string? state,
+        bool stopLoopback,
+        CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(codeOrRedirectUrl))
             throw new InvalidOperationException("Authorization code or callback URL is required.");
@@ -511,7 +518,8 @@ public class GoogleOAuthService : IDisposable
             _tokenLock.Release();
         }
 
-        StopLoopbackListener();
+        if (stopLoopback)
+            StopLoopbackListener();
         return token;
     }
 
@@ -727,8 +735,10 @@ public class GoogleOAuthService : IDisposable
     private GoogleOAuthTokenState? LoadSavedToken()
     {
         if (!File.Exists(TokenFilePath)) return null;
+        _tokenLock.Wait();
         try
         {
+            if (!File.Exists(TokenFilePath)) return null;
             var raw = File.ReadAllText(TokenFilePath);
             var json = Secrets.Unprotect(raw);
             if (string.IsNullOrWhiteSpace(json)) return null;
@@ -738,6 +748,10 @@ public class GoogleOAuthService : IDisposable
         {
             _log.LogWarning("[google-oauth] Failed reading token state: {Message}", ex.Message);
             return null;
+        }
+        finally
+        {
+            _tokenLock.Release();
         }
     }
 
@@ -838,7 +852,7 @@ public class GoogleOAuthService : IDisposable
 
                     try
                     {
-                        await CompleteAuthorizationAsync(code, state, cts.Token);
+                        await CompleteAuthorizationInternalAsync(code, state, stopLoopback: false, cts.Token);
                         await WriteLoopbackHttpResponseAsync(stream, 200, "OK",
                             BuildResultHtml(true, "Google OAuth connected cleanly to Haven Server CS. You can close this window."));
                         break;
@@ -859,6 +873,8 @@ public class GoogleOAuthService : IDisposable
             finally
             {
                 try { listener.Stop(); } catch { }
+                Interlocked.CompareExchange(ref _loopbackCts, null, cts);
+                try { cts.Dispose(); } catch { }
             }
         });
 
@@ -870,8 +886,8 @@ public class GoogleOAuthService : IDisposable
         var old = Interlocked.Exchange(ref _loopbackCts, null);
         if (old != null)
         {
+            // Cancel only; the background loopback listener finally block owns Disposal.
             try { old.Cancel(); } catch { }
-            try { old.Dispose(); } catch { }
         }
     }
 

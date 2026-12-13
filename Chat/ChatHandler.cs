@@ -81,19 +81,23 @@ public class ChatHandler
     public async Task<int> SendToUserAsync(int userId, object payload)
     {
         if (userId <= 0) return 0;
+        var targets = _activeSockets.ToArray()
+            .Where(kv => kv.Value.UserId == userId && kv.Key.State == WebSocketState.Open)
+            .ToArray();
+        if (targets.Length == 0) return 0;
+
         int sent = 0;
-        foreach (var kv in _activeSockets.ToArray())
+        var tasks = targets.Select(async kv =>
         {
-            if (kv.Value.UserId != userId) continue;
-            var ws = kv.Key;
-            if (ws.State != WebSocketState.Open) continue;
             try
             {
-                await SendJsonLocked(ws, kv.Value.SendLock, payload, CancellationToken.None);
-                sent++;
+                using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await SendJsonLocked(kv.Key, kv.Value.SendLock, payload, sendCts.Token);
+                Interlocked.Increment(ref sent);
             }
             catch { }
-        }
+        });
+        await Task.WhenAll(tasks);
         return sent;
     }
 
@@ -104,13 +108,21 @@ public class ChatHandler
 
     private async Task BroadcastAsync(object payload)
     {
-        foreach (var kv in _activeSockets.ToArray())
+        var targets = _activeSockets.ToArray()
+            .Where(kv => kv.Key.State == WebSocketState.Open)
+            .ToArray();
+        if (targets.Length == 0) return;
+
+        var tasks = targets.Select(async kv =>
         {
-            var ws = kv.Key;
-            if (ws.State != WebSocketState.Open) continue;
-            try { await SendJsonLocked(ws, kv.Value.SendLock, payload, CancellationToken.None); }
+            try
+            {
+                using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await SendJsonLocked(kv.Key, kv.Value.SendLock, payload, sendCts.Token);
+            }
             catch { }
-        }
+        });
+        await Task.WhenAll(tasks);
     }
 
     public async Task Handle(HttpContext context, WebSocket ws, int userId, string username, bool isAdmin = false, HashSet<string>? permissions = null)
@@ -176,14 +188,18 @@ public class ChatHandler
                 using (doc)
                 {
                     var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) continue;
+
                     var userMessage = "";
-                    if (root.TryGetProperty("content", out var c)) userMessage = c.GetString()?.Trim() ?? "";
-                    else if (root.TryGetProperty("message", out var mg)) userMessage = mg.GetString()?.Trim() ?? "";
-                    var modelId = (root.TryGetProperty("model", out var m) ? m.GetString() : null) ?? _config["DefaultModel"] ?? "";
+                    if (root.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String)
+                        userMessage = c.GetString()?.Trim() ?? "";
+                    else if (root.TryGetProperty("message", out var mg) && mg.ValueKind == JsonValueKind.String)
+                        userMessage = mg.GetString()?.Trim() ?? "";
+                    var modelId = (root.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null) ?? _config["DefaultModel"] ?? "";
                     var effort = root.TryGetProperty("effort", out var ef) && ef.ValueKind == JsonValueKind.String ? ef.GetString()?.Trim() : null;
 
                     // Gate: agent_mode
-                    var agentMode = root.TryGetProperty("agent_mode", out var am) && am.GetBoolean();
+                    var agentMode = root.TryGetProperty("agent_mode", out var am) && am.ValueKind == JsonValueKind.True;
                     if (agentMode && !HasPerm(AshServer.Auth.Permissions.AgentMode))
                     {
                         agentMode = false;
@@ -195,6 +211,7 @@ public class ChatHandler
                     if (root.TryGetProperty("images", out var imgsEl) && imgsEl.ValueKind == JsonValueKind.Array)
                     {
                         images = imgsEl.EnumerateArray()
+                            .Where(i => i.ValueKind == JsonValueKind.String)
                             .Select(i => i.GetString()).Where(s => !string.IsNullOrEmpty(s))
                             .Select(s => s!).ToList();
                         if (images.Count == 0) images = null;
@@ -226,44 +243,53 @@ public class ChatHandler
                     if (string.IsNullOrEmpty(userMessage)) continue;
 
                     // Quick inline /remind & /reminders commands right from Web UI & Android chat
-                    if (userMessage.Equals("/reminders", StringComparison.OrdinalIgnoreCase))
+                    if (userMessage.Equals("/reminders", StringComparison.OrdinalIgnoreCase) ||
+                        userMessage.StartsWith("/remind", StringComparison.OrdinalIgnoreCase))
                     {
-                        var pending = await _db.GetPendingReminders(isAdmin ? null : userId);
-                        var reply = pending.Count == 0
-                            ? "⏰ No pending reminders. Create one with `/remind in 30m check training` or `/remind at 08:30 morning sync`."
-                            : "**⏰ Pending Reminders**\n" + string.Join("\n", pending.Select(r =>
-                                $"- **#{r.Id}** — {r.Message} _(due {r.DueAtUtc.ToLocalTime():MMM d, h:mm tt}{(r.IntervalSeconds > 0 ? ", recurring" : "")})_")) +
-                              "\n\nCancel with `/remind cancel <id>`.";
-                        await SendJsonLocked(ws, sendLock, new { type = "token", content = reply }, cts.Token);
-                        await SendJsonLocked(ws, sendLock, new { type = "done" }, cts.Token);
-                        continue;
-                    }
-                    if (userMessage.StartsWith("/remind", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var arg = userMessage.Length > 7 ? userMessage[7..].Trim() : "";
-                        string reply;
-                        if (arg.StartsWith("cancel ", StringComparison.OrdinalIgnoreCase) &&
-                            int.TryParse(arg[7..].Trim().TrimStart('#'), out var cancelId))
+                        try
                         {
-                            var removed = await _db.CancelReminder(cancelId, isAdmin ? null : userId);
-                            reply = removed ? $"✅ Cancelled reminder #{cancelId}." : $"❌ Reminder #{cancelId} not found.";
-                        }
-                        else
-                        {
-                            var spec = AshServer.Service.ReminderSchedulerService.ParseReminderCommand(userMessage);
-                            if (spec is null)
+                            string reply;
+                            if (userMessage.Equals("/reminders", StringComparison.OrdinalIgnoreCase))
                             {
-                                reply = "Usage: `/remind in 30m check build`, `/remind at 08:30 standup`, or `/remind every 6h check vitals`.";
+                                var pending = await _db.GetPendingReminders(isAdmin ? null : userId);
+                                reply = pending.Count == 0
+                                    ? "⏰ No pending reminders. Create one with `/remind in 30m check training` or `/remind at 08:30 morning sync`."
+                                    : "**⏰ Pending Reminders**\n" + string.Join("\n", pending.Select(r =>
+                                        $"- **#{r.Id}** — {r.Message} _(due {r.DueAtUtc.ToLocalTime():MMM d, h:mm tt}{(r.IntervalSeconds > 0 ? ", recurring" : "")})_")) +
+                                      "\n\nCancel with `/remind cancel <id>`.";
                             }
                             else
                             {
-                                var linkedWa = userId > 0 ? await _db.GetExternalIdForUser(userId, "whatsapp") : null;
-                                var created = await _db.CreateReminder(userId, "all", linkedWa ?? "", spec.Message, spec.DueAtUtc, spec.IntervalSeconds);
-                                reply = $"⏰ Reminder **#{created.Id}** scheduled {spec.HumanSummary}: _{created.Message}_ (delivers to Web UI & WhatsApp if enabled).";
+                                var arg = userMessage.Length > 7 ? userMessage[7..].Trim() : "";
+                                if (arg.StartsWith("cancel ", StringComparison.OrdinalIgnoreCase) &&
+                                    int.TryParse(arg[7..].Trim().TrimStart('#'), out var cancelId))
+                                {
+                                    var removed = await _db.CancelReminder(cancelId, isAdmin ? null : userId);
+                                    reply = removed ? $"✅ Cancelled reminder #{cancelId}." : $"❌ Reminder #{cancelId} not found.";
+                                }
+                                else
+                                {
+                                    var spec = AshServer.Service.ReminderSchedulerService.ParseReminderCommand(userMessage);
+                                    if (spec is null)
+                                    {
+                                        reply = "Usage: `/remind in 30m check build`, `/remind at 08:30 standup`, or `/remind every 6h check vitals`.";
+                                    }
+                                    else
+                                    {
+                                        var linkedWa = userId > 0 ? await _db.GetExternalIdForUser(userId, "whatsapp") : null;
+                                        var created = await _db.CreateReminder(userId, "all", linkedWa ?? "", spec.Message, spec.DueAtUtc, spec.IntervalSeconds);
+                                        reply = $"⏰ Reminder **#{created.Id}** scheduled {spec.HumanSummary}: _{created.Message}_ (delivers to Web UI & WhatsApp if enabled).";
+                                    }
+                                }
                             }
+                            await SendJsonLocked(ws, sendLock, new { type = "token", content = reply }, cts.Token);
+                            await SendJsonLocked(ws, sendLock, new { type = "done" }, cts.Token);
                         }
-                        await SendJsonLocked(ws, sendLock, new { type = "token", content = reply }, cts.Token);
-                        await SendJsonLocked(ws, sendLock, new { type = "done" }, cts.Token);
+                        catch (Exception ex)
+                        {
+                            _log.LogWarning(ex, "[chat] Inline reminder command failed");
+                            await SendJsonLocked(ws, sendLock, new { type = "error", content = "Could not process reminder command." }, cts.Token);
+                        }
                         continue;
                     }
 
@@ -280,9 +306,10 @@ public class ChatHandler
                     }
                     catch (Microsoft.Data.Sqlite.SqliteException ex) when (ex.SqliteErrorCode == 19)
                     {
-                        // Conversation was deleted mid-session — create a fresh one and retry
+                        // Conversation was deleted mid-session — evict old cache entry, create a fresh one and retry
+                        var oldId = conversationId;
+                        _convCache.Remove(oldId);
                         conversationId = await _db.CreateConversation(userId);
-                        _convCache.Remove(conversationId);
                         _convCache.Set(conversationId, new List<ChatMessage>(), CacheTtl);
                         await SendJsonLocked(ws, sendLock, new { type = "conversation_id", content = conversationId }, cts.Token);
                         await _db.AddMessage(conversationId, "user", userMessage);
@@ -597,19 +624,27 @@ public class ChatHandler
         finally
         {
             _activeSockets.TryRemove(ws, out _);
-            sendLock.Dispose();
             if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
             {
                 try
                 {
-                    using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-                    await ws.CloseOutputAsync(
-                        appStopping.IsCancellationRequested ? WebSocketCloseStatus.EndpointUnavailable : WebSocketCloseStatus.NormalClosure,
-                        appStopping.IsCancellationRequested ? "Server shutting down" : "bye",
-                        closeCts.Token);
+                    await sendLock.WaitAsync(TimeSpan.FromMilliseconds(500));
+                    try
+                    {
+                        if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+                        {
+                            using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                            await ws.CloseOutputAsync(
+                                appStopping.IsCancellationRequested ? WebSocketCloseStatus.EndpointUnavailable : WebSocketCloseStatus.NormalClosure,
+                                appStopping.IsCancellationRequested ? "Server shutting down" : "bye",
+                                closeCts.Token);
+                        }
+                    }
+                    finally { sendLock.Release(); }
                 }
                 catch { }
             }
+            sendLock.Dispose();
         }
     }
 

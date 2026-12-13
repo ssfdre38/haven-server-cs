@@ -305,15 +305,20 @@ public static class AgyPolicyBuilder
         return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
     }
 
+    private static readonly object _policyWriteLock = new();
+
     public static string WriteIsolatedPolicyFile(string policyJson)
     {
         var path = GetPolicySettingsPath();
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrWhiteSpace(dir))
             Directory.CreateDirectory(dir);
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, policyJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tmp, path, overwrite: true);
+        lock (_policyWriteLock)
+        {
+            var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tmp, policyJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmp, path, overwrite: true);
+        }
         return path;
     }
 
@@ -467,11 +472,13 @@ internal sealed class AgyAcpWorker : IAgyWorker
     private StreamWriter? _stdin;
     private long _nextRpcId = 1;
     private string? _sessionId;
+    private bool _protocolInitialized;
     private bool _initialized;
     private DateTimeOffset _lastActivityUtc = DateTimeOffset.UtcNow;
     private int _turnCount;
     private volatile bool _isBusy;
     private volatile bool _isClosed;
+    private int _disposedFlag;
 
     private Channel<AgyStreamEvent>? _activeChannel;
     private Func<AgyPermissionRequest, Action, CancellationToken, Task<string>>? _activeApprovalHandler;
@@ -487,7 +494,17 @@ internal sealed class AgyAcpWorker : IAgyWorker
     public string Transport => "acp";
     public bool IsBusy => _isBusy;
     public int TurnCount => _turnCount;
-    public bool IsClosed => _isClosed || _proc == null || _proc.HasExited;
+    public bool IsClosed
+    {
+        get
+        {
+            if (_isClosed) return true;
+            var p = _proc;
+            if (p == null) return true;
+            try { return p.HasExited; }
+            catch { return true; }
+        }
+    }
     public double IdleSeconds => (DateTimeOffset.UtcNow - _lastActivityUtc).TotalSeconds;
 
     public AgyAcpWorker(
@@ -638,16 +655,20 @@ internal sealed class AgyAcpWorker : IAgyWorker
         using var initCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         initCts.CancelAfter(TimeSpan.FromSeconds(30));
 
-        await SendRpcAsync("initialize", new
+        if (!_protocolInitialized)
         {
-            protocolVersion = 1,
-            clientCapabilities = new
+            await SendRpcAsync("initialize", new
             {
-                fs = new { readTextFile = false, writeTextFile = false },
-                terminal = false
-            },
-            clientInfo = new { name = "haven-server-cs", version = Service.UpdateManager.CurrentVersion }
-        }, initCts.Token);
+                protocolVersion = 1,
+                clientCapabilities = new
+                {
+                    fs = new { readTextFile = false, writeTextFile = false },
+                    terminal = false
+                },
+                clientInfo = new { name = "haven-server-cs", version = Service.UpdateManager.CurrentVersion }
+            }, initCts.Token);
+            _protocolInitialized = true;
+        }
 
         var mcpServers = !string.IsNullOrWhiteSpace(_havenMcpUrl) && !string.IsNullOrWhiteSpace(_havenMcpToken)
             ? new object[]
@@ -1079,55 +1100,71 @@ internal sealed class AgyAcpWorker : IAgyWorker
                 }
             }
 
-            var promptTask = Task.Run(async () =>
+            using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var turnToken = turnCts.Token;
+            Task? promptTask = null;
+
+            try
             {
-                try
-                {
-                    await SendRpcAsync("session/prompt", new
-                    {
-                        sessionId = _sessionId,
-                        prompt = promptBlocks
-                    }, ct);
-                    channel.Writer.TryComplete();
-                }
-                catch (OperationCanceledException)
+                promptTask = Task.Run(async () =>
                 {
                     try
                     {
-                        await SendRawJsonAsync(JsonSerializer.Serialize(new
+                        await SendRpcAsync("session/prompt", new
                         {
-                            jsonrpc = "2.0",
-                            method = "session/cancel",
-                            @params = new { sessionId = _sessionId }
-                        }));
+                            sessionId = _sessionId,
+                            prompt = promptBlocks
+                        }, turnToken);
+                        channel.Writer.TryComplete();
                     }
-                    catch { }
-                    channel.Writer.TryComplete();
-                }
-                catch (Exception ex)
-                {
-                    channel.Writer.TryWrite(new AgyStreamEvent("error", ex.Message));
-                    channel.Writer.TryComplete();
-                }
-                finally
-                {
-                    lock (_stateLock)
+                    catch (OperationCanceledException)
                     {
-                        if (ReferenceEquals(_activeChannel, channel))
+                        try
                         {
-                            _activeChannel = null;
-                            _activeApprovalHandler = null;
+                            await SendRawJsonAsync(JsonSerializer.Serialize(new
+                            {
+                                jsonrpc = "2.0",
+                                method = "session/cancel",
+                                @params = new { sessionId = _sessionId }
+                            }));
+                        }
+                        catch { }
+                        channel.Writer.TryComplete();
+                    }
+                    catch (Exception ex)
+                    {
+                        channel.Writer.TryWrite(new AgyStreamEvent("error", ex.Message));
+                        channel.Writer.TryComplete();
+                    }
+                    finally
+                    {
+                        lock (_stateLock)
+                        {
+                            if (ReferenceEquals(_activeChannel, channel))
+                            {
+                                _activeChannel = null;
+                                _activeApprovalHandler = null;
+                            }
                         }
                     }
+                }, CancellationToken.None);
+
+                await foreach (var evt in channel.Reader.ReadAllAsync(ct))
+                {
+                    yield return evt;
                 }
-            }, CancellationToken.None);
-
-            await foreach (var evt in channel.Reader.ReadAllAsync(ct))
-            {
-                yield return evt;
             }
-
-            await promptTask;
+            finally
+            {
+                if (promptTask != null)
+                {
+                    if (!promptTask.IsCompleted)
+                    {
+                        try { turnCts.Cancel(); } catch { }
+                    }
+                    try { await promptTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
+            }
         }
         finally
         {
@@ -1139,15 +1176,15 @@ internal sealed class AgyAcpWorker : IAgyWorker
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
         _isClosed = true;
         try { _onDispose?.Invoke(); } catch { }
         try { _stdin?.Dispose(); } catch { }
-        try
+        var p = Interlocked.Exchange(ref _proc, null);
+        if (p != null)
         {
-            if (_proc != null && !_proc.HasExited)
-                _proc.Kill(entireProcessTree: true);
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            try { p.Dispose(); } catch { }
         }
-        catch { }
-        try { _proc?.Dispose(); } catch { }
     }
 }

@@ -73,6 +73,7 @@ public class HavenModelHubService
 
     private static readonly HttpClient DownloadHttp = CreateDownloadClient();
     private readonly ConcurrentDictionary<string, ModelDownloadJob> _jobs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _jobLock = new();
 
     private static readonly HashSet<string> AllowedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -660,12 +661,15 @@ public class HavenModelHubService
 
     public bool CancelDownload(string jobId)
     {
-        if (!_jobs.TryGetValue(jobId, out var job)) return false;
-        if (job.Status is not ("queued" or "downloading" or "loading")) return false;
-        try { job.Cts?.Cancel(); } catch { }
-        job.Status = "cancelled";
-        job.CompletedAt = DateTimeOffset.UtcNow;
-        return true;
+        lock (_jobLock)
+        {
+            if (!_jobs.TryGetValue(jobId, out var job)) return false;
+            if (job.Status is not ("queued" or "downloading" or "loading")) return false;
+            try { job.Cts?.Cancel(); } catch { }
+            job.Status = "cancelled";
+            job.CompletedAt = DateTimeOffset.UtcNow;
+            return true;
+        }
     }
 
     public async Task<(bool Ok, string Message)> ActivateInstalledModelAsync(string modelIdOrFilename, CancellationToken ct = default)
@@ -748,53 +752,60 @@ public class HavenModelHubService
         long expectedBytes,
         bool autoLoad)
     {
-        // Prevent duplicate concurrent downloads of the same file
-        var existing = _jobs.Values.FirstOrDefault(j =>
-            j.Filename.Equals(filename, StringComparison.OrdinalIgnoreCase) &&
-            j.Status is "queued" or "downloading" or "loading");
-        if (existing != null)
-            return (true, null, existing);
-
-        var targetDir = ResolveTargetDirectory(category);
-        var destPath = Path.Combine(targetDir, filename);
-
-        // Pre-flight disk space check (require expectedBytes - alreadyDownloadedPart + 512 MB safety buffer)
-        if (expectedBytes > 0 && !File.Exists(destPath))
+        ModelDownloadJob job;
+        CancellationToken token;
+        lock (_jobLock)
         {
-            var freeBytes = GetAvailableFreeSpaceBytes(targetDir);
-            if (freeBytes.HasValue)
+            // Prevent duplicate concurrent downloads of the same file atomically
+            var existing = _jobs.Values.FirstOrDefault(j =>
+                j.Filename.Equals(filename, StringComparison.OrdinalIgnoreCase) &&
+                j.Status is "queued" or "downloading" or "loading");
+            if (existing != null)
+                return (true, null, existing);
+
+            var targetDir = ResolveTargetDirectory(category);
+            var destPath = Path.Combine(targetDir, filename);
+
+            // Pre-flight disk space check (require expectedBytes - alreadyDownloadedPart + 512 MB safety buffer)
+            if (expectedBytes > 0 && !File.Exists(destPath))
             {
-                var partPath = destPath + ".part";
-                long partLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
-                long required = Math.Max(0, expectedBytes - partLen) + (512L * 1024 * 1024);
-                if (freeBytes.Value < required)
+                var freeBytes = GetAvailableFreeSpaceBytes(targetDir);
+                if (freeBytes.HasValue)
                 {
-                    var needGb = Math.Round(required / (1024.0 * 1024.0 * 1024.0), 2);
-                    var haveGb = Math.Round(freeBytes.Value / (1024.0 * 1024.0 * 1024.0), 2);
-                    var root = Path.GetPathRoot(Path.GetFullPath(targetDir)) ?? targetDir;
-                    return (false, $"Not enough free disk space on {root} — need ~{needGb} GB (incl. 0.5 GB safety headroom), only {haveGb} GB free.", null);
+                    var partPath = destPath + ".part";
+                    long partLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                    long required = Math.Max(0, expectedBytes - partLen) + (512L * 1024 * 1024);
+                    if (freeBytes.Value < required)
+                    {
+                        var needGb = Math.Round(required / (1024.0 * 1024.0 * 1024.0), 2);
+                        var haveGb = Math.Round(freeBytes.Value / (1024.0 * 1024.0 * 1024.0), 2);
+                        var root = Path.GetPathRoot(Path.GetFullPath(targetDir)) ?? targetDir;
+                        return (false, $"Not enough free disk space on {root} — need ~{needGb} GB (incl. 0.5 GB safety headroom), only {haveGb} GB free.", null);
+                    }
                 }
             }
+
+            var cts = new CancellationTokenSource();
+            token = cts.Token;
+
+            job = new ModelDownloadJob
+            {
+                ModelId = modelId,
+                Name = name,
+                Filename = filename,
+                Category = category,
+                SourceUrl = url,
+                DestinationPath = destPath,
+                TotalBytes = expectedBytes,
+                AutoLoad = autoLoad,
+                Status = "queued",
+                Cts = cts
+            };
+
+            _jobs[job.Id] = job;
         }
 
-        var cts = new CancellationTokenSource();
-
-        var job = new ModelDownloadJob
-        {
-            ModelId = modelId,
-            Name = name,
-            Filename = filename,
-            Category = category,
-            SourceUrl = url,
-            DestinationPath = destPath,
-            TotalBytes = expectedBytes,
-            AutoLoad = autoLoad,
-            Status = "queued",
-            Cts = cts
-        };
-
-        _jobs[job.Id] = job;
-        _ = Task.Run(() => RunDownloadWorkerAsync(job, cts.Token));
+        _ = Task.Run(() => RunDownloadWorkerAsync(job, token));
         return (true, null, job);
     }
 
@@ -951,9 +962,14 @@ public class HavenModelHubService
         }
         finally
         {
-            job.SpeedBytesPerSec = 0;
-            job.Cts?.Dispose();
-            job.Cts = null;
+            CancellationTokenSource? ctsToDispose;
+            lock (_jobLock)
+            {
+                job.SpeedBytesPerSec = 0;
+                ctsToDispose = job.Cts;
+                job.Cts = null;
+            }
+            try { ctsToDispose?.Dispose(); } catch { }
         }
     }
 

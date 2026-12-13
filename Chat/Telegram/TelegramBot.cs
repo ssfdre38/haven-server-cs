@@ -52,8 +52,29 @@ public sealed class TelegramBot : BackgroundService
         }
 
         var bot = new TelegramBotClient(botToken);
-        var me = await bot.GetMe(stoppingToken);
-        _log.LogInformation("[telegram] Logged in as @{Username} ({Id})", me.Username, me.Id);
+        var delaySec = 5;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                var me = await bot.GetMe(stoppingToken);
+                _log.LogInformation("[telegram] Logged in as @{Username} ({Id})", me.Username, me.Id);
+                break;
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "[telegram] Startup GetMe failed; retrying in {Delay}s", delaySec);
+                try { await Task.Delay(TimeSpan.FromSeconds(delaySec), stoppingToken); }
+                catch (OperationCanceledException) { return; }
+                delaySec = Math.Min(delaySec * 2, 60);
+            }
+        }
+
+        if (stoppingToken.IsCancellationRequested) return;
 
         var opts = new ReceiverOptions
         {

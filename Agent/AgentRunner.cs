@@ -207,7 +207,7 @@ public class AgentRunner
         return JsonSerializer.Deserialize<JsonElement>(JsonSerializer.Serialize(builtins));
     }
 
-    private async Task<string> DispatchTool(string name, JsonElement args)
+    private async Task<string> DispatchTool(string name, JsonElement args, CancellationToken ct)
     {
         if (!IsToolPermitted(name))
             return $"Tool '{name}' is not permitted in this channel.";
@@ -219,7 +219,7 @@ public class AgentRunner
             
             if (string.IsNullOrWhiteSpace(query)) return "No query provided.";
             
-            var results = await _rag.SearchAsync(query, filename, limit: 4, ct: default, ownerUserId: _ownerUserId, isAdmin: _isAdmin);
+            var results = await _rag.SearchAsync(query, filename, limit: 4, ct: ct, ownerUserId: _ownerUserId, isAdmin: _isAdmin);
             if (results.Count == 0) return "No matching document snippets found.";
             
             var sb = new System.Text.StringBuilder();
@@ -242,33 +242,33 @@ public class AgentRunner
             var steps = args.TryGetProperty("steps", out var se) && se.ValueKind == JsonValueKind.Number ? se.GetInt32() : 8;
             var model = args.TryGetProperty("model", out var me) ? me.GetString() : null;
             var lora = args.TryGetProperty("lora", out var le) ? le.GetString() : null;
-            return await _diffusion.GenerateForAgentAsync(prompt, neg, w, h, steps, model, lora);
+            return await _diffusion.GenerateForAgentAsync(prompt, neg, w, h, steps, model, lora, useAutoCap: false, ct);
         }
 
         if (name == "recall_memory" && _hmb != null)
         {
             var query = args.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "";
-            return await _hmb.SearchForAgentAsync(query);
+            return await _hmb.SearchForAgentAsync(query, ct);
         }
 
         if (name == "save_memory" && _hmb != null)
         {
             if (!_isAdmin) return "Administrator privileges are required to commit shared HMB memories.";
             var concept = args.TryGetProperty("concept", out var c) ? c.GetString() ?? "Memory Anchor" : "Memory Anchor";
-            var content = args.TryGetProperty("content", out var ct) ? ct.GetString() ?? "" : "";
+            var content = args.TryGetProperty("content", out var ctEl) ? ctEl.GetString() ?? "" : "";
             var category = args.TryGetProperty("category", out var cat) ? cat.GetString() ?? "EPISODIC" : "EPISODIC";
-            return await _hmb.SaveForAgentAsync(concept, content, category);
+            return await _hmb.SaveForAgentAsync(concept, content, category, ct);
         }
 
         // MCP tools first (external protocol servers)
         if (_mcp != null && _mcp.IsMcpTool(name))
-            return await _mcp.ExecuteToolAsync(name, args);
+            return await _mcp.ExecuteToolAsync(name, args, ct);
 
         // Plugin tools (non-builtin) take priority if PluginManager knows them
         if (_plugins != null && _plugins.IsPluginTool(name))
             return await _plugins.ExecuteTool(name, args);
 
-        return await AgentTools.Execute(name, args);
+        return await AgentTools.Execute(name, args, ct);
     }
 
     public async IAsyncEnumerable<AgentEvent> Run(
@@ -285,6 +285,10 @@ public class AgentRunner
             try
             {
                 response = await _backend.ChatWithTools(_model, working, BuildToolDefinitions(), ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -307,19 +311,29 @@ public class AgentRunner
 
             if (!hasToolCalls)
             {
-                // Stream the final answer token-by-token for better UX
-                await foreach (var token in _backend.StreamChat(_model, working, ct))
-                    yield return new AgentEvent("stream_token", Content: token, Iteration: iteration);
+                if (!string.IsNullOrEmpty(content))
+                {
+                    // Reuse the model's already-generated final answer instead of issuing a redundant 2nd LLM call
+                    yield return new AgentEvent("stream_token", Content: content, Iteration: iteration);
+                }
+                else
+                {
+                    await foreach (var token in _backend.StreamChat(_model, working, ct))
+                        yield return new AgentEvent("stream_token", Content: token, Iteration: iteration);
+                }
                 yield return new AgentEvent("final", Iteration: iteration);
                 yield break;
             }
 
-            working.Add(new ChatMessage("assistant", content));
+            working.Add(new ChatMessage("assistant", content, ToolCalls: toolCallsEl.Clone()));
 
             foreach (var tc in toolCallsEl.EnumerateArray())
             {
                 if (ct.IsCancellationRequested) yield break;
 
+                var toolCallId = tc.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+                    ? idEl.GetString()
+                    : null;
                 var func = tc.TryGetProperty("function", out var f) ? f : default;
                 var name = func.TryGetProperty("name", out var n) ? n.GetString() ?? "unknown" : "unknown";
 
@@ -328,7 +342,11 @@ public class AgentRunner
                 {
                     if (argsEl.ValueKind == JsonValueKind.String)
                     {
-                        try { args = JsonDocument.Parse(argsEl.GetString()!).RootElement; }
+                        try
+                        {
+                            using var parsedDoc = JsonDocument.Parse(argsEl.GetString()!);
+                            args = parsedDoc.RootElement.Clone();
+                        }
                         catch { args = argsEl; }
                     }
                     else { args = argsEl; }
@@ -338,7 +356,8 @@ public class AgentRunner
 
                 string result;
                 string? toolError = null;
-                try { result = await DispatchTool(name, args); }
+                try { result = await DispatchTool(name, args, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex) { result = ""; toolError = ex.Message; }
 
                 if (toolError != null)
@@ -348,7 +367,7 @@ public class AgentRunner
                 }
 
                 yield return new AgentEvent("tool_result", ToolName: name, ToolResult: result, Iteration: iteration);
-                working.Add(new ChatMessage("tool", result));
+                working.Add(new ChatMessage("tool", result, ToolCallId: toolCallId));
             }
         }
 

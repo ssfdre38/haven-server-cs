@@ -128,6 +128,7 @@ public sealed class AgyCliSubsystem : IDisposable
     private readonly IConfiguration _config;
     private AshServer.Mcp.HavenMcpServer? _havenMcpServer;
     private Func<string>? _havenLocalBaseUrlProvider;
+    private readonly SemaphoreSlim _workerCreateLock = new(1, 1);
     private readonly ConcurrentDictionary<string, IAgyWorker> _workers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (AgyPermissionRequest Request, TaskCompletionSource<string> Tcs)> _pendingApprovals = new(StringComparer.Ordinal);
     private readonly Timer _maintenanceTimer;
@@ -1618,43 +1619,35 @@ public sealed class AgyCliSubsystem : IDisposable
         bool recycleNeeded = false;
         bool policyChanged = false;
 
+        // Validate ALL inputs before mutating any state so partial failures never corrupt config
+        string? newTransport = null;
         if (transportMode != null)
         {
             var tm = transportMode.Trim().ToLowerInvariant();
             if (!ValidTransportModes.Contains(tm))
                 return (false, $"Invalid transport_mode '{transportMode}'. Allowed: acp, print.");
-            if (!string.Equals(TransportMode, tm, StringComparison.OrdinalIgnoreCase))
-            {
-                TransportMode = tm;
-                recycleNeeded = true;
-            }
+            newTransport = tm;
         }
 
+        string? newPerm = null;
         if (permissionMode != null)
         {
             var pm = permissionMode.Trim().ToLowerInvariant();
             if (!ValidPermissionModes.Contains(pm))
                 return (false, $"Invalid permission_mode '{permissionMode}'. Allowed: ask, sandbox, plan, accept-edits, auto, full.");
-            if (!string.Equals(PermissionMode, pm, StringComparison.OrdinalIgnoreCase))
-            {
-                PermissionMode = pm;
-                recycleNeeded = true;
-                policyChanged = true;
-            }
+            newPerm = pm;
         }
 
+        string? newEffort = null;
         if (effort != null)
         {
             var ef = effort.Trim().ToLowerInvariant();
             if (!ValidEfforts.Contains(ef))
                 return (false, $"Invalid effort '{effort}'. Allowed: default, none, low, medium, high, xhigh, max.");
-            if (!string.Equals(DefaultEffort, ef, StringComparison.OrdinalIgnoreCase))
-            {
-                DefaultEffort = ef;
-                recycleNeeded = true;
-            }
+            newEffort = ef;
         }
 
+        string? newWorkspace = null;
         if (workspaceDir != null)
         {
             var ws = workspaceDir.Trim();
@@ -1662,21 +1655,11 @@ public sealed class AgyCliSubsystem : IDisposable
             {
                 if (!Directory.Exists(ws))
                     return (false, $"Workspace directory does not exist: '{ws}'.");
-                if (!string.Equals(WorkspaceDir, ws, StringComparison.OrdinalIgnoreCase))
-                {
-                    WorkspaceDir = ws;
-                    recycleNeeded = true;
-                }
+                newWorkspace = ws;
             }
         }
 
-        if (protectHavenFiles.HasValue && ProtectHavenFiles != protectHavenFiles.Value)
-        {
-            ProtectHavenFiles = protectHavenFiles.Value;
-            policyChanged = true;
-            recycleNeeded = true;
-        }
-
+        List<string>? newAdditionalDirs = null;
         if (additionalDirs != null)
         {
             var cleanDirs = additionalDirs
@@ -1689,52 +1672,105 @@ public sealed class AgyCliSubsystem : IDisposable
                 if (!Directory.Exists(d))
                     return (false, $"Additional directory does not exist: '{d}'.");
             }
-            AdditionalDirs = cleanDirs;
-            recycleNeeded = true;
+            newAdditionalDirs = cleanDirs;
         }
 
+        List<string>? newAllow = null;
         if (allowRules != null)
         {
             foreach (var r in allowRules.Where(x => !string.IsNullOrWhiteSpace(x)))
                 if (!AgyPolicyBuilder.IsValidRule(r))
                     return (false, $"Invalid Allow rule '{r}'. Expected action(target) e.g. command(git), write_file(C:/src).");
-            AllowRules = AgyPolicyBuilder.NormalizeRules(allowRules);
-            policyChanged = true;
-            recycleNeeded = true;
+            newAllow = AgyPolicyBuilder.NormalizeRules(allowRules);
         }
 
+        List<string>? newAsk = null;
         if (askRules != null)
         {
             foreach (var r in askRules.Where(x => !string.IsNullOrWhiteSpace(x)))
                 if (!AgyPolicyBuilder.IsValidRule(r))
                     return (false, $"Invalid Ask rule '{r}'. Expected action(target) e.g. command(*), write_file(*).");
-            AskRules = AgyPolicyBuilder.NormalizeRules(askRules);
-            policyChanged = true;
-            recycleNeeded = true;
+            newAsk = AgyPolicyBuilder.NormalizeRules(askRules);
         }
 
+        List<string>? newDeny = null;
         if (denyRules != null)
         {
             foreach (var r in denyRules.Where(x => !string.IsNullOrWhiteSpace(x)))
                 if (!AgyPolicyBuilder.IsValidRule(r))
                     return (false, $"Invalid Deny rule '{r}'. Expected action(target) e.g. command(rm -rf), read_file(C:/secrets).");
-            DenyRules = AgyPolicyBuilder.NormalizeRules(denyRules);
+            newDeny = AgyPolicyBuilder.NormalizeRules(denyRules);
+        }
+
+        string? detectedBinaryForEnable = null;
+        if (enabled == true && !IsDetected)
+        {
+            detectedBinaryForEnable = DetectAgyBinary(_config["AgySubsystem:BinaryPath"]);
+            if (string.IsNullOrWhiteSpace(detectedBinaryForEnable))
+                return (false, "Cannot enable AGY Subsystem: agy CLI was not found on PATH or standard install folders.");
+        }
+
+        // All validations succeeded — apply mutations atomically
+        if (newTransport != null && !string.Equals(TransportMode, newTransport, StringComparison.OrdinalIgnoreCase))
+        {
+            TransportMode = newTransport;
+            recycleNeeded = true;
+        }
+        if (newPerm != null && !string.Equals(PermissionMode, newPerm, StringComparison.OrdinalIgnoreCase))
+        {
+            PermissionMode = newPerm;
+            recycleNeeded = true;
+            policyChanged = true;
+        }
+        if (newEffort != null && !string.Equals(DefaultEffort, newEffort, StringComparison.OrdinalIgnoreCase))
+        {
+            DefaultEffort = newEffort;
+            recycleNeeded = true;
+        }
+        if (newWorkspace != null && !string.Equals(WorkspaceDir, newWorkspace, StringComparison.OrdinalIgnoreCase))
+        {
+            WorkspaceDir = newWorkspace;
+            recycleNeeded = true;
+        }
+        if (protectHavenFiles.HasValue && ProtectHavenFiles != protectHavenFiles.Value)
+        {
+            ProtectHavenFiles = protectHavenFiles.Value;
             policyChanged = true;
             recycleNeeded = true;
         }
-
+        if (newAdditionalDirs != null)
+        {
+            AdditionalDirs = newAdditionalDirs;
+            recycleNeeded = true;
+        }
+        if (newAllow != null)
+        {
+            AllowRules = newAllow;
+            policyChanged = true;
+            recycleNeeded = true;
+        }
+        if (newAsk != null)
+        {
+            AskRules = newAsk;
+            policyChanged = true;
+            recycleNeeded = true;
+        }
+        if (newDeny != null)
+        {
+            DenyRules = newDeny;
+            policyChanged = true;
+            recycleNeeded = true;
+        }
         if (adminOnly.HasValue) AdminOnly = adminOnly.Value;
         if (maxWorkers.HasValue) MaxWorkers = Math.Clamp(maxWorkers.Value, 1, 16);
         if (syncIntervalMinutes.HasValue) ModelSyncIntervalMinutes = Math.Clamp(syncIntervalMinutes.Value, 5, 1440);
 
         if (enabled.HasValue)
         {
-            if (enabled.Value && !IsDetected)
+            if (enabled.Value && !IsDetected && !string.IsNullOrWhiteSpace(detectedBinaryForEnable))
             {
-                BinaryPath = DetectAgyBinary(_config["AgySubsystem:BinaryPath"]);
-                IsDetected = !string.IsNullOrWhiteSpace(BinaryPath);
-                if (!IsDetected)
-                    return (false, "Cannot enable AGY Subsystem: agy CLI was not found on PATH or standard install folders.");
+                BinaryPath = detectedBinaryForEnable;
+                IsDetected = true;
             }
             Enabled = enabled.Value;
             if (!Enabled)
@@ -1855,21 +1891,28 @@ public sealed class AgyCliSubsystem : IDisposable
 
     private void SweepOldUploads()
     {
-        try
+        var dirs = new List<string> { UploadsDirPath };
+        if (!string.IsNullOrWhiteSpace(WorkspaceDir))
+            dirs.Add(Path.Combine(WorkspaceDir, ".haven_uploads"));
+
+        var cutoff = DateTime.UtcNow.AddHours(-1);
+        foreach (var dir in dirs.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (!Directory.Exists(UploadsDirPath)) return;
-            var cutoff = DateTime.UtcNow.AddHours(-1);
-            foreach (var file in Directory.GetFiles(UploadsDirPath))
+            try
             {
-                try
+                if (!Directory.Exists(dir)) continue;
+                foreach (var file in Directory.GetFiles(dir))
                 {
-                    if (File.GetLastWriteTimeUtc(file) < cutoff)
-                        File.Delete(file);
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) < cutoff)
+                            File.Delete(file);
+                    }
+                    catch { }
                 }
-                catch { }
             }
+            catch { }
         }
-        catch { }
     }
 
     private List<string> StageAttachedImages(List<string>? base64Images, string? workspaceDir = null)
@@ -2038,69 +2081,77 @@ public sealed class AgyCliSubsystem : IDisposable
         IAgyWorker? worker = null;
         bool createdFresh = false;
 
-        if (isPersistent && _workers.TryGetValue(workerKey, out var existing) && !existing.IsClosed)
+        await _workerCreateLock.WaitAsync(ct);
+        try
         {
-            worker = existing;
+            if (isPersistent && _workers.TryGetValue(workerKey, out var existing) && !existing.IsClosed)
+            {
+                worker = existing;
+            }
+            else
+            {
+                if (isPersistent && _workers.TryRemove(workerKey, out var stale))
+                    stale.Dispose();
+
+                EvictIfOverCapacity(workerKey);
+
+                var resolvedWs = Directory.Exists(WorkspaceDir) ? WorkspaceDir : AgyPolicyBuilder.GetDefaultWorkspaceDir();
+                var localBase = _havenLocalBaseUrlProvider?.Invoke()?.TrimEnd('/');
+                var systemPromptAppend = _havenMcpServer != null && !string.IsNullOrWhiteSpace(localBase)
+                    ? _havenMcpServer.BuildAgySystemPromptAppend(
+                        localBase!,
+                        resolvedWs,
+                        PermissionMode,
+                        ProtectHavenFiles,
+                        AdditionalDirs)
+                    : null;
+
+                var workerMcpToken = useAcp && _havenMcpServer != null
+                    ? _havenMcpServer.IssueWorkerToken(ownerUserId, ownerIsAdmin)
+                    : null;
+
+                try
+                {
+                    worker = useAcp
+                        ? new AgyAcpWorker(
+                            key: workerKey,
+                            binaryPath: BinaryPath!,
+                            model: model,
+                            effort: effectiveEffort,
+                            permissionMode: PermissionMode,
+                            workspaceDir: resolvedWs,
+                            additionalDirs: AdditionalDirs,
+                            havenMcpUrl: HavenMcpUrl,
+                            havenMcpToken: workerMcpToken,
+                            ownerUserId: ownerUserId,
+                            ownerIsAdmin: ownerIsAdmin,
+                            systemPromptAppend: systemPromptAppend,
+                            onDispose: workerMcpToken != null ? () => _havenMcpServer?.RevokeWorkerToken(workerMcpToken) : null)
+                        : new AgyResidentWorker(
+                            key: workerKey,
+                            binaryPath: BinaryPath!,
+                            model: model,
+                            effort: effectiveEffort,
+                            permissionMode: PermissionMode,
+                            workspaceDir: resolvedWs,
+                            policySettingsPath: PolicySettingsPath,
+                            additionalDirs: AdditionalDirs);
+                }
+                catch
+                {
+                    if (workerMcpToken != null) _havenMcpServer?.RevokeWorkerToken(workerMcpToken);
+                    throw;
+                }
+
+                if (isPersistent)
+                    _workers[workerKey] = worker;
+
+                createdFresh = true;
+            }
         }
-        else
+        finally
         {
-            if (isPersistent && _workers.TryRemove(workerKey, out var stale))
-                stale.Dispose();
-
-            EvictIfOverCapacity(workerKey);
-
-            var resolvedWs = Directory.Exists(WorkspaceDir) ? WorkspaceDir : AgyPolicyBuilder.GetDefaultWorkspaceDir();
-            var localBase = _havenLocalBaseUrlProvider?.Invoke()?.TrimEnd('/');
-            var systemPromptAppend = _havenMcpServer != null && !string.IsNullOrWhiteSpace(localBase)
-                ? _havenMcpServer.BuildAgySystemPromptAppend(
-                    localBase!,
-                    resolvedWs,
-                    PermissionMode,
-                    ProtectHavenFiles,
-                    AdditionalDirs)
-                : null;
-
-            var workerMcpToken = useAcp && _havenMcpServer != null
-                ? _havenMcpServer.IssueWorkerToken(ownerUserId, ownerIsAdmin)
-                : null;
-
-            try
-            {
-                worker = useAcp
-                    ? new AgyAcpWorker(
-                        key: workerKey,
-                        binaryPath: BinaryPath!,
-                        model: model,
-                        effort: effectiveEffort,
-                        permissionMode: PermissionMode,
-                        workspaceDir: resolvedWs,
-                        additionalDirs: AdditionalDirs,
-                        havenMcpUrl: HavenMcpUrl,
-                        havenMcpToken: workerMcpToken,
-                        ownerUserId: ownerUserId,
-                        ownerIsAdmin: ownerIsAdmin,
-                        systemPromptAppend: systemPromptAppend,
-                        onDispose: workerMcpToken != null ? () => _havenMcpServer?.RevokeWorkerToken(workerMcpToken) : null)
-                    : new AgyResidentWorker(
-                        key: workerKey,
-                        binaryPath: BinaryPath!,
-                        model: model,
-                        effort: effectiveEffort,
-                        permissionMode: PermissionMode,
-                        workspaceDir: resolvedWs,
-                        policySettingsPath: PolicySettingsPath,
-                        additionalDirs: AdditionalDirs);
-            }
-            catch
-            {
-                if (workerMcpToken != null) _havenMcpServer?.RevokeWorkerToken(workerMcpToken);
-                throw;
-            }
-
-            if (isPersistent)
-                _workers[workerKey] = worker;
-
-            createdFresh = true;
+            _workerCreateLock.Release();
         }
 
         Func<AgyPermissionRequest, Action, CancellationToken, Task<string>>? approvalHandler = null;
@@ -2219,11 +2270,24 @@ public sealed class AgyCliSubsystem : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _maintenanceTimer.Dispose();
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _timerArmed = false;
+        }
+
+        // Unblock any pending interactive approvals immediately
+        foreach (var kv in _pendingApprovals.ToArray())
+        {
+            if (_pendingApprovals.TryRemove(kv.Key, out var pending))
+                pending.Tcs.TrySetResult("deny");
+        }
+
+        try { _maintenanceTimer.Dispose(); } catch { }
         RecycleAllWorkers();
-        _refreshLock.Dispose();
+        try { _refreshLock.Dispose(); } catch { }
+        try { _workerCreateLock.Dispose(); } catch { }
     }
 }
 
@@ -2239,7 +2303,7 @@ public sealed class AgyCliBackend : IAiBackend
         _subsystem = subsystem;
     }
 
-    public Task<List<string>> ListModels()
+    public Task<List<string>> ListModels(CancellationToken ct = default)
     {
         if (!_subsystem.CanServeModels) return Task.FromResult(new List<string>());
         return Task.FromResult(_subsystem.GetModelGroupsSnapshot().Select(g => g.Id).ToList());
@@ -2305,6 +2369,7 @@ internal sealed class AgyResidentWorker : IAgyWorker
     private volatile bool _isClosed;
     private volatile bool _isBusy;
     private int _turnCount;
+    private int _disposedFlag;
 
     public string Key => _key;
     public int Pid { get; private set; }
@@ -2312,7 +2377,17 @@ internal sealed class AgyResidentWorker : IAgyWorker
     public string? AgyConversationId { get; private set; }
     public string PermissionMode => _permissionMode;
     public string Transport => "print";
-    public bool IsClosed => _isClosed || (_proc?.HasExited ?? true);
+    public bool IsClosed
+    {
+        get
+        {
+            if (_isClosed) return true;
+            var p = _proc;
+            if (p == null) return true;
+            try { return p.HasExited; }
+            catch { return true; }
+        }
+    }
     public bool IsBusy => _isBusy;
     public int TurnCount => _turnCount;
     public double IdleSeconds => (DateTimeOffset.UtcNow - _lastActivityUtc).TotalSeconds;
@@ -2615,10 +2690,16 @@ internal sealed class AgyResidentWorker : IAgyWorker
         _isBusy = true;
         try
         {
-            using (var initTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            try
             {
+                using var initTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 initTimeout.CancelAfter(TimeSpan.FromSeconds(30));
                 await _initTcs.Task.WaitAsync(initTimeout.Token);
+            }
+            catch
+            {
+                Dispose();
+                throw;
             }
 
             if (IsClosed || _stdin == null)
@@ -2666,14 +2747,15 @@ internal sealed class AgyResidentWorker : IAgyWorker
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
         _isClosed = true;
+        FailActiveTurn("Worker disposed.");
         try { _stdin?.Dispose(); } catch { }
-        try
+        var p = Interlocked.Exchange(ref _proc, null);
+        if (p != null)
         {
-            if (_proc != null && !_proc.HasExited)
-                _proc.Kill(entireProcessTree: true);
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            try { p.Dispose(); } catch { }
         }
-        catch { }
-        try { _proc?.Dispose(); } catch { }
     }
 }

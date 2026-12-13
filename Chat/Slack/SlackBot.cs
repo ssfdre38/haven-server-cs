@@ -91,8 +91,9 @@ public sealed class SlackBot : IHostedService
     {
         if (string.IsNullOrWhiteSpace(SigningSecret)) return false;
 
-        // Replay protection: reject requests older than 5 minutes
+        // Replay protection: reject requests older than 5 minutes (guard against extreme timestamps)
         if (!long.TryParse(timestamp, out var tsSeconds)) return false;
+        if (tsSeconds < 0 || tsSeconds > 4_102_444_800) return false; // 1970..2100 safe bounds
         var requestTime = DateTimeOffset.FromUnixTimeSeconds(tsSeconds);
         if (Math.Abs((DateTimeOffset.UtcNow - requestTime).TotalSeconds) > 300) return false;
 
@@ -175,12 +176,12 @@ public sealed class SlackBot : IHostedService
     private async Task PostMessageAsync(string channelId, string text, string? threadTs)
     {
         var payload = new { channel = channelId, text, thread_ts = threadTs };
-        var req = new HttpRequestMessage(HttpMethod.Post, "https://slack.com/api/chat.postMessage")
+        using var req = new HttpRequestMessage(HttpMethod.Post, "https://slack.com/api/chat.postMessage")
         {
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
         };
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _botToken);
-        var resp = await _http.SendAsync(req);
+        using var resp = await _http.SendAsync(req);
         if (!resp.IsSuccessStatusCode)
             _log.LogWarning("[slack] chat.postMessage returned {Status}", resp.StatusCode);
     }

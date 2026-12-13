@@ -174,7 +174,7 @@ public sealed class SmartAutoRouter
         int conversationChars = 0)
     {
         // Discover local & Compute Grid models WITHOUT waking AGY
-        var allDiscovered = await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false);
+        var allDiscovered = await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false, ct: ct);
 
         var localModels = allDiscovered
             .Where(m => !BackendManager.IsAgyModel(m.Id)
@@ -233,7 +233,7 @@ public sealed class SmartAutoRouter
         HashSet<string> permissions,
         CancellationToken ct = default)
     {
-        var allDiscovered = await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false);
+        var allDiscovered = await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false, ct: ct);
 
         var localModels = allDiscovered
             .Where(m => !BackendManager.IsAgyModel(m.Id)
@@ -741,8 +741,9 @@ public sealed class SmartAutoRouter
                 IsCloud: true);
         }
 
-        // 9. Last resort: pass configured default model
+        // 9. Last resort: pass configured default model (never loop back onto virtual "auto")
         var def = configuredDefault?.Trim() ?? "";
+        if (IsAutoModel(def)) def = "";
         return new AutoRouteDecision(
             TargetModelId: def,
             Effort: null,

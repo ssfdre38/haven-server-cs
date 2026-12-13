@@ -127,8 +127,26 @@ public class HardwareProfiler
             using var process = Process.Start(psi);
             if (process != null)
             {
-                var stdout = process.StandardOutput.ReadToEnd();
-                process.WaitForExit(2000);
+                // Drain stdout and stderr concurrently to avoid pipe deadlocks
+                var errTask = Task.Run(() =>
+                {
+                    try { return process.StandardError.ReadToEnd(); }
+                    catch { return ""; }
+                });
+                var outTask = Task.Run(() =>
+                {
+                    try { return process.StandardOutput.ReadToEnd(); }
+                    catch { return ""; }
+                });
+
+                if (!process.WaitForExit(2500))
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { }
+                    return (false, "", 0);
+                }
+
+                var stdout = outTask.Wait(1000) ? outTask.Result : "";
+                _ = errTask.Wait(500);
                 if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
                 {
                     var lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -568,11 +586,25 @@ public class HardwareProfiler
             };
 
             if (!string.IsNullOrEmpty(workDir))
-                startInfo.EnvironmentVariables["LD_LIBRARY_PATH"] = workDir;
+            {
+                var existingLd = Environment.GetEnvironmentVariable("LD_LIBRARY_PATH");
+                startInfo.EnvironmentVariables["LD_LIBRARY_PATH"] = string.IsNullOrEmpty(existingLd)
+                    ? workDir
+                    : $"{workDir}{Path.PathSeparator}{existingLd}";
+            }
 
-            proc = new Process { StartInfo = startInfo };
-            proc.Start();
-            return true;
+            var spawned = new Process { StartInfo = startInfo };
+            try
+            {
+                spawned.Start();
+                proc = spawned;
+                return true;
+            }
+            catch
+            {
+                spawned.Dispose();
+                throw;
+            }
         }
         catch (Exception ex)
         {
@@ -625,17 +657,22 @@ public class HardwareProfiler
 
     private static void StopManagedProcess(ref Process? proc, string label)
     {
+        var p = proc;
+        proc = null;
+        if (p == null) return;
         try
         {
-            if (proc != null && !proc.HasExited)
+            if (!p.HasExited)
             {
-                proc.Kill(true);
-                proc.Dispose();
+                p.Kill(true);
                 Console.WriteLine($"[haven-stack] Stopped managed {label} process.");
             }
         }
         catch { }
-        finally { proc = null; }
+        finally
+        {
+            try { p.Dispose(); } catch { }
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]

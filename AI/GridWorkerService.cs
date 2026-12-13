@@ -221,6 +221,7 @@ public sealed class GridWorkerService : BackgroundService
             lock (_cfgLock) { _sessionCts = sessionCts; }
 
             ClientWebSocket? ws = null;
+            Task? hbTask = null;
             try
             {
                 var wsBase = ConvertToWsBase(masterUrl);
@@ -235,11 +236,8 @@ public sealed class GridWorkerService : BackgroundService
                 SetStatus(connected: true, state: "connected", lastError: null, connectedSince: DateTimeOffset.UtcNow);
                 Console.WriteLine($"[grid-worker] Connected to Master ({wsBase}) as '{name}'.");
 
-                var hbTask = RunHeartbeatLoopAsync(ws, sessionCts.Token);
+                hbTask = RunHeartbeatLoopAsync(ws, sessionCts.Token);
                 await RunListenerLoopAsync(ws, sessionCts.Token);
-
-                sessionCts.Cancel();
-                try { await hbTask; } catch { }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -256,6 +254,11 @@ public sealed class GridWorkerService : BackgroundService
             }
             finally
             {
+                try { sessionCts.Cancel(); } catch { }
+                if (hbTask != null)
+                {
+                    try { await hbTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+                }
                 CancelAllActiveJobs();
                 if (ws != null)
                 {
@@ -394,7 +397,8 @@ public sealed class GridWorkerService : BackgroundService
                 var requestId = root.TryGetProperty("request_id", out var rEl) ? rEl.GetString() ?? "" : "";
                 if (!string.IsNullOrEmpty(requestId) && _activeJobs.TryRemove(requestId, out var jobCts))
                 {
-                    try { jobCts.Cancel(); jobCts.Dispose(); } catch { }
+                    // Cancel only; the inference task's finally block owns Disposal exclusively.
+                    try { jobCts.Cancel(); } catch { }
                 }
             }
             else if (type == "chat")
@@ -421,11 +425,26 @@ public sealed class GridWorkerService : BackgroundService
         }
     }
 
-    private static List<ChatMessage> ParseMessages(JsonElement msgsEl) =>
-        msgsEl.EnumerateArray().Select(m => new ChatMessage(
-            m.GetProperty("role").GetString() ?? "user",
-            m.GetProperty("content").GetString() ?? ""
-        )).ToList();
+    private static List<ChatMessage> ParseMessages(JsonElement msgsEl)
+    {
+        var list = new List<ChatMessage>();
+        foreach (var m in msgsEl.EnumerateArray())
+        {
+            var role = m.TryGetProperty("role", out var rEl) ? rEl.GetString() ?? "user" : "user";
+            var content = m.TryGetProperty("content", out var cEl) ? cEl.GetString() ?? "" : "";
+            List<string>? images = null;
+            if (m.TryGetProperty("images", out var imgEl) && imgEl.ValueKind == JsonValueKind.Array)
+            {
+                images = imgEl.EnumerateArray()
+                    .Where(x => x.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(x.GetString()))
+                    .Select(x => x.GetString()!)
+                    .ToList();
+                if (images.Count == 0) images = null;
+            }
+            list.Add(new ChatMessage(role, content, images));
+        }
+        return list;
+    }
 
     private async Task RunInferenceAsync(ClientWebSocket ws, string requestId, string model, List<ChatMessage> messages, CancellationTokenSource jobCts)
     {
@@ -494,7 +513,8 @@ public sealed class GridWorkerService : BackgroundService
         {
             if (_activeJobs.TryRemove(kv.Key, out var cts))
             {
-                try { cts.Cancel(); cts.Dispose(); } catch { }
+                // Cancel only; each worker task owns Disposal of its CTS in finally.
+                try { cts.Cancel(); } catch { }
             }
         }
     }
