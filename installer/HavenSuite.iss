@@ -9,7 +9,7 @@
 ;   iscc /DAppVersion=2.0.0 /DStageDir=..\build\suite-stage\win-x64 /DOutDir=..\build\dist installer\HavenSuite.iss
 
 #ifndef AppVersion
-  #define AppVersion "2.1.1"
+  #define AppVersion "2.1.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\suite-stage\win-x64"
