@@ -52,6 +52,21 @@
     <Copy SourceFiles="@(_PersonalityFilesOut)" DestinationFiles="@(_PersonalityFilesOut->'$(OutputPath)personality\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 
+  <!-- Copy bundled plugin manifests/assets (excluding C# source files) to plugins/ in publish & build outputs -->
+  <Target Name="CopyPluginsToPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <_PluginFiles Include="Plugins\**\*" Exclude="Plugins\*.cs;Plugins\**\*.cs" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_PluginFiles)" DestinationFiles="@(_PluginFiles->'$(PublishDir)plugins\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyPluginsToOutput" AfterTargets="Build">
+    <ItemGroup>
+      <_PluginFilesOut Include="Plugins\**\*" Exclude="Plugins\*.cs;Plugins\**\*.cs" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_PluginFilesOut)" DestinationFiles="@(_PluginFilesOut->'$(OutputPath)plugins\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
   <ItemGroup>
     <None Update="appsettings.json.example">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

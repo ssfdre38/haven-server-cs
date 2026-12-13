@@ -815,55 +815,6 @@ select.form-input{cursor:pointer}
         </div>
       </div>
 
-      <!-- Sovereign Model Hub -->
-      <div class="tab-content" id="model-hub">
-        <div class="card" style="margin-bottom:16px;border-color:var(--accent-glow);background:linear-gradient(135deg,rgba(139,92,246,0.12),rgba(6,182,212,0.08));">
-          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;">
-            <div>
-              <div class="card-title" style="margin-bottom:4px;">🚀 1-Click Sovereign Starter Pack</div>
-              <div id="admin-hub-hw" style="font-size:13px;color:var(--text-muted);">Detecting hardware profile &amp; local model directories…</div>
-              <div id="admin-hub-dirs" class="mono" style="font-size:11px;color:var(--text-muted);margin-top:6px;"></div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="admin-hub-starter-btn" class="btn btn-primary" onclick="adminHubStarterPack()">⬇ Install Recommended Starter Pack</button>
-              <button class="btn" onclick="loadAdminModelHub()">↺ Refresh Catalog</button>
-            </div>
-          </div>
-        </div>
-
-        <div id="admin-hub-dl-card" class="card" style="display:none;margin-bottom:16px;">
-          <div class="card-title">Active &amp; Recent Downloads</div>
-          <div id="admin-hub-dl-list" style="display:flex;flex-direction:column;gap:10px;"></div>
-        </div>
-
-        <div class="card" style="margin-bottom:16px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
-            <div class="card-title" style="margin-bottom:0;">Official Barrer Software / Haven Model Catalog</div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="btn btn-sm admin-hub-cat btn-primary" data-cat="all" onclick="setAdminHubCat('all')">All (19)</button>
-              <button class="btn btn-sm admin-hub-cat" data-cat="llm" onclick="setAdminHubCat('llm')">🧠 LLMs &amp; Vision (12)</button>
-              <button class="btn btn-sm admin-hub-cat" data-cat="diffusion" onclick="setAdminHubCat('diffusion')">🎨 Diffusion (3)</button>
-              <button class="btn btn-sm admin-hub-cat" data-cat="lora" onclick="setAdminHubCat('lora')">✨ LoRAs (4)</button>
-            </div>
-          </div>
-          <div id="admin-hub-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px;"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-title">Pull Custom Model from Hugging Face</div>
-          <p style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Paste any direct <code>https://huggingface.co/...</code> link ending in <code>.gguf</code>, <code>.safetensors</code>, or <code>.haven</code>. Resumable downloads save straight into your configured Haven Suite folder.</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <input type="url" id="admin-hub-custom-url" class="form-input" style="flex:1;min-width:260px;" placeholder="https://huggingface.co/ssfdre38/gemma4.5-turbo-gguf/resolve/main/gemma4.5-e4b-iq4xs-mmproj.gguf">
-            <select id="admin-hub-custom-cat" class="form-input" style="width:170px;">
-              <option value="llm">LLM (haven-cpp)</option>
-              <option value="diffusion">Diffusion Checkpoint</option>
-              <option value="lora">LoRA</option>
-            </select>
-            <button class="btn btn-primary" onclick="adminHubCustomDownload()">⬇ Pull Custom Model</button>
-          </div>
-        </div>
-      </div>
-
       <!-- AI Backends -->
       <div class="tab-content" id="backends">
         <div class="add-form" id="add-backend-form" style="display:none;">
@@ -1432,69 +1383,6 @@ select.form-input{cursor:pointer}
 
         </div>
 
-        <!-- App Store Config Modal -->
-        <div id="mcp-install-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6); z-index:10000; align-items:center; justify-content:center; backdrop-filter:blur(4px);">
-          <div class="card" style="width:100%; max-width:480px; margin:20px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:24px; box-shadow:var(--shadow); animation:toastIn 0.2s ease;">
-            <div style="font-weight:600; font-size:15px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between;">
-              <span id="install-modal-title">Install App</span>
-              <button onclick="closeInstallModal()" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:16px;">✕</button>
-            </div>
-            <p id="install-modal-desc" class="txt-muted" style="font-size:12px; margin-bottom:16px;"></p>
-            <input type="hidden" id="install-app-id">
-            
-            <div id="install-fields-container" style="margin-bottom:16px; display:flex; flex-direction:column; gap:12px;">
-              <!-- Dynamic Inputs based on app's env_variables go here -->
-            </div>
-            
-            <div id="install-modal-status" style="font-size:12px; margin-bottom:12px; min-height:16px;"></div>
-            <div style="display:flex; gap:10px; justify-content:flex-end;">
-              <button class="btn" onclick="closeInstallModal()">Cancel</button>
-              <button class="btn btn-primary" id="btn-submit-install" onclick="submitInstallApp()">Configure &amp; Install</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Mobile Pairing Modal -->
-        <div id="mobile-pair-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6); z-index:10000; align-items:center; justify-content:center; backdrop-filter:blur(4px);">
-          <div class="card" style="width:100%; max-width:480px; margin:20px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:24px; box-shadow:var(--shadow); animation:toastIn 0.2s ease;">
-            <div style="font-weight:600; font-size:15px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between;">
-              <span>Connect Mobile Companion</span>
-              <button onclick="closeMobilePairingModal()" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:16px;">✕</button>
-            </div>
-            <p class="txt-muted" style="font-size:12px; margin-bottom:16px;">
-              Scan the QR code with Haven AI Studio (Android) or enter the 6-character pairing code manually in the app to establish a secure connection.
-            </p>
-            
-            <div style="display:flex; flex-direction:column; align-items:center; gap:16px; margin-bottom:20px; background:var(--bg); padding:16px; border-radius:8px; border:1px solid var(--border);">
-              <!-- QR Code image, dynamically populated -->
-              <div id="pair-qr-container" style="background:#fff; padding:10px; border-radius:8px; display:flex; align-items:center; justify-content:center; width:220px; height:220px; box-shadow:0 4px 12px rgba(0,0,0,0.1);">
-                <img id="pair-qr-image" style="width:200px; height:200px; display:none;" alt="QR Code">
-                <div id="pair-qr-spinner" class="spinner" style="width:24px; height:24px; border:2px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite;"></div>
-              </div>
-              
-              <!-- Pairing Code Display -->
-              <div style="display:flex; flex-direction:column; align-items:center; gap:4px;">
-                <span class="txt-muted" style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; font-weight:600;">Pairing Code</span>
-                <div style="display:flex; align-items:center; gap:8px;">
-                  <span id="pair-code-display" style="font-size:24px; font-weight:700; color:var(--accent); font-family:monospace; letter-spacing:2px;">------</span>
-                  <button class="btn btn-sm" onclick="copyPairingCode()" style="padding:2px 8px; font-size:11px;">Copy</button>
-                </div>
-              </div>
-            </div>
-            
-            <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:20px; font-size:12.5px;">
-              <div><strong>Server URLs:</strong></div>
-              <div id="pair-urls-list" style="display:flex; flex-direction:column; gap:4px; font-family:monospace; color:var(--text-muted); background:var(--bg); padding:8px 12px; border-radius:6px; border:1px solid var(--border); max-height:80px; overflow-y:auto;">
-                <!-- Dynamically populated list of URLs -->
-              </div>
-            </div>
-            
-            <div style="display:flex; gap:10px; justify-content:flex-end;">
-              <button class="btn" onclick="closeMobilePairingModal()">Close</button>
-            </div>
-          </div>
-        </div>
-
       </div>
 
       <!-- Configuration -->
@@ -1858,6 +1746,60 @@ select.form-input{cursor:pointer}
   </main>
 </div><!-- /admin-shell -->
 
+<!-- App Store Config Modal -->
+<div id="mcp-install-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6); z-index:10000; align-items:center; justify-content:center; backdrop-filter:blur(4px);">
+  <div class="card" style="width:100%; max-width:480px; margin:20px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:24px; box-shadow:var(--shadow); animation:toastIn 0.2s ease;">
+    <div style="font-weight:600; font-size:15px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between;">
+      <span id="install-modal-title">Install App</span>
+      <button onclick="closeInstallModal()" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:16px;">✕</button>
+    </div>
+    <p id="install-modal-desc" class="txt-muted" style="font-size:12px; margin-bottom:16px;"></p>
+    <input type="hidden" id="install-app-id">
+    <div id="install-fields-container" style="margin-bottom:16px; display:flex; flex-direction:column; gap:12px;">
+      <!-- Dynamic Inputs based on app's env_variables go here -->
+    </div>
+    <div id="install-modal-status" style="font-size:12px; margin-bottom:12px; min-height:16px;"></div>
+    <div style="display:flex; gap:10px; justify-content:flex-end;">
+      <button class="btn" onclick="closeInstallModal()">Cancel</button>
+      <button class="btn btn-primary" id="btn-submit-install" onclick="submitInstallApp()">Configure &amp; Install</button>
+    </div>
+  </div>
+</div>
+
+<!-- Mobile Pairing Modal -->
+<div id="mobile-pair-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6); z-index:10000; align-items:center; justify-content:center; backdrop-filter:blur(4px);">
+  <div class="card" style="width:100%; max-width:480px; margin:20px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:24px; box-shadow:var(--shadow); animation:toastIn 0.2s ease;">
+    <div style="font-weight:600; font-size:15px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between;">
+      <span>Connect Mobile Companion</span>
+      <button onclick="closeMobilePairingModal()" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:16px;">✕</button>
+    </div>
+    <p class="txt-muted" style="font-size:12px; margin-bottom:16px;">
+      Scan the QR code with Haven AI Studio (Android) or enter the 6-character pairing code manually in the app to establish a secure connection.
+    </p>
+    <div style="display:flex; flex-direction:column; align-items:center; gap:16px; margin-bottom:20px; background:var(--bg); padding:16px; border-radius:8px; border:1px solid var(--border);">
+      <div id="pair-qr-container" style="background:#fff; padding:10px; border-radius:8px; display:flex; align-items:center; justify-content:center; width:220px; height:220px; box-shadow:0 4px 12px rgba(0,0,0,0.1);">
+        <img id="pair-qr-image" style="width:200px; height:200px; display:none;" alt="QR Code">
+        <div id="pair-qr-spinner" class="spinner" style="width:24px; height:24px; border:2px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite;"></div>
+      </div>
+      <div style="display:flex; flex-direction:column; align-items:center; gap:4px;">
+        <span class="txt-muted" style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; font-weight:600;">Pairing Code</span>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span id="pair-code-display" style="font-size:24px; font-weight:700; color:var(--accent); font-family:monospace; letter-spacing:2px;">------</span>
+          <button class="btn btn-sm" onclick="copyPairingCode()" style="padding:2px 8px; font-size:11px;">Copy</button>
+        </div>
+      </div>
+    </div>
+    <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:20px; font-size:12.5px;">
+      <div><strong>Server URLs:</strong></div>
+      <div id="pair-urls-list" style="display:flex; flex-direction:column; gap:4px; font-family:monospace; color:var(--text-muted); background:var(--bg); padding:8px 12px; border-radius:6px; border:1px solid var(--border); max-height:80px; overflow-y:auto;">
+      </div>
+    </div>
+    <div style="display:flex; gap:10px; justify-content:flex-end;">
+      <button class="btn" onclick="closeMobilePairingModal()">Close</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const token = localStorage.getItem('ash_token') || 'noauth';
 
@@ -1889,26 +1831,61 @@ function formatDateTime(dateStr, fallback = '—') {
   return d ? d.toLocaleString() : fallback;
 }
 
+function safeColor(c) {
+  return /^#[0-9a-fA-F]{3,8}$/.test(String(c || '')) ? String(c) : '#6366f1';
+}
+
+let _goauthPollId = null;
+let _goauthTimeoutId = null;
+let _alivePollTimer = null;
+let _channelsById = new Map();
+
 /* Auth check + boot */
 (async () => {
+  let requireAuth = true;
   try {
     const cfg = await fetch('/api/auth/config');
     if (cfg.ok) {
       const d = await cfg.json();
-      if (d.require_auth && token === 'noauth') { window.location.href = '/'; return; }
+      requireAuth = !!d.require_auth;
+      if (requireAuth && token === 'noauth') { window.location.href = '/'; return; }
     }
   } catch {}
-  loadAgyStatus(true); loadHavenStackStatus(true); loadStats(); loadBackends(); loadGoogleOAuthStatus(); loadUsers(); loadAnalytics(); loadPlugins(); loadMcp(); loadConfigToMenu(); loadRoles(); loadAllIdentities(); loadChannels(); loadChatProviders(); loadMeshNetworkStatus(); checkPublicExposure();
-  const raw = token !== 'noauth' ? token.split('.')[1] : null;
-  if (raw) {
+
+  const userEl = document.getElementById('sidebar-username');
+  const avEl = document.getElementById('sidebar-avatar');
+
+  if (requireAuth) {
     try {
-      const p = JSON.parse(atob(raw));
-      if (p.username) {
-        document.getElementById('sidebar-username').textContent = p.username;
-        document.getElementById('sidebar-avatar').textContent = p.username[0].toUpperCase();
+      const meResp = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!meResp.ok) {
+        if (meResp.status === 401) {
+          localStorage.removeItem('ash_token');
+          localStorage.removeItem('ash_user');
+        }
+        window.location.href = '/';
+        return;
       }
-    } catch {}
+      const meData = await meResp.json();
+      const me = meData.user || meData;
+      if (!me?.is_admin) {
+        window.location.href = '/';
+        return;
+      }
+      if (me.username) {
+        if (userEl) userEl.textContent = me.username;
+        if (avEl) avEl.textContent = me.username[0].toUpperCase();
+      }
+    } catch {
+      window.location.href = '/';
+      return;
+    }
+  } else {
+    if (userEl) userEl.textContent = 'local';
+    if (avEl) avEl.textContent = 'L';
   }
+
+  loadAgyStatus(true); loadHavenStackStatus(true); loadStats(); loadBackends(); loadGoogleOAuthStatus(); loadUsers(); loadAnalytics(); loadPlugins(); loadMcp(); loadConfigToMenu(); loadRoles(); loadAllIdentities(); loadChannels(); loadChatProviders(); loadMeshNetworkStatus(); checkPublicExposure();
 })();
 
 /* Sidebar navigation */
@@ -1921,6 +1898,9 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     document.getElementById(tab).classList.add('active');
     document.getElementById('page-title').textContent = btn.dataset.title || tab;
     document.getElementById('page-sub').textContent   = btn.dataset.sub  || '';
+    if (tab !== 'model-hub' && adminHubTimer) { clearInterval(adminHubTimer); adminHubTimer = null; }
+    if (tab !== 'backends' && _goauthPollId) { clearInterval(_goauthPollId); _goauthPollId = null; if (_goauthTimeoutId) { clearTimeout(_goauthTimeoutId); _goauthTimeoutId = null; } }
+    if (tab !== 'providers' && _waBridgePollTimer) { clearTimeout(_waBridgePollTimer); _waBridgePollTimer = null; }
     if (tab === 'overview') { loadAgyStatus(false); loadHavenStackStatus(false); }
     if (tab === 'audit') loadAudit();
     if (tab === 'updates') checkUpdates();
@@ -1928,6 +1908,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     if (tab === 'database') loadDatabaseStatus();
     if (tab === 'model-hub') loadAdminModelHub();
     if (tab === 'config') loadAdminCompanion();
+    if (tab === 'providers') pollManagedWhatsAppBridge(false);
   });
 });
 
@@ -2384,12 +2365,13 @@ function renderRolesTable(roles) {
       const label = allPermissions.find(x => x.id === p)?.label ?? p;
       return `<span class="badge" style="font-size:10px;background:var(--surface2)">${escHtml(label)}</span>`;
     }).join(' ');
-    const dot = `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${escHtml(r.color)};margin-right:6px;vertical-align:middle"></span>`;
+    const col = safeColor(r.color);
+    const dot = `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${col};margin-right:6px;vertical-align:middle"></span>`;
     const systemBadge = r.is_system ? '<span class="badge badge-muted" style="font-size:10px">system</span>' : '';
     const actions = r.is_system
       ? `<button class="btn btn-sm" onclick="openEditRoleForm(${r.id})" title="Edit permissions of system role">Edit</button>`
       : `<button class="btn btn-sm" onclick="openEditRoleForm(${r.id})">Edit</button>
-         <button class="btn btn-sm btn-danger" onclick="deleteRole(${r.id},'${escHtml(r.name)}')">Delete</button>`;
+         <button class="btn btn-sm btn-danger" data-action="delete-role" data-id="${r.id}" data-name="${escHtml(r.name)}">Delete</button>`;
     return `<tr>
       <td>${dot}<strong>${escHtml(r.name)}</strong></td>
       <td class="txt-muted">${escHtml(r.description)}</td>
@@ -2412,14 +2394,14 @@ function renderUserRolesMatrix(users) {
   tbody.innerHTML = users.map(u => {
     const roleBadges = (u.roles ?? []).map(r => {
       const role = allRoles.find(x => x.name === r);
-      const color = role?.color ?? '#6366f1';
+      const color = safeColor(role?.color);
       const canRevoke = role && !role.is_system;
       const revokeBtn = canRevoke
-        ? ` <button onclick="removeUserRole(${u.id},${role.id},'${escHtml(r)}')" style="background:none;border:none;color:${color};cursor:pointer;font-size:11px;padding:0 2px;line-height:1;opacity:0.7" title="Remove role">✕</button>`
+        ? ` <button data-action="remove-user-role" data-uid="${u.id}" data-rid="${role.id}" data-name="${escHtml(r)}" style="background:none;border:none;color:${color};cursor:pointer;font-size:11px;padding:0 2px;line-height:1;opacity:0.7" title="Remove role">✕</button>`
         : '';
       return `<span class="badge" style="background:${color}20;color:${color};border:1px solid ${color}40;display:inline-flex;align-items:center;gap:2px">${escHtml(r)}${revokeBtn}</span>`;
     }).join(' ');
-    const permList = (u.permissions ?? []).join(', ') || '—';
+    const permList = escHtml((u.permissions ?? []).join(', ') || '—');
     return `<tr>
       <td><strong>${escHtml(u.username)}</strong>${u.is_admin ? ' <span class="badge badge-accent" style="font-size:10px">admin</span>' : ''}</td>
       <td>${roleBadges}</td>
@@ -2583,7 +2565,7 @@ async function addUser() {
       username: username,
       email: email,
       password: password,
-      isAdmin: isAdmin
+      is_admin: isAdmin
     };
     const resp = await fetch('/api/admin/users', {
       method: 'POST',
@@ -2651,7 +2633,7 @@ async function loadPlugins() {
           </div>
           <div style="display:flex;align-items:center;gap:8px">
             <span class="badge ${p.enabled ? 'badge-success' : 'badge-muted'}">${p.enabled ? 'Enabled' : 'Disabled'}</span>
-            ${p.builtin ? '' : `<button class="btn btn-sm" onclick="togglePlugin('${esc(p.id)}', ${p.enabled})">${p.enabled ? 'Disable' : 'Enable'}</button>`}
+            ${p.builtin ? '' : `<button class="btn btn-sm" data-action="toggle-plugin" data-id="${esc(p.id)}" data-enabled="${p.enabled ? '1' : '0'}">${p.enabled ? 'Disable' : 'Enable'}</button>`}
           </div>
         </div>`).join('');
     } else {
@@ -2696,10 +2678,10 @@ async function loadMcp() {
           ${s.last_error ? `<div class="backend-meta" style="color:var(--error);margin-top:3px">✕ ${esc(s.last_error)}</div>` : ''}
         </div>
         <div class="backend-actions">
-          <button class="btn btn-sm btn-primary" id="mcp-reconnect-${esc(s.id)}" onclick="reconnectMcp('${esc(s.id)}', this)">↻ Reconnect</button>
-          <button class="btn btn-sm" onclick="editMcpServer('${esc(s.id)}')">✎ Edit</button>
-          <button class="btn btn-sm" onclick="toggleMcp('${esc(s.id)}', ${!s.connected})">${s.connected ? 'Disable' : 'Enable'}</button>
-          <button class="btn btn-sm btn-danger" onclick="deleteMcp('${esc(s.id)}')">Delete</button>
+          <button class="btn btn-sm btn-primary" id="mcp-reconnect-${esc(s.id)}" data-action="mcp-reconnect" data-id="${esc(s.id)}">↻ Reconnect</button>
+          <button class="btn btn-sm" data-action="mcp-edit" data-id="${esc(s.id)}">✎ Edit</button>
+          <button class="btn btn-sm" data-action="mcp-toggle" data-id="${esc(s.id)}" data-enable="${!s.connected ? '1' : '0'}">${s.connected ? 'Disable' : 'Enable'}</button>
+          <button class="btn btn-sm btn-danger" data-action="mcp-delete" data-id="${esc(s.id)}">Delete</button>
         </div>
       </div>`).join('');
   } catch (err) {
@@ -2739,20 +2721,30 @@ function mcpTypeChanged() {
 }
 
 async function editMcpServer(id) {
-  const resp = await fetch('/api/mcp/servers', { headers: { Authorization: `Bearer ${token}` } });
-  const data = await resp.json();
-  const s = (data.servers || []).find(x => x.id === id);
-  if (!s) { alert('Server not found'); return; }
+  try {
+    const resp = await fetch(`/api/mcp/servers/${encodeURIComponent(id)}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!resp.ok) { toast('MCP server not found', 'error'); return; }
+    const data = await resp.json();
+    const s = data.server;
+    if (!s) { toast('MCP server not found', 'error'); return; }
 
-  document.getElementById('mcp-form-title').textContent = 'Edit MCP Server';
-  document.getElementById('mcp-edit-id').value  = s.id;
-  document.getElementById('mcp-name').value     = s.name || '';
-  document.getElementById('mcp-type').value     = s.type || 'stdio';
-  document.getElementById('mcp-enabled').checked = s.connected !== undefined ? true : true;
-  document.getElementById('mcp-form-status').textContent = '';
-  mcpTypeChanged();
-  document.getElementById('mcp-add-form').style.display = 'block';
-  document.getElementById('mcp-name').focus();
+    document.getElementById('mcp-form-title').textContent = 'Edit MCP Server';
+    document.getElementById('mcp-edit-id').value   = s.id || id;
+    document.getElementById('mcp-name').value      = s.name || '';
+    document.getElementById('mcp-type').value      = s.type || 'stdio';
+    document.getElementById('mcp-command').value   = s.command || '';
+    document.getElementById('mcp-args').value      = Array.isArray(s.args) ? s.args.join('\n') : '';
+    const envObj = s.env && typeof s.env === 'object' ? s.env : {};
+    document.getElementById('mcp-env').value       = Object.entries(envObj).map(([k, v]) => `${k}=${v}`).join('\n');
+    document.getElementById('mcp-url').value       = s.url || '';
+    document.getElementById('mcp-enabled').checked = s.enabled !== false;
+    document.getElementById('mcp-form-status').textContent = '';
+    mcpTypeChanged();
+    document.getElementById('mcp-add-form').style.display = 'block';
+    document.getElementById('mcp-name').focus();
+  } catch (err) {
+    toast('Failed to load MCP server: ' + err.message, 'error');
+  }
 }
 
 async function saveMcpServer() {
@@ -3005,17 +2997,18 @@ async function loadOllamaModels() {
     if (!data.models?.length) { container.innerHTML = '<div class="empty txt-muted">No models found. Are your backends running?</div>'; return; }
     const current = data.current_model || '';
     container.innerHTML = data.models.map(m => {
-      const name    = m.id || m.name || '';
-      const display = m.name || name;
-      const backend = m.backend_name ? ` <span class="txt-muted">\u00b7 ${m.backend_name}</span>` : '';
+      const isStr   = typeof m === 'string';
+      const name    = isStr ? m : (m.id || m.name || '');
+      const display = isStr ? m : (m.name || name);
+      const bName   = isStr ? '' : (m.backend_name || '');
       const isCurr  = display === current || name.endsWith(':' + current) || name === current;
-      return `<div class="model-row ${isCurr ? 'current' : ''}" onclick="selectModel('${display}')">
-        <div class="model-row-name">${display}</div>
-        <div class="model-row-meta mono">${m.backend_name || ''}</div>
-        ${isCurr ? '<span class="badge badge-accent">Current</span>' : '<button class="btn btn-sm" onclick="event.stopPropagation();selectModel(\''+display+'\')">Select</button>'}
+      return `<div class="model-row ${isCurr ? 'current' : ''}" data-action="select-model" data-model="${escHtml(display)}">
+        <div class="model-row-name">${escHtml(display)}</div>
+        <div class="model-row-meta mono">${escHtml(bName)}</div>
+        ${isCurr ? '<span class="badge badge-accent">Current</span>' : `<button class="btn btn-sm" data-action="select-model" data-model="${escHtml(display)}">Select</button>`}
       </div>`;
     }).join('');
-  } catch (err) { container.innerHTML = `<div class="empty txt-error">Failed: ${err.message}</div>`; }
+  } catch (err) { container.innerHTML = `<div class="empty txt-error">Failed: ${escHtml(err.message)}</div>`; }
 }
 
 function selectModel(modelName) {
@@ -3063,8 +3056,8 @@ async function loadDatabaseStatus() {
         <td class="mono">${(b.size / 1024).toFixed(1)} KB</td>
         <td class="txt-muted">${formatDate(b.created_at)}</td>
         <td class="actions" style="display:flex;gap:6px;">
-          <button class="btn btn-sm" onclick="downloadBackup('${escHtml(b.filename)}')">Download</button>
-          <button class="btn btn-sm btn-danger" onclick="deleteBackup('${escHtml(b.filename)}')">Delete</button>
+          <button class="btn btn-sm" data-action="download-backup" data-filename="${escHtml(b.filename)}">Download</button>
+          <button class="btn btn-sm btn-danger" data-action="delete-backup" data-filename="${escHtml(b.filename)}">Delete</button>
         </td>
       </tr>
     `).join('');
@@ -3293,15 +3286,21 @@ async function startGoogleOAuth() {
     goauthPendingState = data.state;
     window.open(data.auth_url, '_blank', 'noopener');
     toast('Opened Google OAuth consent screen');
-    const pollId = setInterval(async () => {
+    if (_goauthPollId) { clearInterval(_goauthPollId); _goauthPollId = null; }
+    if (_goauthTimeoutId) { clearTimeout(_goauthTimeoutId); _goauthTimeoutId = null; }
+    _goauthPollId = setInterval(async () => {
       await loadGoogleOAuthStatus();
       const s = await fetch('/api/admin/google-oauth/status', { headers: { Authorization: `Bearer ${token}` } }).then(r => r.json()).catch(() => null);
       if (s && s.token_connected) {
-        clearInterval(pollId);
+        clearInterval(_goauthPollId); _goauthPollId = null;
+        if (_goauthTimeoutId) { clearTimeout(_goauthTimeoutId); _goauthTimeoutId = null; }
         toast('Google OAuth authorized');
       }
     }, 2500);
-    setTimeout(() => clearInterval(pollId), 120000);
+    _goauthTimeoutId = setTimeout(() => {
+      if (_goauthPollId) { clearInterval(_goauthPollId); _goauthPollId = null; }
+      _goauthTimeoutId = null;
+    }, 120000);
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -3399,7 +3398,7 @@ async function addBackend() {
     document.getElementById('nb-type').value = 'ollama';
     document.getElementById('add-backend-form').style.display = 'none';
     toast('Backend added'); loadBackends();
-  } catch (err) { statusDiv.innerHTML = `<span class="txt-error">\u2715 ${err.message}</span>`; }
+  } catch (err) { statusDiv.innerHTML = `<span class="txt-error">\u2715 ${escHtml(err.message)}</span>`; }
 }
 
 async function toggleBackend(id, currentlyEnabled) {
@@ -3549,6 +3548,7 @@ async function loadChannels() {
 
 function renderChannelList(channels) {
   const el = document.getElementById('channel-list');
+  _channelsById = new Map((channels || []).map(c => [String(c.id), c]));
   if (!channels.length) {
     el.innerHTML = '<div class="empty"><div class="empty-icon">💬</div>No channel configs. Add one to enable external chat integrations.</div>';
     return;
@@ -3571,7 +3571,7 @@ function renderChannelList(channels) {
           </div>
         </div>
         <div style="display:flex;gap:6px;flex-shrink:0">
-          <button class="btn btn-sm" onclick="editChannel(${JSON.stringify(c).replace(/"/g, '&quot;')})">Edit</button>
+          <button class="btn btn-sm" data-action="edit-channel" data-id="${c.id}">Edit</button>
           <button class="btn btn-sm btn-danger" onclick="deleteChannel(${c.id})">Delete</button>
         </div>
       </div>
@@ -3678,7 +3678,7 @@ async function loadAudit() {
     el.innerHTML = `<table class="data-table">
       <thead><tr><th>Time</th><th>Provider</th><th>Channel</th><th>External User</th><th>Haven User</th><th>Action</th><th>Detail</th></tr></thead>
       <tbody>${entries.map(e => `<tr>
-        <td class="txt-muted" style="font-size:11px;white-space:nowrap">${formatDateTime(e.timestamp)}</td>
+        <td class="txt-muted" style="font-size:11px;white-space:nowrap">${formatDateTime(e.created_at || e.timestamp)}</td>
         <td><span class="badge">${escHtml(e.provider)}</span></td>
         <td class="mono txt-muted" style="font-size:11px">${escHtml(e.channel_id)}</td>
         <td class="txt-muted" style="font-size:12px">${escHtml(e.external_username ?? e.external_id)}</td>
@@ -4167,14 +4167,15 @@ function pollServerAlive(targetVersion = '') {
   let attempts = 0;
   const maxAttempts = 45;
   
-  const interval = setInterval(async () => {
+  if (_alivePollTimer) { clearInterval(_alivePollTimer); _alivePollTimer = null; }
+  _alivePollTimer = setInterval(async () => {
     attempts++;
     if (stage) stage.textContent = `Waiting for updated server (${attempts}/${maxAttempts})...`;
     try {
       const res = await fetch('/api/auth/config', { method: 'GET', cache: 'no-store' });
       if (res.ok) {
         const cfg = await res.json();
-        clearInterval(interval);
+        clearInterval(_alivePollTimer); _alivePollTimer = null;
         const bootedVer = cfg.version ? `v${cfg.version}` : (targetVersion ? `v${targetVersion}` : 'updated version');
         if (stage) stage.textContent = `Connected to ${bootedVer}!`;
         if (log) log.innerHTML += `<br><span style="color:var(--success)">✓ Reconnected — Haven Server CS ${escHtml(bootedVer)} is online!</span>`;
@@ -4183,7 +4184,7 @@ function pollServerAlive(targetVersion = '') {
       }
     } catch {
       if (attempts >= maxAttempts) {
-        clearInterval(interval);
+        clearInterval(_alivePollTimer); _alivePollTimer = null;
         if (stage) stage.textContent = 'Reconnection timeout';
         if (log) log.innerHTML += '<br><span style="color:var(--error)">✕ Reconnection timed out. Please refresh the page manually.</span>';
       }
@@ -4238,7 +4239,7 @@ async function loadMcpRegistry() {
     grid.innerHTML = registryApps.map(app => {
       const installBtn = app.installed 
         ? `<button class="btn btn-sm" disabled style="opacity:0.6; cursor:default;">✓ Installed</button>`
-        : `<button class="btn btn-sm btn-primary" onclick="openInstallModal('${app.id}')">Install App</button>`;
+        : `<button class="btn btn-sm btn-primary" data-action="install-mcp-app" data-id="${escHtml(app.id)}">Install App</button>`;
       
       const badge = app.installed 
         ? `<span class="badge badge-success" style="font-size:10px;">Installed</span>`
@@ -4262,7 +4263,7 @@ async function loadMcpRegistry() {
     
   } catch (err) {
     loading.style.display = 'none';
-    grid.innerHTML = `<div class="empty txt-error" style="grid-column:1/-1;">Failed to fetch app registry: ${err.message}</div>`;
+    grid.innerHTML = `<div class="empty txt-error" style="grid-column:1/-1;">Failed to fetch app registry: ${escHtml(err.message)}</div>`;
   }
 }
 
@@ -4421,8 +4422,8 @@ function renderPublicExposureBanner(exp, fallbackExposed = false) {
     }
     if (actionsEl) {
       actionsEl.innerHTML = `
-        <button class="btn btn-sm btn-primary" onclick="quickLockToMesh('${escHtml(exp.active_mesh_provider || 'auto')}')">🔒 Lock to ${escHtml(provLabel)} + Localhost</button>
-        <button class="btn btn-sm" onclick="quickBindHost('127.0.0.1')">Bind Localhost Only (127.0.0.1)</button>
+        <button class="btn btn-sm btn-primary" data-action="quick-lock-mesh" data-provider="${escHtml(exp.active_mesh_provider || 'auto')}">🔒 Lock to ${escHtml(provLabel)} + Localhost</button>
+        <button class="btn btn-sm" data-action="quick-bind-host" data-host="127.0.0.1">Bind Localhost Only (127.0.0.1)</button>
         <button class="btn btn-sm" onclick="dismissExposureBanner()">Dismiss (Behind Firewall)</button>
       `;
     }
@@ -4434,8 +4435,8 @@ function renderPublicExposureBanner(exp, fallbackExposed = false) {
     }
     if (actionsEl) {
       actionsEl.innerHTML = `
-        <button class="btn btn-sm btn-primary" onclick="quickBindHost('${escHtml(vpn.ip)}')">🔒 Bind to ${escHtml(vpn.provider)} (${escHtml(vpn.ip)})</button>
-        <button class="btn btn-sm" onclick="quickBindHost('127.0.0.1')">Bind Localhost Only (127.0.0.1)</button>
+        <button class="btn btn-sm btn-primary" data-action="quick-bind-host" data-host="${escHtml(vpn.ip)}">🔒 Bind to ${escHtml(vpn.provider)} (${escHtml(vpn.ip)})</button>
+        <button class="btn btn-sm" data-action="quick-bind-host" data-host="127.0.0.1">Bind Localhost Only (127.0.0.1)</button>
         <button class="btn btn-sm" onclick="dismissExposureBanner()">Dismiss (Behind Firewall)</button>
       `;
     }
@@ -4571,10 +4572,10 @@ function renderMeshPeersTable(peers, scanned = false) {
       actions.push(`<a class="btn btn-sm" style="padding:2px 7px; font-size:11px; text-decoration:none;" href="http://${encodeURIComponent(p.ip)}:${port}" target="_blank">Open</a>`);
     }
     if (p.haven_llm_online) {
-      actions.push(`<button class="btn btn-sm btn-primary" style="padding:2px 7px; font-size:11px;" onclick="addMeshPeerBackend('${escHtml(p.ip)}','${escHtml(p.name || p.ip)}','${escHtml(p.provider || 'mesh')}')">+ Add LLM</button>`);
+      actions.push(`<button class="btn btn-sm btn-primary" style="padding:2px 7px; font-size:11px;" data-action="add-mesh-llm" data-ip="${escHtml(p.ip)}" data-name="${escHtml(p.name || p.ip)}" data-provider="${escHtml(p.provider || 'mesh')}">+ Add LLM</button>`);
     }
     if (actions.length === 0) {
-      actions.push(`<button class="btn btn-sm" style="padding:2px 7px; font-size:11px;" title="Register peer port 11436 as an LLM backend" onclick="addMeshPeerBackend('${escHtml(p.ip)}','${escHtml(p.name || p.ip)}','${escHtml(p.provider || 'mesh')}')">+ LLM</button>`);
+      actions.push(`<button class="btn btn-sm" style="padding:2px 7px; font-size:11px;" title="Register peer port 11436 as an LLM backend" data-action="add-mesh-llm" data-ip="${escHtml(p.ip)}" data-name="${escHtml(p.name || p.ip)}" data-provider="${escHtml(p.provider || 'mesh')}">+ LLM</button>`);
     }
 
     return `<tr>
@@ -4966,8 +4967,8 @@ async function loadGridNodes() {
         <td>${loadHtml}</td>
         <td class="mono txt-muted" style="font-size:11px;">${isOnline ? fmtRelativeTime(n.last_heartbeat) : escHtml(n.created_at || '—')}</td>
         <td class="actions" style="display:flex;gap:5px;">
-          ${isOnline ? `<button class="btn btn-sm" onclick="pingGridNode('${escHtml(n.id)}','${escHtml(n.name)}')">Ping</button>` : ''}
-          <button class="btn btn-sm btn-danger" onclick="deleteGridNode('${escHtml(n.id)}')">Remove</button>
+          ${isOnline ? `<button class="btn btn-sm" data-action="ping-grid-node" data-id="${escHtml(n.id)}" data-name="${escHtml(n.name)}">Ping</button>` : ''}
+          <button class="btn btn-sm btn-danger" data-action="delete-grid-node" data-id="${escHtml(n.id)}">Remove</button>
         </td>
       </tr>`;
     }).join('');
@@ -5173,7 +5174,7 @@ function renderAdminModelHub() {
       return `<div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;margin-bottom:4px;">
           <span><strong>${hubEsc(d.name)}</strong> <span class="badge" style="margin-left:6px;color:${col};">${hubEsc(d.status)}</span></span>
-          <span class="txt-muted">${hubEsc(detail)} ${active ? `<button class="btn btn-sm" style="margin-left:8px;padding:2px 8px;" onclick="adminHubCancel('${hubEsc(d.id)}')">Cancel</button>` : ''}</span>
+          <span class="txt-muted">${hubEsc(detail)} ${active ? `<button class="btn btn-sm" style="margin-left:8px;padding:2px 8px;" data-action="hub-cancel" data-id="${hubEsc(d.id)}">Cancel</button>` : ''}</span>
         </div>
         <div style="height:6px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;">
           <div style="height:100%;width:${Math.min(100, d.percent || 0)}%;background:${col};transition:width 0.3s;"></div>
@@ -5192,15 +5193,15 @@ function renderAdminModelHub() {
       ? `<span class="badge badge-success">${hubEsc(m.hardware_note)}</span>`
       : `<span class="badge badge-muted">${hubEsc(m.hardware_note)}</span>`;
     const delBtn = m.can_delete
-      ? `<button class="btn btn-sm" style="margin-left:6px;border-color:rgba(248,113,113,0.45);color:#f87171;" title="Delete local file" onclick="adminHubDelete('${hubEsc(m.id)}','${hubEsc(m.name)}')">🗑</button>`
+      ? `<button class="btn btn-sm" style="margin-left:6px;border-color:rgba(248,113,113,0.45);color:#f87171;" title="Delete local file" data-action="hub-delete" data-id="${hubEsc(m.id)}" data-name="${hubEsc(m.name)}">🗑</button>`
       : '';
     const btn = active
-      ? `<button class="btn btn-sm" onclick="adminHubCancel('${hubEsc(m.active_job_id)}')">⏳ ${m.active_percent}% · Cancel</button>`
+      ? `<button class="btn btn-sm" data-action="hub-cancel" data-id="${hubEsc(m.active_job_id)}">⏳ ${m.active_percent}% · Cancel</button>`
       : m.installed
         ? (m.category === 'llm'
-            ? `<div style="display:flex;align-items:center;"><button class="btn btn-primary btn-sm" onclick="adminHubActivate('${hubEsc(m.id)}')">⚡ Load in haven-cpp</button>${delBtn}</div>`
+            ? `<div style="display:flex;align-items:center;"><button class="btn btn-primary btn-sm" data-action="hub-activate" data-id="${hubEsc(m.id)}">⚡ Load in haven-cpp</button>${delBtn}</div>`
             : `<div style="display:flex;align-items:center;"><span class="badge badge-success">✓ Installed</span>${delBtn}</div>`)
-        : `<button class="btn btn-primary btn-sm" onclick="adminHubDownload('${hubEsc(m.id)}')">⬇ Download (${hubEsc(m.size_label)})</button>`;
+        : `<button class="btn btn-primary btn-sm" data-action="hub-download" data-id="${hubEsc(m.id)}">⬇ Download (${hubEsc(m.size_label)})</button>`;
 
     return `<div style="background:var(--surface2);border:1px solid ${m.recommended ? 'var(--accent-glow)' : 'var(--border)'};border-radius:10px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px;">
       <div>
@@ -5340,6 +5341,40 @@ async function saveAdminCompanion() {
     loadStats();
   } catch (err) { toast('Save failed: ' + err.message, 'error'); }
 }
+
+/* Delegated handler for dynamic data-action controls (eliminates inline onclick string interpolation) */
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const act = el.dataset.action;
+  switch (act) {
+    case 'delete-role':       deleteRole(Number(el.dataset.id), el.dataset.name || ''); break;
+    case 'remove-user-role':  removeUserRole(Number(el.dataset.uid), Number(el.dataset.rid), el.dataset.name || ''); break;
+    case 'toggle-plugin':     togglePlugin(el.dataset.id || '', el.dataset.enabled === '1'); break;
+    case 'mcp-reconnect':     reconnectMcp(el.dataset.id || '', el); break;
+    case 'mcp-edit':          editMcpServer(el.dataset.id || ''); break;
+    case 'mcp-toggle':        toggleMcp(el.dataset.id || '', el.dataset.enable === '1'); break;
+    case 'mcp-delete':        deleteMcp(el.dataset.id || ''); break;
+    case 'select-model':      e.stopPropagation(); selectModel(el.dataset.model || ''); break;
+    case 'download-backup':   downloadBackup(el.dataset.filename || ''); break;
+    case 'delete-backup':     deleteBackup(el.dataset.filename || ''); break;
+    case 'edit-channel': {
+      const ch = _channelsById.get(String(el.dataset.id));
+      if (ch) editChannel(ch);
+      break;
+    }
+    case 'install-mcp-app':   openInstallModal(el.dataset.id || ''); break;
+    case 'quick-lock-mesh':   quickLockToMesh(el.dataset.provider || 'auto'); break;
+    case 'quick-bind-host':   quickBindHost(el.dataset.host || '127.0.0.1'); break;
+    case 'add-mesh-llm':      addMeshPeerBackend(el.dataset.ip || '', el.dataset.name || '', el.dataset.provider || 'mesh'); break;
+    case 'ping-grid-node':    pingGridNode(el.dataset.id || '', el.dataset.name || ''); break;
+    case 'delete-grid-node':  deleteGridNode(el.dataset.id || ''); break;
+    case 'hub-cancel':        adminHubCancel(el.dataset.id || ''); break;
+    case 'hub-delete':        adminHubDelete(el.dataset.id || '', el.dataset.name || ''); break;
+    case 'hub-activate':      adminHubActivate(el.dataset.id || ''); break;
+    case 'hub-download':      adminHubDownload(el.dataset.id || ''); break;
+  }
+});
 </script>
 </body>
 </html>

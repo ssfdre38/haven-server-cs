@@ -65,7 +65,15 @@ public class Program
             }
         }
 
-        var builder = WebApplication.CreateBuilder(args);
+        var cwdIsProject = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "haven-server-cs.csproj"));
+        var builder = cwdIsProject
+            ? WebApplication.CreateBuilder(args)
+            : WebApplication.CreateBuilder(new WebApplicationOptions
+            {
+                Args = args,
+                ContentRootPath = AppContext.BaseDirectory,
+                WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot")
+            });
 
         // Map custom CLI flags to configuration keys
         if (args.Contains("--worker", StringComparer.OrdinalIgnoreCase))
@@ -233,10 +241,21 @@ public class Program
         }
 
         // ── Services ────────────────────────────────────────────────────────
+        var baseRoot = cwdIsProject ? builder.Environment.ContentRootPath : AppContext.BaseDirectory;
         var configuredDb = builder.Configuration["DatabasePath"];
-        var dbPath = !string.IsNullOrWhiteSpace(configuredDb)
-            ? configuredDb
-            : (File.Exists("ash_server.db") && !File.Exists("haven_server.db") ? "ash_server.db" : "haven_server.db");
+        string dbPath;
+        if (!string.IsNullOrWhiteSpace(configuredDb))
+        {
+            dbPath = Path.IsPathRooted(configuredDb)
+                ? configuredDb
+                : Path.Combine(baseRoot, configuredDb);
+        }
+        else
+        {
+            var legacyDb = Path.Combine(baseRoot, "ash_server.db");
+            var modernDb = Path.Combine(baseRoot, "haven_server.db");
+            dbPath = File.Exists(legacyDb) && !File.Exists(modernDb) ? legacyDb : modernDb;
+        }
         var db = new Database(dbPath);
         db.Initialize();
         builder.Services.AddSingleton(db);
@@ -249,7 +268,17 @@ public class Program
             return;
         }
 
-        var personalityDir = builder.Configuration["PersonalityDir"] ?? "personality";
+        var configuredPersonality = builder.Configuration["PersonalityDir"] ?? "personality";
+        var personalityDir = Path.IsPathRooted(configuredPersonality)
+            ? configuredPersonality
+            : Path.Combine(baseRoot, configuredPersonality);
+        if (!Path.IsPathRooted(configuredPersonality) &&
+            (!Directory.Exists(personalityDir) || !Directory.EnumerateFiles(personalityDir, "*.md").Any()))
+        {
+            var binFallback = Path.Combine(AppContext.BaseDirectory, configuredPersonality);
+            if (Directory.Exists(binFallback) && Directory.EnumerateFiles(binFallback, "*.md").Any())
+                personalityDir = binFallback;
+        }
         var personality = new PersonalityLoader(personalityDir);
         personality.Load();
         builder.Services.AddSingleton(personality);

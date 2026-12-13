@@ -11,6 +11,9 @@
 #ifndef AppVersion
   #define AppVersion "2.1.2"
 #endif
+#ifndef AppFileVersion
+  #define AppFileVersion AppVersion
+#endif
 #ifndef StageDir
   #define StageDir "..\build\suite-stage\win-x64"
 #endif
@@ -32,7 +35,7 @@ VersionInfoDescription=Haven Sovereign Full-Stack AI Suite (haven-server-cs + ha
 VersionInfoCopyright=Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
 VersionInfoProductName=Haven AI Suite
 VersionInfoProductTextVersion={#AppVersion}
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppFileVersion}.0
 DefaultDirName={autopf}\Haven AI Suite
 DefaultGroupName=Haven AI Suite
 AllowNoIcons=yes
@@ -127,26 +130,71 @@ Name: "{group}\Uninstall Haven AI Suite"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Haven AI Suite"; Filename: "{app}\Start_Haven_Suite.bat"; WorkingDir: "{app}"; IconFilename: "{app}\haven-suite.ico"; Tasks: desktopicon
 
 [Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Haven AI Suite (TCP 18799)"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Haven AI Suite (TCP 18799)"" dir=in action=allow protocol=TCP localport=18799 profile=private"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "{app}\Start_Haven_Suite.bat"; WorkingDir: "{app}"; Description: "Launch Haven AI Suite now (starts all installed engines & opens Web UI)"; Flags: nowait postinstall skipifsilent shellexec
 
-[Registry]
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app};{app}\bin"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Haven AI Suite (TCP 18799)"""; Flags: runhidden; RunOnceId: "RemoveHavenFirewallRule"; Check: IsAdminInstallMode
 
 [Code]
 var
   SuitePage: TInputQueryWizardPage;
 
-function NeedsAddPath(Param: string): boolean;
+procedure AddDirToUserPath(const DirToAdd: string);
 var
-  OrigPath: string;
+  OrigPath, CleanDir, NewPath: string;
 begin
+  CleanDir := RemoveBackslashUnlessRoot(DirToAdd);
+  if CleanDir = '' then exit;
   if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
-  begin
-    Result := True;
+    OrigPath := '';
+  if Pos(';' + Uppercase(CleanDir) + ';', ';' + Uppercase(OrigPath) + ';') > 0 then
     exit;
+  OrigPath := Trim(OrigPath);
+  while (Length(OrigPath) > 0) and (OrigPath[Length(OrigPath)] = ';') do
+    Delete(OrigPath, Length(OrigPath), 1);
+  if OrigPath = '' then
+    NewPath := CleanDir
+  else
+    NewPath := OrigPath + ';' + CleanDir;
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
+end;
+
+procedure RemoveDirFromUserPath(const DirToRemove: string);
+var
+  OrigPath, Target, Remaining, Part, NewPath: string;
+  P: Integer;
+begin
+  Target := Uppercase(RemoveBackslashUnlessRoot(DirToRemove));
+  if Target = '' then exit;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+    exit;
+  Remaining := OrigPath;
+  NewPath := '';
+  while Remaining <> '' do
+  begin
+    P := Pos(';', Remaining);
+    if P > 0 then
+    begin
+      Part := Trim(Copy(Remaining, 1, P - 1));
+      Delete(Remaining, 1, P);
+    end
+    else
+    begin
+      Part := Trim(Remaining);
+      Remaining := '';
+    end;
+    if (Part <> '') and (Uppercase(RemoveBackslashUnlessRoot(Part)) <> Target) then
+    begin
+      if NewPath = '' then
+        NewPath := Part
+      else
+        NewPath := NewPath + ';' + Part;
+    end;
   end;
-  Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+  if NewPath <> OrigPath then
+    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
 end;
 
 function JsonEsc(const S: string): string;
@@ -178,6 +226,11 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     StopRunningHavenSuite;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveDirFromUserPath(ExpandConstant('{app}'));
+    RemoveDirFromUserPath(ExpandConstant('{app}\bin'));
   end;
 end;
 
@@ -204,6 +257,12 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    if WizardIsTaskSelected('addtopath') then
+    begin
+      AddDirToUserPath(ExpandConstant('{app}'));
+      AddDirToUserPath(ExpandConstant('{app}\bin'));
+    end;
+
     BindHost  := Trim(SuitePage.Values[0]);
     if BindHost = '' then BindHost := '127.0.0.1';
     LlmDir    := Trim(SuitePage.Values[1]);

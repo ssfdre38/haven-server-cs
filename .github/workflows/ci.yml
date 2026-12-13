@@ -32,6 +32,7 @@ jobs:
           bash -n build/macos/install.sh
           bash -n build/publish-all.sh
           bash -n installer/install-haven-suite.sh
+          bash -n scripts/haven-stack.sh
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4

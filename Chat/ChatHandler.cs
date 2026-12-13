@@ -240,7 +240,13 @@ public class ChatHandler
                         }
                     }
 
-                    if (string.IsNullOrEmpty(userMessage)) continue;
+                    if (string.IsNullOrEmpty(userMessage))
+                    {
+                        if (images is { Count: > 0 })
+                            userMessage = "Analyze this image.";
+                        else
+                            continue;
+                    }
 
                     // Quick inline /remind & /reminders commands right from Web UI & Android chat
                     if (userMessage.Equals("/reminders", StringComparison.OrdinalIgnoreCase) ||

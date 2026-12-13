@@ -32,7 +32,31 @@ case "$OS-$ARCH" in
     Darwin-arm64)  RID="osx-arm64"  ;;
     *) die "Unsupported platform: $OS-$ARCH" ;;
 esac
+if [[ "$OS" == "Darwin" ]]; then
+    INSTALL_DIR="/usr/local/opt/haven-server-cs"
+fi
 info "Detected platform: $RID"
+
+# ── --uninstall mode (handled before SDK/build checks) ───────────────────────
+if [[ "$MODE" == "--uninstall" ]]; then
+    [[ $EUID -eq 0 ]] || die "Run as root for uninstall: sudo bash $0 --uninstall"
+    if [[ "$OS" == "Linux" ]]; then
+        systemctl stop    "$SERVICE_NAME" 2>/dev/null || true
+        systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+        if [[ -x "$INSTALL_DIR/haven-server-cs" ]]; then
+            "$INSTALL_DIR/haven-server-cs" uninstall-service 2>/dev/null || true
+        fi
+    elif [[ "$OS" == "Darwin" ]]; then
+        launchctl unload -w "/Library/LaunchDaemons/com.haven-server-cs.plist" 2>/dev/null || true
+        if [[ -x "$INSTALL_DIR/haven-server-cs" ]]; then
+            "$INSTALL_DIR/haven-server-cs" uninstall-service 2>/dev/null || true
+        fi
+    fi
+    rm -f "/usr/local/bin/haven-server-cs"
+    warn "Files preserved at $INSTALL_DIR (database, config). Remove manually if needed."
+    ok "Haven Server CS removed."
+    exit 0
+fi
 
 # ── Check for .NET SDK ────────────────────────────────────────────────────────
 if ! command -v dotnet &>/dev/null; then
@@ -97,22 +121,6 @@ if [[ "$MODE" == "--run" ]]; then
     info "Starting haven-server-cs in the foreground (Ctrl+C to stop)…"
     cd "$OUT"
     exec ./haven-server-cs
-fi
-
-# ── --uninstall mode ──────────────────────────────────────────────────────────
-if [[ "$MODE" == "--uninstall" ]]; then
-    [[ $EUID -eq 0 ]] || die "Run as root for uninstall: sudo bash $0 --uninstall"
-    if [[ "$OS" == "Linux" ]]; then
-        systemctl stop    "$SERVICE_NAME" 2>/dev/null || true
-        systemctl disable "$SERVICE_NAME" 2>/dev/null || true
-        "$INSTALL_DIR/haven-server-cs" uninstall-service 2>/dev/null || true
-    elif [[ "$OS" == "Darwin" ]]; then
-        "$INSTALL_DIR/haven-server-cs" uninstall-service 2>/dev/null || true
-    fi
-    rm -f "/usr/local/bin/haven-server-cs"
-    warn "Files preserved at $INSTALL_DIR (database, config). Remove manually if needed."
-    ok "Haven Server CS removed."
-    exit 0
 fi
 
 # ── Install mode (default) ────────────────────────────────────────────────────

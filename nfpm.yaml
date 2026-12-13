@@ -31,6 +31,8 @@ contents:
     dst: "/opt/haven-server-cs/wwwroot"
   - src: "build/dist/linux-x64/personality"
     dst: "/opt/haven-server-cs/personality"
+  - src: "build/dist/linux-x64/plugins"
+    dst: "/opt/haven-server-cs/plugins"
   - src: "build/dist/linux-x64/appsettings.json.example"
     dst: "/opt/haven-server-cs/appsettings.json.example"
   - src: "build/dist/linux-x64/scripts/whatsapp-bridge"

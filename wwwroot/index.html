@@ -839,6 +839,10 @@ function toggleForm(mode) {
   document.getElementById('reg-form').style.display = mode === 'reg' ? '' : 'none';
 }
 
+let _inputListenerAttached = false;
+let intentionalClose = false;
+let wsReconnectTimer = null;
+
 async function doLogin() {
   const u = document.getElementById('login-user').value.trim();
   const p = document.getElementById('login-pass').value;
@@ -850,12 +854,13 @@ async function doLogin() {
     const fd = new URLSearchParams(); fd.append('username', u); fd.append('password', p);
     const res = await fetch('/api/auth/login', { method: 'POST', body: fd });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Login failed');
+    if (!res.ok) throw new Error(data.error || data.detail || 'Login failed');
     token = data.access_token;
     localStorage.setItem('ash_token', token);
     localStorage.setItem('ash_user', JSON.stringify(data.user));
     await initApp();
-  } catch(e) { err.textContent = e.message; btn.disabled = false; }
+  } catch(e) { err.textContent = e.message; }
+  finally { btn.disabled = false; }
 }
 
 async function doRegister() {
@@ -870,19 +875,30 @@ async function doRegister() {
     const fd = new URLSearchParams(); fd.append('username', u); fd.append('email', email); fd.append('password', p);
     const res = await fetch('/api/auth/register', { method: 'POST', body: fd });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Registration failed');
+    if (!res.ok) throw new Error(data.error || data.detail || 'Registration failed');
     token = data.access_token;
     localStorage.setItem('ash_token', token);
     localStorage.setItem('ash_user', JSON.stringify(data.user));
     await initApp();
-  } catch(e) { err.textContent = e.message; btn.disabled = false; }
+  } catch(e) { err.textContent = e.message; }
+  finally { btn.disabled = false; }
 }
 
 function doLogout() {
+  intentionalClose = true;
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
   localStorage.removeItem('ash_token');
   localStorage.removeItem('ash_user');
-  token = null; currentUser = null;
-  if (ws) { ws.close(); ws = null; }
+  token = null; currentUser = null; activeConvId = null; isStreaming = false;
+  if (ws) { try { ws.close(); } catch {} ws = null; }
+  const adminBtn = document.getElementById('admin-btn');
+  if (adminBtn) adminBtn.style.display = 'none';
+  const expDd = document.getElementById('export-dropdown');
+  if (expDd) expDd.style.display = 'none';
+  const loginBtn = document.getElementById('login-btn');
+  if (loginBtn) loginBtn.disabled = false;
+  const regBtn = document.getElementById('reg-btn');
+  if (regBtn) regBtn.disabled = false;
   document.getElementById('login-overlay').style.display = 'flex';
 }
 
@@ -923,13 +939,20 @@ async function initApp() {
     document.getElementById('user-role-display').textContent = 'local';
     document.getElementById('user-avatar').textContent = 'L';
     document.getElementById('admin-btn').style.display = '';
+    loadCompanionProfile();
     loadModels();
     loadConversations();
     connectWebSocket();
-    document.getElementById('input-field').addEventListener('input', updateSendBtn);
+    if (!_inputListenerAttached) {
+      document.getElementById('input-field').addEventListener('input', updateSendBtn);
+      _inputListenerAttached = true;
+    }
     const savedAgentMode = localStorage.getItem('ash_agent_mode') === 'true';
     const toggle = document.getElementById('agent-mode-toggle');
     if (toggle) toggle.checked = savedAgentMode;
+    const speakToggle = document.getElementById('voice-speak-toggle');
+    if (speakToggle) speakToggle.checked = localStorage.getItem('haven_voice_speak') === 'true';
+    detectVoiceCapabilities();
     return;
   }
 
@@ -950,11 +973,15 @@ async function initApp() {
   document.getElementById('user-name-display').textContent = currentUser.username;
   document.getElementById('user-role-display').textContent = currentUser.is_admin ? 'admin' : 'user';
   document.getElementById('user-avatar').textContent = currentUser.username[0].toUpperCase();
-  if (currentUser.is_admin) document.getElementById('admin-btn').style.display = '';
+  document.getElementById('admin-btn').style.display = currentUser.is_admin ? '' : 'none';
+  loadCompanionProfile();
   loadModels();
   loadConversations();
   connectWebSocket();
-  document.getElementById('input-field').addEventListener('input', updateSendBtn);
+  if (!_inputListenerAttached) {
+    document.getElementById('input-field').addEventListener('input', updateSendBtn);
+    _inputListenerAttached = true;
+  }
   // Restore agent mode toggle from localStorage
   const savedAgentMode = localStorage.getItem('ash_agent_mode') === 'true';
   const toggle = document.getElementById('agent-mode-toggle');
@@ -976,7 +1003,9 @@ function closeMemoryVault() {
 async function refreshMemoryVaultStats() {
   const el = document.getElementById('hmb-vault-stats');
   try {
-    const res = await fetch('/api/hmb/stats');
+    const res = await fetch('/api/hmb/stats', {
+      headers: token ? { Authorization: 'Bearer ' + token } : {}
+    });
     if (!res.ok) throw new Error();
     const s = await res.json();
     el.textContent = `● Online · ${s.total_memories ?? 0} anchor(s) · ${s.binary_hmb_bytes ?? 0} bytes (.hmb) · auto-recalled across Web, Android, WhatsApp & Discord`;
@@ -1321,7 +1350,8 @@ function renderConvList() {
     const div = document.createElement('div');
     div.className = 'conv-item' + (c.id === activeConvId ? ' active' : '');
     div.dataset.id = c.id;
-    div.innerHTML = `<svg width="13" height="13" viewBox="0 0 13 13" fill="none" style="flex-shrink:0;color:var(--text-dim)"><path d="M1 1h11v8H7l-3 3V9H1V1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg><span class="conv-title">${escHtml(c.title || 'Untitled')}</span><span class="conv-delete" onclick="deleteConv(event,'${c.id}')">×</span>`;
+    div.innerHTML = `<svg width="13" height="13" viewBox="0 0 13 13" fill="none" style="flex-shrink:0;color:var(--text-dim)"><path d="M1 1h11v8H7l-3 3V9H1V1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg><span class="conv-title">${escHtml(c.title || 'Untitled')}</span><span class="conv-delete">×</span>`;
+    div.querySelector('.conv-delete').addEventListener('click', ev => deleteConv(ev, c.id));
     div.addEventListener('click', () => loadConversation(c.id));
     list.appendChild(div);
   });
@@ -1333,10 +1363,12 @@ async function loadConversation(id) {
   renderConvList();
   hideWelcome();
   const msgs = document.getElementById('messages-inner');
-  // Clear non-welcome content
-  [...msgs.querySelectorAll('.msg-row')].forEach(el => el.remove());
+  // Clear non-welcome content including agent step traces and permission cards
+  [...msgs.querySelectorAll('.msg-row, .agent-steps, .agy-perm-card, .typing-row')].forEach(el => el.remove());
+  agentStepsEl = null;
+  typingRow = null;
   try {
-    const res = await fetch(`/api/conversations/${id}/messages`, { headers: { Authorization: 'Bearer ' + token } });
+    const res = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages`, { headers: { Authorization: 'Bearer ' + token } });
     if (!res.ok) return;
     const history = await res.json();
     history.forEach(m => appendMessage(m.role, m.content, false, null, m.created_at));
@@ -1349,7 +1381,9 @@ async function newConversation() {
   document.getElementById('export-dropdown').style.display = 'none';
   renderConvList();
   showWelcome();
-  [...document.getElementById('messages-inner').querySelectorAll('.msg-row')].forEach(el => el.remove());
+  [...document.getElementById('messages-inner').querySelectorAll('.msg-row, .agent-steps, .agy-perm-card, .typing-row')].forEach(el => el.remove());
+  agentStepsEl = null;
+  typingRow = null;
 }
 
 async function deleteConv(e, id) {
@@ -1364,19 +1398,31 @@ async function deleteConv(e, id) {
 
 // ── WebSocket ──────────────────────────────────────────────────────────────
 function connectWebSocket() {
+  if (!token) return;
+  intentionalClose = false;
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    const prev = ws;
+    ws = null;
+    prev.onclose = null;
+    try { prev.close(); } catch {}
+  }
   sessionId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws/${sessionId}`);
+  const sock = new WebSocket(`${proto}://${location.host}/ws/${sessionId}`);
+  ws = sock;
   const dot = document.getElementById('status-dot');
 
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ token }));
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    sock.send(JSON.stringify({ token }));
     dot.className = 'status-dot connected';
     document.getElementById('send-btn').disabled = false;
     updateSendBtn();
   };
 
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (ws !== sock) return;
     dot.className = 'status-dot error';
     if (isStreaming) {
       isStreaming = false;
@@ -1385,15 +1431,17 @@ function connectWebSocket() {
       pendingRouteEngine = '';
       agentStepsEl = null;
       removeTyping();
-      toast('Connection interrupted while generating — reconnecting…', 'info');
+      if (!intentionalClose) toast('Connection interrupted while generating — reconnecting…', 'info');
     }
     document.getElementById('send-btn').disabled = true;
-    setTimeout(connectWebSocket, 3000);
+    if (!intentionalClose && token) {
+      wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+    }
   };
 
-  ws.onerror = () => dot.className = 'status-dot error';
+  sock.onerror = () => { if (ws === sock) dot.className = 'status-dot error'; };
 
-  ws.onmessage = e => {
+  sock.onmessage = e => {
     const msg = JSON.parse(e.data);
     if (msg.type === 'agent_tool_call') {
       if (!agentStepsEl) {
@@ -1445,6 +1493,8 @@ function connectWebSocket() {
       updateSendBtn();
     } else if (msg.type === 'conversation_id') {
       activeConvId = msg.content;
+      const expDd = document.getElementById('export-dropdown');
+      if (expDd) expDd.style.display = activeConvId ? '' : 'none';
       renderConvList();
     } else if (msg.type === 'warning') {
       if (msg.content) toast(msg.content, 'info');
@@ -1598,7 +1648,12 @@ function sendMessage() {
   scrollBottom();
 
   // Send: include file content appended to message for AI context
-  const fullContent = fileContext ? (text + fileContext) : text;
+  let fullContent = fileContext ? (text + fileContext) : text;
+  if (!fullContent && imageBase64List.length > 0) {
+    fullContent = 'Analyze this image.';
+  } else if (!fullContent && attachSnapshot.length > 0) {
+    fullContent = 'Analyze the attached file(s): ' + attachSnapshot.map(a => a.name).join(', ');
+  }
   const agentMode = document.getElementById('agent-mode-toggle')?.checked || false;
   const payload = { content: fullContent, model: selectedModel, conversation_id: activeConvId, agent_mode: agentMode };
   const activeMeta = modelMetaMap[selectedModel];
@@ -1948,9 +2003,13 @@ function showWelcome() { document.getElementById('welcome-screen').style.display
 function hideWelcome() { document.getElementById('welcome-screen').style.display = 'none'; }
 
 function clearChat() {
-  [...document.getElementById('messages-inner').querySelectorAll('.msg-row')].forEach(el => el.remove());
+  [...document.getElementById('messages-inner').querySelectorAll('.msg-row, .agent-steps, .agy-perm-card, .typing-row')].forEach(el => el.remove());
+  agentStepsEl = null;
+  typingRow = null;
   showWelcome();
   activeConvId = null;
+  const expDd = document.getElementById('export-dropdown');
+  if (expDd) expDd.style.display = 'none';
   renderConvList();
 }
 
@@ -2156,7 +2215,7 @@ async function saveEmail() {
       body: JSON.stringify({ email: email })
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Failed');
+    if (!res.ok) throw new Error(data.error || data.detail || 'Failed');
     currentUser.email = email;
     localStorage.setItem('ash_user', JSON.stringify(currentUser));
     msg.textContent = 'Email updated!'; msg.className = 'settings-msg ok';
@@ -2186,7 +2245,7 @@ async function savePassword() {
       })
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Failed');
+    if (!res.ok) throw new Error(data.error || data.detail || 'Failed');
     msg.textContent = 'Password changed!'; msg.className = 'settings-msg ok';
     document.getElementById('s-cur-pass').value = '';
     document.getElementById('s-new-pass').value = '';
@@ -2254,10 +2313,13 @@ function renderPreview() {
   }
   strip.style.display = 'flex';
   attachBtn.classList.add('has-files');
-  strip.innerHTML = pendingAttachments.map((a, i) =>
-    `<div class="preview-item">
-      ${a.isImage
-        ? `<img class="preview-thumb" src="data:image/jpeg;base64,${a.base64}" title="${escHtml(a.name)}">`
+  strip.innerHTML = pendingAttachments.map((a, i) => {
+    const cleanB64 = a.isImage ? String(a.base64 || '').replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, '').replace(/\s+/g, '') : '';
+    const validImg = a.isImage && /^[A-Za-z0-9+/=]+$/.test(cleanB64) && cleanB64.length >= 16;
+    const mime = cleanB64.startsWith('iVBOR') ? 'image/png' : (cleanB64.startsWith('UklGR') ? 'image/webp' : (cleanB64.startsWith('R0lGOD') ? 'image/gif' : 'image/jpeg'));
+    return `<div class="preview-item">
+      ${validImg
+        ? `<img class="preview-thumb" src="data:${mime};base64,${cleanB64}" title="${escHtml(a.name)}">`
         : `<div class="preview-file">
             <span style="font-size:18px">${fileIcon(a.name)}</span>
             <div style="min-width:0">
@@ -2267,8 +2329,8 @@ function renderPreview() {
           </div>`
       }
       <button class="preview-remove" onclick="removeAttachment(${i})">×</button>
-    </div>`
-  ).join('');
+    </div>`;
+  }).join('');
 }
 
 function removeAttachment(i) {
@@ -2607,7 +2669,7 @@ function renderModelHub() {
       return `<div style="font-size:12px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
           <span><strong>${escHtml(d.name)}</strong> <span style="color:${color};">[${escHtml(d.status)}]</span></span>
-          <span style="color:var(--text-muted);">${escHtml(detail)} ${active ? `<button class="icon-btn" style="padding:2px 8px;margin-left:6px;font-size:11px;" onclick="hubCancel('${escHtml(d.id)}')">Cancel</button>` : ''}</span>
+          <span style="color:var(--text-muted);">${escHtml(detail)} ${active ? `<button class="icon-btn" style="padding:2px 8px;margin-left:6px;font-size:11px;" data-hub-action="cancel" data-id="${escHtml(d.id)}">Cancel</button>` : ''}</span>
         </div>
         <div style="height:6px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;">
           <div style="height:100%;width:${Math.min(100, d.percent || 0)}%;background:${color};transition:width 0.3s;"></div>
@@ -2625,15 +2687,15 @@ function renderModelHub() {
     const active = ['queued', 'downloading', 'loading'].includes(m.active_status);
     const fitColor = m.fits_hardware ? '#4ade80' : '#fbbf24';
     const delBtn = m.can_delete
-      ? `<button class="icon-btn" style="padding:4px 8px;border-color:rgba(248,113,113,0.45);color:#f87171;" title="Delete local file to free disk space" onclick="hubDelete('${escHtml(m.id)}','${escHtml(m.name)}')">🗑</button>`
+      ? `<button class="icon-btn" style="padding:4px 8px;border-color:rgba(248,113,113,0.45);color:#f87171;" title="Delete local file to free disk space" data-hub-action="delete" data-id="${escHtml(m.id)}" data-name="${escHtml(m.name)}">🗑</button>`
       : '';
     const actionBtn = active
-      ? `<button class="icon-btn" style="border-color:#67e8f9;color:#67e8f9;" onclick="hubCancel('${escHtml(m.active_job_id)}')">⏳ ${m.active_percent}% · Cancel</button>`
+      ? `<button class="icon-btn" style="border-color:#67e8f9;color:#67e8f9;" data-hub-action="cancel" data-id="${escHtml(m.active_job_id)}">⏳ ${m.active_percent}% · Cancel</button>`
       : m.installed
         ? (m.category === 'llm'
-            ? `<div style="display:flex;gap:6px;align-items:center;"><button class="icon-btn" style="border-color:#4ade80;color:#4ade80;" onclick="hubActivate('${escHtml(m.id)}')">⚡ Load Now</button>${delBtn}</div>`
+            ? `<div style="display:flex;gap:6px;align-items:center;"><button class="icon-btn" style="border-color:#4ade80;color:#4ade80;" data-hub-action="activate" data-id="${escHtml(m.id)}">⚡ Load Now</button>${delBtn}</div>`
             : `<div style="display:flex;gap:6px;align-items:center;"><span style="font-size:12px;color:#4ade80;font-weight:600;">✓ Ready in Studio</span>${delBtn}</div>`)
-        : `<button class="icon-btn" style="border-color:rgba(139,92,246,0.6);color:var(--accent);" onclick="hubDownload('${escHtml(m.id)}')">⬇ Download (${escHtml(m.size_label)})</button>`;
+        : `<button class="icon-btn" style="border-color:rgba(139,92,246,0.6);color:var(--accent);" data-hub-action="download" data-id="${escHtml(m.id)}">⬇ Download (${escHtml(m.size_label)})</button>`;
 
     return `<div style="background:var(--surface2);border:1px solid ${m.recommended ? 'rgba(139,92,246,0.45)' : 'var(--border)'};border-radius:12px;padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;">
       <div>
@@ -2740,6 +2802,16 @@ async function hubDelete(modelId, modelName) {
     if (typeof loadModels === 'function') await loadModels();
   } catch (e) { toast('Delete failed: ' + e.message, 'error'); }
 }
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-hub-action]');
+  if (!btn) return;
+  const act = btn.dataset.hubAction;
+  if (act === 'cancel') hubCancel(btn.dataset.id || '');
+  else if (act === 'delete') hubDelete(btn.dataset.id || '', btn.dataset.name || '');
+  else if (act === 'activate') hubActivate(btn.dataset.id || '');
+  else if (act === 'download') hubDownload(btn.dataset.id || '');
+});
 </script>
 </body>
 </html>

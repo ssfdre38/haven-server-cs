@@ -22,6 +22,8 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $StageDir = Join-Path $RepoRoot "build\suite-stage\win-x64"
 $BinDir   = Join-Path $StageDir "bin"
 $OutDir   = Join-Path $RepoRoot "build\dist"
+$cleanVer = $Version -replace '^v', ''
+$numericVer = $cleanVer -replace '-.*$', ''
 
 function Info($m) { Write-Host "[haven-suite-build] $m" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "[haven-suite-build] $m" -ForegroundColor Green }
@@ -33,11 +35,10 @@ if (-not $SkipPublish -or -not (Test-Path (Join-Path $StageDir "haven-server-cs.
     if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $StageDir, $BinDir, $OutDir, (Join-Path $StageDir "scripts"), (Join-Path $StageDir "data") | Out-Null
     Info "Publishing self-contained single-file haven-server-cs.exe..."
-    $numericVer = ($Version -replace '^v', '') -replace '-.*$', ''
     dotnet publish (Join-Path $RepoRoot "haven-server-cs.csproj") `
         -c Release -r win-x64 --self-contained true `
         -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
-        -p:AssemblyVersion=$numericVer -p:FileVersion=$numericVer -p:InformationalVersion="v$numericVer" `
+        -p:AssemblyVersion=$numericVer -p:FileVersion=$numericVer -p:InformationalVersion="v$cleanVer" `
         -o $StageDir
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 }
@@ -45,12 +46,12 @@ if (-not $SkipPublish -or -not (Test-Path (Join-Path $StageDir "haven-server-cs.
 foreach ($trash in @(
     "wwwroot\uploads", "build", "Plugins", "web.config", "aspnetcorev2_inprocess.dll",
     "config.json", "appsettings.json", "appsettings.Development.json",
-    "google_oauth_tokens.json", "google_oauth_config.json"
+    "google_oauth_tokens.json", "google_oauth_config.json", ".haven_master.key"
 )) {
     $tPath = Join-Path $StageDir $trash
     if (Test-Path $tPath) { Remove-Item $tPath -Recurse -Force }
 }
-Get-ChildItem -Path $StageDir -Include "*.db", "*.db-*", "*.pdb", "*.hmb", "*client_secret*.json" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path $StageDir -Force -Include "*.db", "*.db-*", "*.pdb", "*.hmb", "*client_secret*.json", ".haven_master.key" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 # 2. Stage haven-cpp binaries & featherlight UI
 $havenSrv = Join-Path $HavenCppDir "build\haven-server.exe"
@@ -127,6 +128,7 @@ $forbidden = Get-ChildItem -Path $StageDir -Recurse -Force -ErrorAction Silently
     $_.FullName -match 'wwwroot\\uploads' -or
     $_.FullName -match 'whatsapp-bridge\\(auth_state|node_modules)' -or
     $_.Name -match '\.(db|db-wal|db-shm|hmb)$' -or
+    $_.Name -eq '.haven_master.key' -or
     $_.Name -match '^(config|appsettings|appsettings\.Development|google_oauth.*|.*client_secret.*)\.json$'
 }
 if ($forbidden) {
@@ -134,7 +136,7 @@ if ($forbidden) {
 }
 
 # 6. Build Portable ZIP
-$zipPath = Join-Path $OutDir "HavenSuite-v$Version-win-x64-portable.zip"
+$zipPath = Join-Path $OutDir "HavenSuite-v$cleanVer-win-x64-portable.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Info "Creating portable archive -> $zipPath"
 Compress-Archive -Path "$StageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
@@ -147,11 +149,11 @@ $iscc = @(
 if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found." }
 
 Info "Compiling Windows Installer via Inno Setup 6..."
-& $iscc "/DAppVersion=$Version" "/DStageDir=$StageDir" "/DOutDir=$OutDir" (Join-Path $PSScriptRoot "HavenSuite.iss")
+& $iscc "/DAppVersion=$cleanVer" "/DAppFileVersion=$numericVer" "/DStageDir=$StageDir" "/DOutDir=$OutDir" (Join-Path $PSScriptRoot "HavenSuite.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
 # 8. Generate SHA256SUMS.txt
-$setupExe = Join-Path $OutDir "HavenSuite-Setup-v$Version-win-x64.exe"
+$setupExe = Join-Path $OutDir "HavenSuite-Setup-v$cleanVer-win-x64.exe"
 $sumsPath = Join-Path $OutDir "SHA256SUMS.txt"
 $lines = foreach ($artifact in @($setupExe, $zipPath)) {
     $hash = (Get-FileHash -Path $artifact -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -766,6 +766,67 @@ public class Database
         return Convert.ToInt32(cmd.ExecuteScalar());
     });
 
+    public Task<List<object>> GetTopActiveUsers(int limit = 10) => Task.Run(() =>
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT u.username, COUNT(m.id) AS message_count, MAX(m.created_at) AS last_message
+            FROM users u
+            LEFT JOIN conversations c ON c.user_id = u.id
+            LEFT JOIN messages m ON m.conversation_id = c.id AND m.role = 'user'
+            GROUP BY u.id, u.username
+            HAVING COUNT(m.id) > 0
+            ORDER BY message_count DESC, last_message DESC
+            LIMIT $lim
+            """;
+        cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 100));
+        using var r = cmd.ExecuteReader();
+        var list = new List<object>();
+        while (r.Read())
+        {
+            list.Add(new
+            {
+                username = r.GetString(0),
+                message_count = r.GetInt32(1),
+                last_message = r.IsDBNull(2) ? null : r.GetString(2)
+            });
+        }
+        return list;
+    });
+
+    public Task<List<object>> GetDailyMessageActivity(int days = 7) => Task.Run(() =>
+    {
+        var window = Math.Clamp(days, 1, 90);
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt
+            FROM messages
+            WHERE created_at >= date('now', $d)
+            GROUP BY day
+            ORDER BY day ASC
+            """;
+        cmd.Parameters.AddWithValue("$d", $"-{window - 1} days");
+        using var r = cmd.ExecuteReader();
+        var byDay = new Dictionary<string, int>(StringComparer.Ordinal);
+        while (r.Read())
+        {
+            if (!r.IsDBNull(0))
+                byDay[r.GetString(0)] = r.GetInt32(1);
+        }
+        if (byDay.Count == 0) return new List<object>();
+
+        var today = DateTime.UtcNow.Date;
+        var result = new List<object>(window);
+        for (int i = window - 1; i >= 0; i--)
+        {
+            var key = today.AddDays(-i).ToString("yyyy-MM-dd");
+            result.Add(new { date = key, count = byDay.TryGetValue(key, out var c) ? c : 0 });
+        }
+        return result;
+    });
+
     // ── AI Backends ────────────────────────────────────────────────────────
 
     public Task<List<AiBackend>> GetEnabledBackends() => Task.Run(() =>

@@ -56,8 +56,13 @@ info "[2/3] Cloning & compiling haven-cpp (ISO C++20)..."
 git clone --depth 1 https://github.com/ssfdre38/haven-cpp.git "$BUILD_TMP/haven-cpp"
 cmake -S "$BUILD_TMP/haven-cpp" -B "$BUILD_TMP/haven-cpp/build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_TMP/haven-cpp/build" --target haven-server -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+cmake --build "$BUILD_TMP/haven-cpp/build" --target haven-cli -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" || true
 sudo cp "$BUILD_TMP/haven-cpp/build/haven-server" "$INSTALL_DIR/bin/haven-server"
 sudo chmod +x "$INSTALL_DIR/bin/haven-server"
+if [[ -f "$BUILD_TMP/haven-cpp/build/haven-cli" ]]; then
+    sudo cp "$BUILD_TMP/haven-cpp/build/haven-cli" "$INSTALL_DIR/bin/haven-cli"
+    sudo chmod +x "$INSTALL_DIR/bin/haven-cli"
+fi
 
 # 3. Build haven-diffusion (haven-diff-server + haven-diff-cli)
 info "[3/3] Cloning & compiling haven-diffusion (ISO C++20)..."
@@ -65,8 +70,11 @@ git clone --depth 1 https://github.com/ssfdre38/haven-diffusion.git "$BUILD_TMP/
 cmake -S "$BUILD_TMP/haven-diffusion" -B "$BUILD_TMP/haven-diffusion/build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_TMP/haven-diffusion/build" -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 sudo cp "$BUILD_TMP/haven-diffusion/build/haven-diff-server" "$INSTALL_DIR/bin/haven-diff-server"
-[[ -f "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" ]] && sudo cp "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" "$INSTALL_DIR/bin/haven-diff-cli"
 sudo chmod +x "$INSTALL_DIR/bin/haven-diff-server"
+if [[ -f "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" ]]; then
+    sudo cp "$BUILD_TMP/haven-diffusion/build/haven-diff-cli" "$INSTALL_DIR/bin/haven-diff-cli"
+    sudo chmod +x "$INSTALL_DIR/bin/haven-diff-cli"
+fi
 
 # Ensure non-root user owns install dir so SQLite, config.json & HMB vault write cleanly without sudo
 sudo chown -R "$(id -un):$(id -gn)" "$INSTALL_DIR" "$HOME/HavenSuite"

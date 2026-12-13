@@ -11,7 +11,17 @@ set -euo pipefail
 LLM_PORT="${HAVEN_LLM_PORT:-11436}"
 DIFF_PORT="${HAVEN_DIFF_PORT:-1235}"
 GW_PORT="${HAVEN_GW_PORT:-18799}"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [[ -L "$SCRIPT_PATH" ]]; do
+    SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+    SCRIPT_TARGET="$(readlink "$SCRIPT_PATH")"
+    if [[ "$SCRIPT_TARGET" != /* ]]; then
+        SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_TARGET"
+    else
+        SCRIPT_PATH="$SCRIPT_TARGET"
+    fi
+done
+REPO_ROOT="$(cd -P "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 if [[ -d "$REPO_ROOT/data" ]]; then
     DEFAULT_HMB="$REPO_ROOT/data/haven_vault.hmb"
 else

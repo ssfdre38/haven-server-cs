@@ -46,6 +46,12 @@ for rid in "${TARGETS[@]}"; do
     if [[ -d "$out/Plugins" && ! -d "$out/plugins" ]]; then
         mv "$out/Plugins" "$out/plugins"
     fi
+    if [[ -d "scripts/whatsapp-bridge" ]]; then
+        mkdir -p "$out/scripts/whatsapp-bridge"
+        for wf in index.js package.json README.md; do
+            [[ -f "scripts/whatsapp-bridge/$wf" ]] && cp "scripts/whatsapp-bridge/$wf" "$out/scripts/whatsapp-bridge/$wf"
+        done
+    fi
 
     # Zip the output
     zipname="haven-server-cs-${TAG}-${rid}.zip"

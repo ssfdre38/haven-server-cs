@@ -1233,7 +1233,9 @@ public class AdminController : ControllerBase
             total_conversations = await _db.CountConversations(),
             total_users = await _db.CountUsers(),
             messages_today = await _db.CountMessagesToday(),
-            active_users_week = await _db.CountActiveUsersInDays(7)
+            active_users_week = await _db.CountActiveUsersInDays(7),
+            active_users = await _db.GetTopActiveUsers(10),
+            recent_activity = await _db.GetDailyMessageActivity(7)
         });
     }
 
@@ -2002,6 +2004,16 @@ public class McpController : ControllerBase
         });
     }
 
+    /// <summary>Returns full editable configuration for a single MCP server (Admin only).</summary>
+    [HttpGet("servers/{id}")]
+    public async Task<IActionResult> GetServer(string id)
+    {
+        if (!IsAdmin) return Forbid();
+        var server = await _db.GetMcpServer(id);
+        if (server is null) return NotFound(new { error = "MCP server not found" });
+        return Ok(new { server });
+    }
+
     [HttpPost("servers")]
     public async Task<IActionResult> CreateServer([FromBody] McpServerCreateRequest req)
     {
@@ -2036,15 +2048,24 @@ public class McpController : ControllerBase
         var existing = await _db.GetMcpServer(id);
         if (existing is null) return NotFound();
 
+        var resolvedType = req.Type is "http" or "stdio" ? req.Type : existing.Type;
+        var resolvedName = !string.IsNullOrWhiteSpace(req.Name) ? req.Name.Trim() : existing.Name;
+        var resolvedCmd = !string.IsNullOrWhiteSpace(req.Command)
+            ? req.Command.Trim()
+            : (resolvedType == "stdio" ? existing.Command : "");
+        var resolvedUrl = !string.IsNullOrWhiteSpace(req.Url)
+            ? req.Url.Trim()
+            : (resolvedType == "http" ? existing.Url : "");
+
         var config = new McpServerConfig
         {
             Id      = id,
-            Name    = req.Name?.Trim() ?? existing.Name,
-            Type    = req.Type is "http" or "stdio" ? req.Type : existing.Type,
-            Command = req.Command?.Trim() ?? existing.Command,
+            Name    = resolvedName,
+            Type    = resolvedType,
+            Command = resolvedCmd,
             Args    = req.Args ?? existing.Args,
             Env     = req.Env ?? existing.Env,
-            Url     = req.Url?.Trim() ?? existing.Url,
+            Url     = resolvedUrl,
             Enabled = req.Enabled,
         };
 

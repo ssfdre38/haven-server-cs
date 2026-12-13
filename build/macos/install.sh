@@ -110,6 +110,38 @@ if [[ -d "$SRC_DIR/personality" ]]; then
     cp -rn "$SRC_DIR/personality/." "$INSTALL_DIR/personality/" 2>/dev/null || true
 fi
 
+# plugins (bundled plugin manifests — never copy C# source files)
+if [[ -d "$BIN_DIR/plugins" ]]; then
+    mkdir -p "$INSTALL_DIR/plugins"
+    cp -r "$BIN_DIR/plugins/." "$INSTALL_DIR/plugins/"
+elif [[ -d "$SRC_DIR/plugins" ]]; then
+    mkdir -p "$INSTALL_DIR/plugins"
+    cp -r "$SRC_DIR/plugins/." "$INSTALL_DIR/plugins/"
+elif [[ -d "$SRC_DIR/Plugins" ]]; then
+    for pdir in core-tools example-http; do
+        if [[ -f "$SRC_DIR/Plugins/$pdir/plugin.json" ]]; then
+            mkdir -p "$INSTALL_DIR/plugins/$pdir"
+            install -m 644 "$SRC_DIR/Plugins/$pdir/plugin.json" "$INSTALL_DIR/plugins/$pdir/plugin.json"
+        fi
+    done
+fi
+
+# WhatsApp QR bridge source files (exclude auth_state and node_modules)
+WA_SRC=""
+if [[ -d "$BIN_DIR/scripts/whatsapp-bridge" ]]; then
+    WA_SRC="$BIN_DIR/scripts/whatsapp-bridge"
+elif [[ -d "$SRC_DIR/scripts/whatsapp-bridge" ]]; then
+    WA_SRC="$SRC_DIR/scripts/whatsapp-bridge"
+fi
+if [[ -n "$WA_SRC" ]]; then
+    mkdir -p "$INSTALL_DIR/scripts/whatsapp-bridge"
+    for wf in index.js package.json README.md; do
+        if [[ -f "$WA_SRC/$wf" ]]; then
+            install -m 644 "$WA_SRC/$wf" "$INSTALL_DIR/scripts/whatsapp-bridge/$wf"
+        fi
+    done
+fi
+
 # Symlink so 'haven-server-cs' works anywhere in the terminal
 ln -sf "$INSTALL_DIR/haven-server-cs" "$BIN_LINK"
 
