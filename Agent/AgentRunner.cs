@@ -252,7 +252,7 @@ public class AgentRunner
             string? callError = null;
             try
             {
-                response = await _backend.ChatWithTools(_model, working, BuildToolDefinitions());
+                response = await _backend.ChatWithTools(_model, working, BuildToolDefinitions(), ct);
             }
             catch (Exception ex)
             {

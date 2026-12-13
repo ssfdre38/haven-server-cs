@@ -10,7 +10,8 @@ public sealed record AutoRouteDecision(
     string Reason,
     string CleanPrompt,
     bool IsAgy,
-    bool IsGrid = false
+    bool IsGrid = false,
+    bool IsCloud = false
 );
 
 /// <summary>
@@ -101,13 +102,15 @@ public sealed class SmartAutoRouter
         int localModelCount,
         int gridModelCount,
         bool agyAvailable,
-        bool enabled = true)
+        bool enabled = true,
+        int cloudModelCount = 0)
     {
         if (!enabled)
             return (false, "");
 
         bool hasLocal = localModelCount > 0;
         bool hasGrid = gridModelCount > 0;
+        bool hasCloud = cloudModelCount > 0;
 
         if (hasLocal && hasGrid && agyAvailable)
             return (true, "🧭 Haven Auto (Local + Grid + AGY Frontier)");
@@ -115,14 +118,22 @@ public sealed class SmartAutoRouter
             return (true, "🧭 Haven Auto (Local-First + AGY Frontier)");
         if (hasGrid && agyAvailable)
             return (true, "🧭 Haven Auto (Compute Grid + AGY Frontier)");
+        if (hasLocal && hasGrid && hasCloud)
+            return (true, "🧭 Haven Auto (Local + Grid + Cloud API)");
+        if (hasLocal && hasCloud)
+            return (true, "🧭 Haven Auto (Local-First + Cloud API)");
+        if (hasGrid && hasCloud)
+            return (true, "🧭 Haven Auto (Compute Grid + Cloud API)");
         if (hasLocal && hasGrid)
             return (true, "🧭 Haven Auto (Local-First + Compute Grid)");
         if (localModelCount >= 2)
             return (true, "🧭 Haven Auto (Fast + Heavy Local)");
         if (gridModelCount >= 2)
             return (true, "🧭 Haven Auto (Compute Grid Auto)");
+        if (cloudModelCount >= 2)
+            return (true, "🧭 Haven Auto (Cloud API Auto)");
 
-        // Single local model (or zero models) with no AGY and no Grid -> nothing to route between
+        // Single model (or zero models) with no secondary tier -> nothing to route between
         return (false, "");
     }
 
@@ -168,7 +179,15 @@ public sealed class SmartAutoRouter
         var localModels = allDiscovered
             .Where(m => !BackendManager.IsAgyModel(m.Id)
                         && !IsAutoModel(m.Id)
-                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
+                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase)
+                        && !m.IsCloud)
+            .ToList();
+
+        var cloudModels = allDiscovered
+            .Where(m => !BackendManager.IsAgyModel(m.Id)
+                        && !IsAutoModel(m.Id)
+                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase)
+                        && m.IsCloud)
             .ToList();
 
         var gridModels = allDiscovered
@@ -198,13 +217,14 @@ public sealed class SmartAutoRouter
             _config["DefaultModel"],
             hasImages,
             conversationChars,
-            localMaxContextChars);
+            localMaxContextChars,
+            cloudModels);
     }
 
     /// <summary>
     /// Computes an automatic single-hop failover target when the primary Auto-routed backend
-    /// fails before emitting any output (e.g., local haven-cpp offline/503 -> Grid/AGY, or AGY failure -> Grid/Local).
-    /// Respects explicit /local privacy locks by never escalating /local prompts to cloud AGY.
+    /// fails before emitting any output (e.g., local haven-cpp offline/503 -> Grid/AGY/Cloud, or AGY failure -> Grid/Local/Cloud).
+    /// Respects explicit /local privacy locks by never escalating /local prompts to cloud AGY or Cloud APIs.
     /// </summary>
     public async Task<AutoRouteDecision?> ResolveFailoverAsync(
         AutoRouteDecision failedDecision,
@@ -218,7 +238,15 @@ public sealed class SmartAutoRouter
         var localModels = allDiscovered
             .Where(m => !BackendManager.IsAgyModel(m.Id)
                         && !IsAutoModel(m.Id)
-                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase))
+                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase)
+                        && !m.IsCloud)
+            .ToList();
+
+        var cloudModels = allDiscovered
+            .Where(m => !BackendManager.IsAgyModel(m.Id)
+                        && !IsAutoModel(m.Id)
+                        && !m.Id.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase)
+                        && m.IsCloud)
             .ToList();
 
         var gridModels = allDiscovered
@@ -239,7 +267,8 @@ public sealed class SmartAutoRouter
             bestAgyModel,
             agyPermitted,
             _config["DefaultModel"],
-            hasImages);
+            hasImages,
+            cloudModels);
     }
 
     public static AutoRouteDecision? ResolveFailoverWithCandidates(
@@ -249,19 +278,31 @@ public sealed class SmartAutoRouter
         string? bestAgyModel,
         bool agyPermitted,
         string? configuredDefault,
-        bool hasImages = false)
+        bool hasImages = false,
+        List<ModelDescriptor>? cloudModels = null)
     {
+        var pureLocals = localModels.Where(m => !m.IsCloud).ToList();
+        var mergedClouds = new List<ModelDescriptor>();
+        mergedClouds.AddRange(localModels.Where(m => m.IsCloud));
+        if (cloudModels != null) mergedClouds.AddRange(cloudModels);
+
         bool hasFailedBackendId = TryParseLocalBackendId(failedDecision.TargetModelId, out var failedBackendId);
-        var altLocalModels = localModels
+        var altLocalModels = pureLocals
             .Where(m => !string.Equals(m.Id, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)
                         && (!hasFailedBackendId || m.BackendId != failedBackendId))
             .ToList();
 
         var altLocal = PickBestLocalModel(altLocalModels, configuredDefault, hasImages);
         var anyLocal = PickBestLocalModel(
-            localModels.Where(m => !string.Equals(m.Id, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)).ToList(),
+            pureLocals.Where(m => !string.Equals(m.Id, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)).ToList(),
             configuredDefault,
             hasImages);
+
+        var altCloudModels = mergedClouds
+            .Where(m => !string.Equals(m.Id, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)
+                        && (!hasFailedBackendId || m.BackendId != failedBackendId))
+            .ToList();
+        var bestCloud = PickBestCloudModel(altCloudModels);
 
         var validGrid = bestGridTarget.HasValue &&
                         !string.Equals(bestGridTarget.Value.ModelId, failedDecision.TargetModelId, StringComparison.OrdinalIgnoreCase)
@@ -274,10 +315,10 @@ public sealed class SmartAutoRouter
             ? bestAgyModel
             : null;
 
-        // 1. Local failed -> Grid (private) -> AGY Frontier -> alternate local backend
-        if (!failedDecision.IsAgy && !failedDecision.IsGrid)
+        // 1. Local failed -> Grid (private) -> AGY Frontier -> Cloud API -> alternate local backend
+        if (!failedDecision.IsAgy && !failedDecision.IsGrid && !failedDecision.IsCloud)
         {
-            // Respect explicit /local privacy lock: only fail over to another local backend, never cloud AGY
+            // Respect explicit /local privacy lock: only fail over to another local backend, never cloud AGY or Cloud API
             if (string.Equals(failedDecision.Reason, "explicit_local_prefix", StringComparison.OrdinalIgnoreCase))
             {
                 if (altLocal == null) return null;
@@ -315,6 +356,19 @@ public sealed class SmartAutoRouter
                     IsGrid: false);
             }
 
+            if (bestCloud != null)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: bestCloud.Id,
+                    Effort: null,
+                    EngineLabel: $"Cloud API Failover ({bestCloud.BackendName} · {bestCloud.Name})",
+                    Reason: "local_failover_cloud",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: false,
+                    IsCloud: true);
+            }
+
             if (altLocal != null)
             {
                 return new AutoRouteDecision(
@@ -330,7 +384,62 @@ public sealed class SmartAutoRouter
             return null;
         }
 
-        // 2. Compute Grid failed -> Local -> AGY Frontier
+        // 2. Cloud API failed -> Grid -> AGY -> Local -> alternate Cloud API
+        if (failedDecision.IsCloud)
+        {
+            if (validGrid.HasValue)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: validGrid.Value.ModelId,
+                    Effort: null,
+                    EngineLabel: $"Failover → {validGrid.Value.Label}",
+                    Reason: "cloud_failover_compute_grid",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: true);
+            }
+
+            if (!string.IsNullOrEmpty(validAgy))
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: validAgy,
+                    Effort: failedDecision.Effort ?? "medium",
+                    EngineLabel: $"AGY Frontier Failover ({AgyCliSubsystem.StripPrefix(validAgy)})",
+                    Reason: "cloud_failover_agy",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: true,
+                    IsGrid: false);
+            }
+
+            if (anyLocal != null)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: anyLocal.Id,
+                    Effort: null,
+                    EngineLabel: $"Local Failover ({anyLocal.Name})",
+                    Reason: "cloud_failover_local",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: false);
+            }
+
+            if (bestCloud != null)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: bestCloud.Id,
+                    Effort: null,
+                    EngineLabel: $"Cloud API Failover ({bestCloud.BackendName} · {bestCloud.Name})",
+                    Reason: "cloud_failover_alt_cloud",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: false,
+                    IsCloud: true);
+            }
+
+            return null;
+        }
+
+        // 3. Compute Grid failed -> Local -> AGY Frontier -> Cloud API
         if (failedDecision.IsGrid)
         {
             if (anyLocal != null)
@@ -357,10 +466,23 @@ public sealed class SmartAutoRouter
                     IsGrid: false);
             }
 
+            if (bestCloud != null)
+            {
+                return new AutoRouteDecision(
+                    TargetModelId: bestCloud.Id,
+                    Effort: null,
+                    EngineLabel: $"Cloud API Failover ({bestCloud.BackendName} · {bestCloud.Name})",
+                    Reason: "grid_failover_cloud",
+                    CleanPrompt: failedDecision.CleanPrompt,
+                    IsAgy: false,
+                    IsGrid: false,
+                    IsCloud: true);
+            }
+
             return null;
         }
 
-        // 3. AGY Frontier failed -> Compute Grid -> Local
+        // 4. AGY Frontier failed -> Compute Grid -> Local -> Cloud API
         if (validGrid.HasValue)
         {
             return new AutoRouteDecision(
@@ -385,6 +507,19 @@ public sealed class SmartAutoRouter
                 IsGrid: false);
         }
 
+        if (bestCloud != null)
+        {
+            return new AutoRouteDecision(
+                TargetModelId: bestCloud.Id,
+                Effort: null,
+                EngineLabel: $"Cloud API Failover ({bestCloud.BackendName} · {bestCloud.Name})",
+                Reason: "agy_failover_cloud",
+                CleanPrompt: failedDecision.CleanPrompt,
+                IsAgy: false,
+                IsGrid: false,
+                IsCloud: true);
+        }
+
         return null;
     }
 
@@ -406,7 +541,8 @@ public sealed class SmartAutoRouter
         string? configuredDefault,
         bool hasImages = false,
         int conversationChars = 0,
-        int localMaxContextChars = 0)
+        int localMaxContextChars = 0,
+        List<ModelDescriptor>? cloudModels = null)
     {
         var cleanPrompt = prompt?.Trim() ?? "";
         bool forceFrontier = false;
@@ -444,8 +580,15 @@ public sealed class SmartAutoRouter
             }
         }
 
-        var preferredLocal = PickBestLocalModel(localModels, configuredDefault, hasImages);
-        var heavyLocal = PickHeaviestLocalModel(localModels);
+        // Defensively guarantee paid Cloud API models never leak into the local-first pool
+        var pureLocals = localModels.Where(m => !m.IsCloud).ToList();
+        var mergedClouds = new List<ModelDescriptor>();
+        mergedClouds.AddRange(localModels.Where(m => m.IsCloud));
+        if (cloudModels != null) mergedClouds.AddRange(cloudModels);
+
+        var preferredLocal = PickBestLocalModel(pureLocals, configuredDefault, hasImages);
+        var heavyLocal = PickHeaviestLocalModel(pureLocals);
+        var preferredCloud = PickBestCloudModel(mergedClouds);
 
         // 0. Explicit /grid override
         if (forceGrid && bestGridTarget.HasValue)
@@ -490,7 +633,7 @@ public sealed class SmartAutoRouter
                 IsGrid: false);
         }
 
-        // 2. Escalate to Compute Grid GPU worker when complex or large-context (or /think fallback when AGY unavailable/low quota)
+        // 2. Escalate to Compute Grid GPU worker when complex or large-context (private free GPU before paid Cloud APIs)
         if (wantEscalation && bestGridTarget.HasValue)
         {
             var why = wantFrontierDirect
@@ -507,7 +650,25 @@ public sealed class SmartAutoRouter
                 IsGrid: true);
         }
 
-        // 3. Escalate to heavier local model when multiple local models exist and complex prompt warrants it
+        // 3. Escalate to configured Cloud API (OpenAI / Anthropic / Gemini / Azure / OpenRouter) when AGY & Grid are unavailable
+        if ((wantEscalation || visionNeedsFrontier) && preferredCloud != null)
+        {
+            var why = wantFrontierDirect ? "explicit_frontier_cloud"
+                : (agyPermitted && !agyQuotaHealthy ? "cloud_fallback_agy_quota_low"
+                    : (visionNeedsFrontier && !looksComplex && !largeContext ? "vision_cloud_escalation"
+                        : (largeContext && !looksComplex ? "large_context_cloud_escalation" : "complex_prompt_cloud_escalation")));
+            return new AutoRouteDecision(
+                TargetModelId: preferredCloud.Id,
+                Effort: null,
+                EngineLabel: $"Cloud API ({preferredCloud.BackendName} · {preferredCloud.Name})",
+                Reason: why,
+                CleanPrompt: cleanPrompt,
+                IsAgy: false,
+                IsGrid: false,
+                IsCloud: true);
+        }
+
+        // 4. Escalate to heavier local model when multiple local models exist and complex prompt warrants it
         // (skip swapping to a larger local model purely for largeContext — a bigger local model prefills even slower!)
         if ((wantFrontierDirect || looksComplex)
             && heavyLocal != null
@@ -525,7 +686,7 @@ public sealed class SmartAutoRouter
                 IsGrid: false);
         }
 
-        // 4. Local-First (haven-cpp / Ollama) — zero cloud cost, zero AGY wake-up
+        // 5. Local-First (haven-cpp / Ollama / LAN) — zero cloud cost, zero AGY wake-up
         if (preferredLocal != null)
         {
             var why = forceLocal ? "explicit_local_prefix"
@@ -540,7 +701,7 @@ public sealed class SmartAutoRouter
                 IsGrid: false);
         }
 
-        // 5. No local model loaded -> prefer private Compute Grid worker first
+        // 6. No local model loaded -> prefer private Compute Grid worker first
         if (bestGridTarget.HasValue)
         {
             return new AutoRouteDecision(
@@ -553,7 +714,7 @@ public sealed class SmartAutoRouter
                 IsGrid: true);
         }
 
-        // 6. Fallback to AGY if no local or Grid models are available
+        // 7. Fallback to AGY if no local or Grid models are available
         if (agyPermitted && !string.IsNullOrEmpty(bestAgyModel))
         {
             return new AutoRouteDecision(
@@ -566,7 +727,21 @@ public sealed class SmartAutoRouter
                 IsGrid: false);
         }
 
-        // 7. Last resort: pass configured default model
+        // 8. Fallback to configured Cloud API when neither Local, Grid, nor AGY is available
+        if (preferredCloud != null)
+        {
+            return new AutoRouteDecision(
+                TargetModelId: preferredCloud.Id,
+                Effort: null,
+                EngineLabel: $"Cloud API ({preferredCloud.BackendName} · {preferredCloud.Name})",
+                Reason: "no_local_model_cloud_fallback",
+                CleanPrompt: cleanPrompt,
+                IsAgy: false,
+                IsGrid: false,
+                IsCloud: true);
+        }
+
+        // 9. Last resort: pass configured default model
         var def = configuredDefault?.Trim() ?? "";
         return new AutoRouteDecision(
             TargetModelId: def,
@@ -576,6 +751,31 @@ public sealed class SmartAutoRouter
             CleanPrompt: cleanPrompt,
             IsAgy: BackendManager.IsAgyModel(def),
             IsGrid: def.StartsWith(BackendManager.GridModelPrefix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static ModelDescriptor? PickBestCloudModel(List<ModelDescriptor> cloudModels)
+    {
+        if (cloudModels.Count == 0) return null;
+        var chatPool = cloudModels.Where(IsChatCapableLocalModel).ToList();
+        if (chatPool.Count == 0) chatPool = cloudModels;
+
+        static int CloudScore(string? name)
+        {
+            var lower = (name ?? "").ToLowerInvariant();
+            if (lower.Contains("claude-opus") || lower.Contains("gemini-2.5-pro") || lower.Contains("gemini-3") || lower.Contains("gemini-4")) return 100;
+            if (lower.Contains("claude-sonnet") || lower.Contains("gpt-5") || lower.Contains("o3") || lower.Contains("gpt-4.1")) return 90;
+            if (lower.Contains("gpt-4o") && !lower.Contains("mini")) return 85;
+            if (lower.Contains("gemini-2.5-flash") || lower.Contains("o4-mini") || lower.Contains("deepseek-r1")) return 80;
+            if (lower.Contains("claude-haiku") || lower.Contains("gpt-4o-mini") || lower.Contains("gemini-2.0-flash")) return 70;
+            if (lower.Contains("pro") || lower.Contains("large") || lower.Contains("sonnet")) return 65;
+            if (lower.Contains("mini") || lower.Contains("nano") || lower.Contains("haiku")) return 40;
+            return 50;
+        }
+
+        return chatPool
+            .OrderByDescending(m => CloudScore(m.Name))
+            .ThenByDescending(m => EstimateModelSizeScore(m.Name))
+            .First();
     }
 
     private static bool IsChatCapableLocalModel(ModelDescriptor m)

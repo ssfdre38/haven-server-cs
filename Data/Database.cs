@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using AshServer.Auth;
 using AshServer.Models;
 
 namespace AshServer.Data;
@@ -10,17 +11,23 @@ namespace AshServer.Data;
 public class Database
 {
     private readonly string _connectionString;
+    private readonly SecretProtector _secrets;
     public string DbPath { get; }
 
-    public Database(string dbPath)
+    public Database(string dbPath, SecretProtector? secrets = null)
     {
         DbPath = dbPath;
+        string? keyDir = null;
         if (!string.IsNullOrWhiteSpace(dbPath) && !dbPath.Equals(":memory:", StringComparison.OrdinalIgnoreCase))
         {
             var fullDir = Path.GetDirectoryName(Path.GetFullPath(dbPath));
             if (!string.IsNullOrEmpty(fullDir))
+            {
                 Directory.CreateDirectory(fullDir);
+                keyDir = fullDir;
+            }
         }
+        _secrets = secrets ?? new SecretProtector(keyDir);
         _connectionString = $"Data Source={dbPath}";
     }
 
@@ -255,6 +262,38 @@ public class Database
         cmd.ExecuteNonQuery();
 
         SeedSystemRoles(conn);
+        MigratePlaintextBackendKeys(conn);
+    }
+
+    private void MigratePlaintextBackendKeys(SqliteConnection conn)
+    {
+        var toEncrypt = new List<(int Id, string Key)>();
+        using (var sel = conn.CreateCommand())
+        {
+            sel.CommandText = "SELECT id, api_key FROM ai_backends WHERE api_key IS NOT NULL AND api_key != ''";
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                var id = r.GetInt32(0);
+                var raw = r.GetString(1);
+                if (!SecretProtector.IsProtected(raw))
+                    toEncrypt.Add((id, raw));
+            }
+        }
+
+        foreach (var (id, raw) in toEncrypt)
+        {
+            try
+            {
+                var enc = _secrets.Protect(raw);
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE ai_backends SET api_key = $k WHERE id = $id";
+                upd.Parameters.AddWithValue("$k", enc!);
+                upd.Parameters.AddWithValue("$id", id);
+                upd.ExecuteNonQuery();
+            }
+            catch { }
+        }
     }
 
     private static void SeedSystemRoles(SqliteConnection conn)
@@ -640,7 +679,8 @@ public class Database
         cmd.Parameters.AddWithValue("$n", name);
         cmd.Parameters.AddWithValue("$t", type);
         cmd.Parameters.AddWithValue("$u", baseUrl);
-        cmd.Parameters.AddWithValue("$k", (object?)apiKey ?? DBNull.Value);
+        var protectedKey = string.IsNullOrEmpty(apiKey) ? apiKey : _secrets.Protect(apiKey);
+        cmd.Parameters.AddWithValue("$k", (object?)protectedKey ?? DBNull.Value);
         using var r = cmd.ExecuteReader();
         r.Read();
         return MapBackend(r);
@@ -654,7 +694,12 @@ public class Database
         if (name != null) { sets.Add("name = $n"); cmd.Parameters.AddWithValue("$n", name); }
         if (type != null) { sets.Add("type = $t"); cmd.Parameters.AddWithValue("$t", type); }
         if (baseUrl != null) { sets.Add("base_url = $u"); cmd.Parameters.AddWithValue("$u", baseUrl); }
-        if (apiKey != null) { sets.Add("api_key = $k"); cmd.Parameters.AddWithValue("$k", apiKey); }
+        if (apiKey != null)
+        {
+            var protectedKey = string.IsNullOrEmpty(apiKey) ? apiKey : _secrets.Protect(apiKey);
+            sets.Add("api_key = $k");
+            cmd.Parameters.AddWithValue("$k", protectedKey!);
+        }
         if (sets.Count == 0) return;
         cmd.CommandText = $"UPDATE ai_backends SET {string.Join(", ", sets)} WHERE id = $id";
         cmd.Parameters.AddWithValue("$id", id);
@@ -978,10 +1023,20 @@ public class Database
     private static Message MapMessage(SqliteDataReader r) => new(
         r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4));
 
-    private static AiBackend MapBackend(SqliteDataReader r) => new(
-        r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3),
-        r.IsDBNull(4) ? null : r.GetString(4),
-        r.GetInt32(5) == 1, r.GetString(6));
+    private AiBackend MapBackend(SqliteDataReader r)
+    {
+        string? rawKey = r.IsDBNull(4) ? null : r.GetString(4);
+        string? decodedKey = null;
+        if (!string.IsNullOrEmpty(rawKey))
+        {
+            if (!_secrets.TryUnprotect(rawKey, out decodedKey))
+                Console.Error.WriteLine($"[db] Warning: failed to decrypt API key for backend #{r.GetInt32(0)} ('{r.GetString(1)}'). Re-enter key in /admin.html or restore .haven_master.key.");
+        }
+        return new AiBackend(
+            r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3),
+            decodedKey,
+            r.GetInt32(5) == 1, r.GetString(6));
+    }
 
     // ── External Identities ────────────────────────────────────────────────
 

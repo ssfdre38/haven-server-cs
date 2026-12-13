@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AshServer.Auth;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace AshServer.AI;
@@ -103,6 +104,8 @@ public class GoogleOAuthService : IDisposable
 
     private CancellationTokenSource? _loopbackCts;
     private GoogleOAuthTokenState? _adcCachedToken;
+    private SecretProtector? _secrets;
+    private SecretProtector Secrets => _secrets ??= new SecretProtector(DataDir);
 
     [ActivatorUtilitiesConstructor]
     public GoogleOAuthService(IConfiguration config, IWebHostEnvironment env, ILogger<GoogleOAuthService> log)
@@ -212,7 +215,9 @@ public class GoogleOAuthService : IDisposable
 
         try
         {
-            return ParseClientSecretJson(File.ReadAllText(path));
+            var raw = File.ReadAllText(path);
+            var json = Secrets.Unprotect(raw) ?? "";
+            return ParseClientSecretJson(json);
         }
         catch (Exception ex)
         {
@@ -323,7 +328,7 @@ public class GoogleOAuthService : IDisposable
         if (!string.IsNullOrWhiteSpace(clientSecretJson))
         {
             var parsed = ParseClientSecretJson(clientSecretJson);
-            WriteProtectedFile(WritableClientSecretPath, clientSecretJson.Trim());
+            WriteProtectedFile(WritableClientSecretPath, Secrets.Protect(clientSecretJson.Trim())!);
             if (string.IsNullOrWhiteSpace(projectId) && !string.IsNullOrWhiteSpace(parsed.ProjectId))
                 projectId = parsed.ProjectId;
         }
@@ -343,7 +348,7 @@ public class GoogleOAuthService : IDisposable
                 }
             };
             var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
-            WriteProtectedFile(WritableClientSecretPath, json);
+            WriteProtectedFile(WritableClientSecretPath, Secrets.Protect(json)!);
         }
 
         var current = LoadStoredConfig();
@@ -504,7 +509,8 @@ public class GoogleOAuthService : IDisposable
         await _tokenLock.WaitAsync(ct);
         try
         {
-            WriteProtectedFile(TokenFilePath, JsonSerializer.Serialize(token, new JsonSerializerOptions { WriteIndented = true }));
+            var tokenJson = JsonSerializer.Serialize(token, new JsonSerializerOptions { WriteIndented = true });
+            WriteProtectedFile(TokenFilePath, Secrets.Protect(tokenJson)!);
         }
         finally
         {
@@ -647,7 +653,8 @@ public class GoogleOAuthService : IDisposable
 
                         var refreshed = await ExchangeTokenAsync(
                             client.TokenUri, form, ResolveEffectiveProjectId(projectOverride ?? saved.ProjectId), saved.RefreshToken, ct);
-                        WriteProtectedFile(TokenFilePath, JsonSerializer.Serialize(refreshed, new JsonSerializerOptions { WriteIndented = true }));
+                        var refreshedJson = JsonSerializer.Serialize(refreshed, new JsonSerializerOptions { WriteIndented = true });
+                        WriteProtectedFile(TokenFilePath, Secrets.Protect(refreshedJson)!);
                         return new GeminiAuthHeader(true, refreshed.AccessToken, ResolveEffectiveProjectId(projectOverride ?? refreshed.ProjectId));
                     }
                 }
@@ -728,7 +735,10 @@ public class GoogleOAuthService : IDisposable
         if (!File.Exists(TokenFilePath)) return null;
         try
         {
-            return JsonSerializer.Deserialize<GoogleOAuthTokenState>(File.ReadAllText(TokenFilePath));
+            var raw = File.ReadAllText(TokenFilePath);
+            var json = Secrets.Unprotect(raw);
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            return JsonSerializer.Deserialize<GoogleOAuthTokenState>(json);
         }
         catch (Exception ex)
         {
@@ -836,7 +846,7 @@ public class GoogleOAuthService : IDisposable
                     {
                         await CompleteAuthorizationAsync(code, state, cts.Token);
                         await WriteLoopbackHttpResponseAsync(stream, 200, "OK",
-                            BuildResultHtml(true, "Google OAuth connected cleanly to Ash Server. You can close this window."));
+                            BuildResultHtml(true, "Google OAuth connected cleanly to Haven Server CS. You can close this window."));
                         break;
                     }
                     catch (Exception ex)

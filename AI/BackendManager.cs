@@ -16,7 +16,8 @@ public record ModelDescriptor(
     string BackendName,
     string BackendType,
     List<string>? Efforts = null,
-    bool IsActive = false
+    bool IsActive = false,
+    bool IsCloud = false
 );
 
 // ── Backend interface ─────────────────────────────────────────────────────────
@@ -121,22 +122,43 @@ public class OpenAiCompatBackend : IAiBackend
     protected readonly string _baseUrl;
     protected readonly string _apiKey;
     protected volatile string? _activeModel;
+    protected readonly HttpClient _http;
     protected static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
-    public OpenAiCompatBackend(string baseUrl, string? apiKey)
+    public OpenAiCompatBackend(string baseUrl, string? apiKey, HttpClient? httpClient = null)
     {
         _baseUrl = baseUrl.TrimEnd('/');
         _apiKey = apiKey ?? "none";
+        _http = httpClient ?? Http;
     }
 
     public string? ActiveModel => _activeModel;
 
-    public virtual async Task<List<string>> ListModels()
+    protected virtual string BuildEndpointUrl(string v1RelativePath)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
+        // Avoid doubling /v1/v1/... when users paste https://api.openai.com/v1 or https://openrouter.ai/api/v1
+        if (_baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+            return $"{_baseUrl}{v1RelativePath}";
+        return $"{_baseUrl}/v1{v1RelativePath}";
+    }
+
+    protected virtual void ApplyAuthHeaders(HttpRequestMessage req)
+    {
         if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
-        var resp = await Http.SendAsync(req);
+
+        if (_baseUrl.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+        {
+            req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://haven.barrersoftware.com");
+            req.Headers.TryAddWithoutValidation("X-Title", "Haven AI Suite");
+        }
+    }
+
+    public virtual async Task<List<string>> ListModels()
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, BuildEndpointUrl("/models"));
+        ApplyAuthHeaders(req);
+        var resp = await _http.SendAsync(req);
         resp.EnsureSuccessStatusCode();
         using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
         if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
@@ -154,19 +176,37 @@ public class OpenAiCompatBackend : IAiBackend
         return list;
     }
 
-    private static string NormalizeImageDataUrl(string raw)
+    internal static (bool IsUrl, string MimeType, string DataOrUrl) ParseImageInput(string raw)
     {
         var trimmed = raw.Trim();
-        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
             trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            return trimmed;
+            return (true, "", trimmed);
 
-        var mime = trimmed.StartsWith("/9j/") ? "image/jpeg"
+        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            var comma = trimmed.IndexOf(',');
+            if (comma > 5)
+            {
+                var header = trimmed[5..comma];
+                var semi = header.IndexOf(';');
+                var mime = (semi > 0 ? header[..semi] : header).Trim();
+                if (string.IsNullOrEmpty(mime)) mime = "image/png";
+                return (false, mime, trimmed[(comma + 1)..].Trim());
+            }
+        }
+
+        var detectedMime = trimmed.StartsWith("/9j/") ? "image/jpeg"
             : trimmed.StartsWith("R0lGOD") ? "image/gif"
             : trimmed.StartsWith("UklGR") ? "image/webp"
             : "image/png";
-        return $"data:{mime};base64,{trimmed}";
+        return (false, detectedMime, trimmed);
+    }
+
+    private static string NormalizeImageDataUrl(string raw)
+    {
+        var parsed = ParseImageInput(raw);
+        return parsed.IsUrl ? parsed.DataOrUrl : $"data:{parsed.MimeType};base64,{parsed.DataOrUrl}";
     }
 
     private static List<object> BuildOpenAiMessages(List<ChatMessage> messages)
@@ -205,14 +245,13 @@ public class OpenAiCompatBackend : IAiBackend
             stream = true
         });
 
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/chat/completions")
+        using var req = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUrl("/chat/completions"))
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
-        if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        ApplyAuthHeaders(req);
 
-        var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (resp.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable &&
             !string.IsNullOrWhiteSpace(model) &&
             !model.Equals("default", StringComparison.OrdinalIgnoreCase))
@@ -222,25 +261,23 @@ public class OpenAiCompatBackend : IAiBackend
             try
             {
                 var loadPayload = JsonSerializer.Serialize(new { model });
-                using var loadReq = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/models/load")
+                using var loadReq = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUrl("/models/load"))
                 {
                     Content = new StringContent(loadPayload, Encoding.UTF8, "application/json")
                 };
-                if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
-                    loadReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
-                using var loadResp = await Http.SendAsync(loadReq, ct);
+                ApplyAuthHeaders(loadReq);
+                using var loadResp = await _http.SendAsync(loadReq, ct);
                 if (loadResp.IsSuccessStatusCode)
                     _activeModel = model;
             }
             catch { }
 
-            using var retryReq = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/chat/completions")
+            using var retryReq = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUrl("/chat/completions"))
             {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
-            if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
-                retryReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
-            resp = await Http.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, ct);
+            ApplyAuthHeaders(retryReq);
+            resp = await _http.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, ct);
         }
 
         using (resp)
@@ -292,18 +329,71 @@ public class OpenAiCompatBackend : IAiBackend
             stream = false
         });
 
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/chat/completions")
+        using var req = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUrl("/chat/completions"))
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
-        if (_apiKey != "none") req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        ApplyAuthHeaders(req);
 
-        var resp = await Http.SendAsync(req, ct);
+        var resp = await _http.SendAsync(req, ct);
         resp.EnsureSuccessStatusCode();
 
         var jsonStr = await resp.Content.ReadAsStringAsync(ct);
         using var doc = JsonDocument.Parse(jsonStr);
         return doc.RootElement.GetProperty("choices")[0].GetProperty("message").Clone();
+    }
+}
+
+// ── Azure OpenAI / Azure AI Foundry backend ───────────────────────────────────
+
+public class AzureOpenAiBackend : OpenAiCompatBackend
+{
+    private const string DefaultApiVersion = "2024-10-21";
+
+    public AzureOpenAiBackend(string baseUrl, string? apiKey, HttpClient? httpClient = null)
+        : base(baseUrl, apiKey, httpClient) { }
+
+    protected override void ApplyAuthHeaders(HttpRequestMessage req)
+    {
+        if (_apiKey != "none" && !string.IsNullOrWhiteSpace(_apiKey))
+            req.Headers.TryAddWithoutValidation("api-key", _apiKey);
+    }
+
+    protected override string BuildEndpointUrl(string v1RelativePath)
+    {
+        // Classic Azure deployment URL: https://{resource}.openai.azure.com/openai/deployments/{deployment}?api-version=...
+        var qIdx = _baseUrl.IndexOf('?');
+        var basePart = (qIdx >= 0 ? _baseUrl[..qIdx] : _baseUrl).TrimEnd('/');
+        var queryPart = qIdx >= 0 ? _baseUrl[qIdx..] : "";
+
+        if (basePart.Contains("/openai/deployments/", StringComparison.OrdinalIgnoreCase))
+        {
+            var effectiveQuery = string.IsNullOrEmpty(queryPart) ? $"?api-version={DefaultApiVersion}" : queryPart;
+            return $"{basePart}{v1RelativePath}{effectiveQuery}";
+        }
+
+        // Modern Azure AI Foundry OpenAI v1 endpoint: https://{resource}.openai.azure.com/openai/v1
+        if (basePart.EndsWith("/openai/v1", StringComparison.OrdinalIgnoreCase) ||
+            basePart.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+            return $"{basePart}{v1RelativePath}{queryPart}";
+
+        return $"{basePart}/openai/v1{v1RelativePath}{queryPart}";
+    }
+
+    public override async Task<List<string>> ListModels()
+    {
+        var qIdx = _baseUrl.IndexOf('?');
+        var basePart = (qIdx >= 0 ? _baseUrl[..qIdx] : _baseUrl).TrimEnd('/');
+        const string marker = "/openai/deployments/";
+        var depIdx = basePart.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (depIdx >= 0)
+        {
+            var depName = basePart[(depIdx + marker.Length)..].Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(depName))
+                return [depName];
+        }
+
+        return await base.ListModels();
     }
 }
 
@@ -420,13 +510,94 @@ public class AnthropicBackend : IAiBackend
 {
     private readonly string _baseUrl;
     private readonly string _apiKey;
+    private readonly HttpClient _http;
     private const string AnthropicVersion = "2023-06-01";
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMinutes(5) };
 
-    public AnthropicBackend(string baseUrl, string? apiKey)
+    public AnthropicBackend(string baseUrl, string? apiKey, HttpClient? httpClient = null)
     {
         _baseUrl = baseUrl.TrimEnd('/');
-        _apiKey = apiKey ?? throw new ArgumentException("Anthropic backend requires an API key");
+        _apiKey = !string.IsNullOrWhiteSpace(apiKey)
+            ? apiKey.Trim()
+            : throw new ArgumentException("Anthropic backend requires an API key");
+        _http = httpClient ?? SharedHttp;
+    }
+
+    private static async Task EnsureSuccessAsync(HttpResponseMessage resp, CancellationToken ct)
+    {
+        if (resp.IsSuccessStatusCode) return;
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        var detail = body;
+        try
+        {
+            using var errDoc = JsonDocument.Parse(body);
+            if (errDoc.RootElement.TryGetProperty("error", out var err) &&
+                err.TryGetProperty("message", out var msg))
+            {
+                detail = msg.GetString() ?? body;
+            }
+        }
+        catch { }
+        if (detail.Length > 400) detail = detail[..400];
+        throw new HttpRequestException($"Anthropic API error {(int)resp.StatusCode}: {detail}", null, resp.StatusCode);
+    }
+
+    public static List<object> BuildAnthropicMessages(List<ChatMessage> messages)
+    {
+        // Anthropic requires strictly alternating user/assistant roles and non-empty content blocks
+        var normalized = new List<(string Role, List<object> Blocks)>();
+
+        foreach (var m in messages.Where(m => !string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase)))
+        {
+            var role = string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
+            var text = m.Content ?? "";
+            if (string.Equals(m.Role, "tool", StringComparison.OrdinalIgnoreCase))
+                text = $"[Tool Result: {text}]";
+            else if (role == "assistant" && string.IsNullOrWhiteSpace(text))
+                text = "[Executing tool calls...]";
+
+            var blocks = new List<object>();
+            if (m.Images is { Count: > 0 })
+            {
+                foreach (var img in m.Images)
+                {
+                    if (string.IsNullOrWhiteSpace(img)) continue;
+                    var parsed = OpenAiCompatBackend.ParseImageInput(img);
+                    if (parsed.IsUrl)
+                    {
+                        blocks.Add(new
+                        {
+                            type = "image",
+                            source = new { type = "url", url = parsed.DataOrUrl }
+                        });
+                    }
+                    else
+                    {
+                        blocks.Add(new
+                        {
+                            type = "image",
+                            source = new { type = "base64", media_type = parsed.MimeType, data = parsed.DataOrUrl }
+                        });
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(text))
+                blocks.Add(new { type = "text", text });
+
+            if (blocks.Count == 0) continue;
+
+            if (normalized.Count > 0 && normalized[^1].Role == role)
+            {
+                normalized[^1].Blocks.AddRange(blocks);
+            }
+            else
+            {
+                normalized.Add((role, blocks));
+            }
+        }
+
+        return normalized.Select(item => (object)new { role = item.Role, content = item.Blocks }).ToList();
     }
 
     public async Task<List<string>> ListModels()
@@ -434,9 +605,9 @@ public class AnthropicBackend : IAiBackend
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models");
         req.Headers.Add("x-api-key", _apiKey);
         req.Headers.Add("anthropic-version", AnthropicVersion);
-        var resp = await Http.SendAsync(req);
-        resp.EnsureSuccessStatusCode();
-        var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        using var resp = await _http.SendAsync(req);
+        await EnsureSuccessAsync(resp, CancellationToken.None);
+        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
         return doc.RootElement.GetProperty("data")
             .EnumerateArray()
             .Select(m => m.GetProperty("id").GetString()!)
@@ -447,11 +618,8 @@ public class AnthropicBackend : IAiBackend
         string model, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var systemMsg  = messages.FirstOrDefault(m => m.Role == "system");
-        var chatMsgs   = messages
-            .Where(m => m.Role != "system")
-            .Select(m => new { role = m.Role, content = m.Content })
-            .ToList();
+        var systemMsg = messages.FirstOrDefault(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase));
+        var chatMsgs = BuildAnthropicMessages(messages);
 
         var payload = new Dictionary<string, object>
         {
@@ -460,7 +628,8 @@ public class AnthropicBackend : IAiBackend
             ["stream"]     = true,
             ["messages"]   = chatMsgs
         };
-        if (systemMsg != null) payload["system"] = systemMsg.Content;
+        if (systemMsg != null && !string.IsNullOrWhiteSpace(systemMsg.Content))
+            payload["system"] = systemMsg.Content;
 
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/messages")
         {
@@ -469,8 +638,8 @@ public class AnthropicBackend : IAiBackend
         req.Headers.Add("x-api-key", _apiKey);
         req.Headers.Add("anthropic-version", AnthropicVersion);
 
-        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        await EnsureSuccessAsync(resp, ct);
 
         using var stream = await resp.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
@@ -499,8 +668,101 @@ public class AnthropicBackend : IAiBackend
         }
     }
 
-    public Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
-        => throw new NotSupportedException("Tool calling not yet implemented for Anthropic backend");
+    public virtual async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
+    {
+        var systemMsg = messages.FirstOrDefault(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase));
+        var chatMsgs = BuildAnthropicMessages(messages);
+
+        var anthropicTools = new List<object>();
+        if (tools.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var tool in tools.EnumerateArray())
+            {
+                if (!tool.TryGetProperty("function", out var func)) continue;
+                var name = func.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                var desc = func.TryGetProperty("description", out var dEl) ? dEl.GetString() ?? "" : "";
+                object inputSchema = func.TryGetProperty("parameters", out var pEl) && pEl.ValueKind == JsonValueKind.Object
+                    ? pEl
+                    : new { type = "object", properties = new Dictionary<string, object>() };
+
+                anthropicTools.Add(new
+                {
+                    name,
+                    description = desc,
+                    input_schema = inputSchema
+                });
+            }
+        }
+
+        var payload = new Dictionary<string, object>
+        {
+            ["model"]      = model,
+            ["max_tokens"] = 8096,
+            ["messages"]   = chatMsgs
+        };
+        if (systemMsg != null && !string.IsNullOrWhiteSpace(systemMsg.Content))
+            payload["system"] = systemMsg.Content;
+        if (anthropicTools.Count > 0)
+            payload["tools"] = anthropicTools;
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/messages")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+        };
+        req.Headers.Add("x-api-key", _apiKey);
+        req.Headers.Add("anthropic-version", AnthropicVersion);
+
+        using var resp = await _http.SendAsync(req, ct);
+        await EnsureSuccessAsync(resp, ct);
+
+        var jsonStr = await resp.Content.ReadAsStringAsync(ct);
+        using var doc = JsonDocument.Parse(jsonStr);
+        var root = doc.RootElement;
+
+        var contentText = new StringBuilder();
+        var toolCalls = new List<object>();
+
+        if (root.TryGetProperty("content", out var contentArr) && contentArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var block in contentArr.EnumerateArray())
+            {
+                var blockType = block.TryGetProperty("type", out var bt) ? bt.GetString() : null;
+                if (blockType == "text" && block.TryGetProperty("text", out var txtEl))
+                {
+                    contentText.Append(txtEl.GetString());
+                }
+                else if (blockType == "tool_use")
+                {
+                    var callId = block.TryGetProperty("id", out var idEl) && !string.IsNullOrWhiteSpace(idEl.GetString())
+                        ? idEl.GetString()!
+                        : $"call_{Guid.NewGuid().ToString("N")[..8]}";
+                    var name = block.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "unknown" : "unknown";
+                    var inputJson = block.TryGetProperty("input", out var inEl) ? inEl.GetRawText() : "{}";
+                    toolCalls.Add(new
+                    {
+                        id = callId,
+                        type = "function",
+                        function = new
+                        {
+                            name,
+                            arguments = inputJson
+                        }
+                    });
+                }
+            }
+        }
+
+        var resultObj = new Dictionary<string, object>
+        {
+            ["role"] = "assistant",
+            ["content"] = contentText.ToString()
+        };
+        if (toolCalls.Count > 0)
+            resultObj["tool_calls"] = toolCalls;
+
+        return JsonDocument.Parse(JsonSerializer.Serialize(resultObj)).RootElement.Clone();
+    }
 }
 
 // ── Google Gemini backend ─────────────────────────────────────────────────────
@@ -591,6 +853,33 @@ public class GeminiBackend : IAiBackend
             .ToList();
     }
 
+    public static List<object> BuildGeminiParts(string? text, List<string>? images)
+    {
+        var parts = new List<object>();
+        if (images is { Count: > 0 })
+        {
+            foreach (var img in images)
+            {
+                if (string.IsNullOrWhiteSpace(img)) continue;
+                var parsed = OpenAiCompatBackend.ParseImageInput(img);
+                if (!parsed.IsUrl && !string.IsNullOrWhiteSpace(parsed.DataOrUrl))
+                {
+                    parts.Add(new
+                    {
+                        inlineData = new
+                        {
+                            mimeType = parsed.MimeType,
+                            data = parsed.DataOrUrl
+                        }
+                    });
+                }
+            }
+        }
+        if (!string.IsNullOrEmpty(text) || parts.Count == 0)
+            parts.Add(new { text = text ?? "" });
+        return parts;
+    }
+
     public virtual async IAsyncEnumerable<string> StreamChat(
         string model, List<ChatMessage> messages,
         [EnumeratorCancellation] CancellationToken ct = default)
@@ -601,7 +890,7 @@ public class GeminiBackend : IAiBackend
             .Select(m => new
             {
                 role  = m.Role == "assistant" ? "model" : "user",
-                parts = new[] { new { text = m.Content } }
+                parts = BuildGeminiParts(m.Content, m.Images)
             })
             .ToList();
 
@@ -670,7 +959,7 @@ public class GeminiBackend : IAiBackend
             contents.Add(new
             {
                 role,
-                parts = new[] { new { text } }
+                parts = BuildGeminiParts(text, m.Images)
             });
         }
 
@@ -852,11 +1141,63 @@ public class BackendManager
     internal static IAiBackend MakeBackend(AiBackend row, GoogleOAuthService? oauth = null) => row.Type switch
     {
         "haven_cpp" or "haven"         => new HavenCppBackend(row.BaseUrl, row.ApiKey),
+        "azure" or "azure_openai"      => new AzureOpenAiBackend(row.BaseUrl, row.ApiKey),
         "openai" or "openai_compat"    => new OpenAiCompatBackend(row.BaseUrl, row.ApiKey),
         "anthropic"                    => new AnthropicBackend(row.BaseUrl, row.ApiKey),
         "gemini" or "gemini_oauth"     => new GeminiBackend(row.BaseUrl, row.ApiKey, row.Type, oauth),
         _                              => new OllamaBackend(row.BaseUrl)
     };
+
+    /// <summary>
+    /// Classifies whether a configured backend points to a remote commercial cloud API
+    /// (OpenAI, Anthropic, Gemini, Azure, OpenRouter, Groq, etc.) vs local / LAN / Mesh VPN self-hosted hardware.
+    /// Used by SmartAutoRouter so paid cloud APIs are never mistaken for local-first engines.
+    /// </summary>
+    public static bool IsCloudBackend(string? backendType, string? baseUrl)
+    {
+        var t = (backendType ?? "").Trim().ToLowerInvariant();
+        if (t is "openai" or "anthropic" or "gemini" or "gemini_oauth" or "azure" or "azure_openai")
+            return true;
+        if (t is "haven_cpp" or "haven" or "ollama" or "grid_worker" or "haven_auto")
+            return false;
+
+        if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out var uri))
+            return false;
+
+        var host = uri.Host.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(host)) return false;
+
+        if (host is "localhost" or "127.0.0.1" or "::1" or "0.0.0.0" ||
+            host.EndsWith(".local", StringComparison.Ordinal) ||
+            host.EndsWith(".lan", StringComparison.Ordinal) ||
+            host.EndsWith(".home", StringComparison.Ordinal) ||
+            host.EndsWith(".internal", StringComparison.Ordinal) ||
+            host.EndsWith(".ts.net", StringComparison.Ordinal) ||
+            host.EndsWith(".netbird.cloud", StringComparison.Ordinal) ||
+            !host.Contains('.'))
+            return false;
+
+        if (System.Net.IPAddress.TryParse(host, out var ip))
+        {
+            if (System.Net.IPAddress.IsLoopback(ip)) return false;
+            var b = ip.GetAddressBytes();
+            if (b.Length == 4)
+            {
+                if (b[0] == 10) return false;                                     // RFC1918 10.0.0.0/8
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;        // RFC1918 172.16.0.0/12
+                if (b[0] == 192 && b[1] == 168) return false;                     // RFC1918 192.168.0.0/16
+                if (b[0] == 169 && b[1] == 254) return false;                     // Link-local
+                if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;       // CGNAT / Tailscale / NetBird Mesh
+            }
+            else if (b.Length == 16)
+            {
+                if ((b[0] & 0xFE) == 0xFC) return false;                          // IPv6 ULA fc00::/7
+                if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return false;          // IPv6 link-local fe80::/10
+            }
+        }
+
+        return true;
+    }
 
     private static readonly System.Text.RegularExpressions.Regex SplitShardRegex = new(
         @"-(\d{5})-of-(\d{5})(?:\.gguf)?$",
@@ -867,22 +1208,38 @@ public class BackendManager
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
     /// <summary>
-    /// Filters out auxiliary GGUF weights that are not standalone chat models:
+    /// Filters out auxiliary GGUF weights and non-chat cloud utility models:
     /// standalone multimodal vision projectors (mmproj-*, *-mmproj-bf16/f16 without baked LLM quants),
-    /// importance matrices (*imatrix*), and trailing multi-part split shards (*-00002-of-00002, etc.).
+    /// importance matrices (*imatrix*), trailing multi-part split shards (*-00002-of-00002),
+    /// and non-chat cloud endpoints (whisper, tts, dall-e, gpt-image, text-embedding, moderation, sora).
     /// Preserves fused LLM+SigLIP chat models such as gemma4.5-e4b-iq4xs-mmproj.
     /// </summary>
     public static bool IsNonChatHelperModel(string? modelName)
     {
         if (string.IsNullOrWhiteSpace(modelName)) return true;
         var s = modelName.Trim();
-        if (s.Contains("imatrix", StringComparison.OrdinalIgnoreCase))
+        var lower = s.ToLowerInvariant();
+        if (lower.Contains("imatrix", StringComparison.Ordinal))
             return true;
 
-        if (s.Contains("mmproj", StringComparison.OrdinalIgnoreCase))
+        if (lower.StartsWith("whisper-", StringComparison.Ordinal) ||
+            lower.StartsWith("tts-", StringComparison.Ordinal) ||
+            lower.StartsWith("dall-e", StringComparison.Ordinal) ||
+            lower.StartsWith("gpt-image", StringComparison.Ordinal) ||
+            lower.StartsWith("text-embedding", StringComparison.Ordinal) ||
+            lower.StartsWith("omni-moderation", StringComparison.Ordinal) ||
+            lower.StartsWith("text-moderation", StringComparison.Ordinal) ||
+            lower.StartsWith("babbage-", StringComparison.Ordinal) ||
+            lower.StartsWith("davinci-", StringComparison.Ordinal) ||
+            lower.StartsWith("sora-", StringComparison.Ordinal) ||
+            lower.Contains("-transcribe", StringComparison.Ordinal) ||
+            lower.Contains("-tts", StringComparison.Ordinal))
+            return true;
+
+        if (lower.Contains("mmproj", StringComparison.Ordinal))
         {
             // Keep fused LLM+Vision GGUFs (e.g. gemma4.5-e4b-iq4xs-mmproj, gemma4-26b-iq4xs-mmproj)
-            if (s.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase) || !FusedMultimodalLlmRegex.IsMatch(s))
+            if (lower.StartsWith("mmproj", StringComparison.Ordinal) || !FusedMultimodalLlmRegex.IsMatch(s))
                 return true;
         }
 
@@ -924,6 +1281,7 @@ public class BackendManager
                     }
                     var names = await listTask;
                     var activeModel = instance is OpenAiCompatBackend oai ? oai.ActiveModel : null;
+                    var isCloud = IsCloudBackend(row.Type, row.BaseUrl);
                     return names
                         .Where(n => !IsNonChatHelperModel(n))
                         .Select(n => new ModelDescriptor(
@@ -932,7 +1290,8 @@ public class BackendManager
                             row.Id,
                             row.Name,
                             row.Type,
-                            IsActive: !string.IsNullOrEmpty(activeModel) && string.Equals(activeModel, n, StringComparison.OrdinalIgnoreCase))).ToList();
+                            IsActive: !string.IsNullOrEmpty(activeModel) && string.Equals(activeModel, n, StringComparison.OrdinalIgnoreCase),
+                            IsCloud: isCloud)).ToList();
                 }
                 catch (Exception ex)
                 {
@@ -945,7 +1304,8 @@ public class BackendManager
             results.AddRange(perBackend.SelectMany(x => x));
         }
 
-        int localCount = results.Count;
+        int localCount = results.Count(m => !m.IsCloud);
+        int cloudCount = results.Count(m => m.IsCloud);
 
         bool agyAvailable = false;
         // Wake AGY on demand when UI/clients request models, and append grouped base models when signed in
@@ -993,7 +1353,7 @@ public class BackendManager
 
         // Prepend virtual Smart Auto-Router ("auto") only when multiple tiers or models exist to route across
         bool autoEnabled = _config?.GetValue("AutoRouter:Enabled", true) ?? true;
-        var (exposeAuto, autoLabel) = SmartAutoRouter.DescribeAutoMode(localCount, gridCount, agyAvailable, autoEnabled);
+        var (exposeAuto, autoLabel) = SmartAutoRouter.DescribeAutoMode(localCount, gridCount, agyAvailable, autoEnabled, cloudCount);
         if (exposeAuto)
         {
             results.Insert(0, new ModelDescriptor(

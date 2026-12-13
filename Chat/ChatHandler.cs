@@ -325,6 +325,7 @@ public class ChatHandler
                             bool useFirstTokenDeadline = activeAutoRoute != null
                                 && !activeAutoRoute.IsAgy
                                 && !activeAutoRoute.IsGrid
+                                && !activeAutoRoute.IsCloud
                                 && !attemptedFailover
                                 && !string.Equals(activeAutoRoute.Reason, "explicit_local_prefix", StringComparison.OrdinalIgnoreCase);
 

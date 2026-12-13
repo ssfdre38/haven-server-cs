@@ -110,7 +110,11 @@ public static class AgyPolicyBuilder
         "ash_server.db",
         "ash_server.db-wal",
         "ash_server.db-shm",
+        ".haven_master.key",
         "google_oauth.json",
+        "google_oauth_tokens.json",
+        "google_oauth_config.json",
+        "google_client_secret.json",
         "client_secret.json"
     ];
 

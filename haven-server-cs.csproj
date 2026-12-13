@@ -31,9 +31,9 @@
   <!-- Exclude plugin-sdk, tests, installer/build artifacts, and local runtime secrets/uploads from compilation & publish -->
   <ItemGroup>
     <Compile Remove="plugin-sdk/**;tests/**;build/**;installer/**" />
-    <Content Remove="plugin-sdk/**;tests/**;build/**;installer/**;scripts/whatsapp-bridge/node_modules/**;scripts/whatsapp-bridge/auth_state/**;wwwroot/uploads/**;config.json;appsettings.json;appsettings.Development.json;*client_secret*.json;google_oauth*.json" />
+    <Content Remove="plugin-sdk/**;tests/**;build/**;installer/**;scripts/whatsapp-bridge/node_modules/**;scripts/whatsapp-bridge/auth_state/**;wwwroot/uploads/**;config.json;appsettings.json;appsettings.Development.json;*client_secret*.json;google_oauth*.json;.haven_master.key" />
     <EmbeddedResource Remove="plugin-sdk/**;tests/**;build/**;installer/**" />
-    <None Remove="plugin-sdk/**;tests/**;build/**;installer/**;scripts/whatsapp-bridge/node_modules/**;scripts/whatsapp-bridge/auth_state/**;wwwroot/uploads/**;config.json;appsettings.json;appsettings.Development.json;*client_secret*.json;google_oauth*.json" />
+    <None Remove="plugin-sdk/**;tests/**;build/**;installer/**;scripts/whatsapp-bridge/node_modules/**;scripts/whatsapp-bridge/auth_state/**;wwwroot/uploads/**;config.json;appsettings.json;appsettings.Development.json;*client_secret*.json;google_oauth*.json;.haven_master.key" />
   </ItemGroup>
 
   <!-- Copy personality starter files to personality/ in the publish output -->

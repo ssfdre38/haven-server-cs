@@ -705,4 +705,234 @@ public sealed class AgyAndRoutingTests
         Assert.False(largeThreadLocked.IsGrid);
         Assert.Equal("explicit_local_prefix", largeThreadLocked.Reason);
     }
+
+    [Fact]
+    public async Task SecretProtector_EncryptsAtRestAndDatabaseAutoMigratesPlaintextKeys()
+    {
+        var tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "haven_secret_test_" + Guid.NewGuid().ToString("N")[..8]);
+        System.IO.Directory.CreateDirectory(tmpDir);
+        var dbPath = System.IO.Path.Combine(tmpDir, "test.db");
+
+        try
+        {
+            var protector = new AshServer.Auth.SecretProtector(tmpDir);
+            var ct1 = protector.Protect("sk-ant-secret-12345");
+            var ct2 = protector.Protect("sk-ant-secret-12345");
+            Assert.NotNull(ct1);
+            Assert.StartsWith(AshServer.Auth.SecretProtector.CipherPrefix, ct1);
+            Assert.NotEqual(ct1, ct2); // fresh random nonce each time
+            Assert.Equal("sk-ant-secret-12345", protector.Unprotect(ct1));
+            Assert.Equal("legacy-plain-key", protector.Unprotect("legacy-plain-key"));
+            Assert.True(System.IO.File.Exists(protector.MasterKeyPath));
+
+            // Tampered ciphertext must fail authentication
+            var tampered = ct1![..^4] + "AAAA";
+            Assert.False(protector.TryUnprotect(tampered, out _));
+
+            // Database encrypts API keys on CreateBackend and decrypts transparently on read
+            var db = new AshServer.Data.Database(dbPath);
+            db.Initialize();
+            var created = await db.CreateBackend("Anthropic", "anthropic", "https://api.anthropic.com", "sk-ant-live-key");
+            Assert.Equal("sk-ant-live-key", created.ApiKey);
+
+            // Inspect raw SQLite column directly — must be ciphertext, never plaintext
+            using (var conn = db.Open())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT api_key FROM ai_backends WHERE id = $id";
+                cmd.Parameters.AddWithValue("$id", created.Id);
+                var rawStored = (string)cmd.ExecuteScalar()!;
+                Assert.StartsWith(AshServer.Auth.SecretProtector.CipherPrefix, rawStored);
+                Assert.DoesNotContain("sk-ant-live-key", rawStored);
+
+                // Inject a simulated legacy plaintext row and verify Initialize() auto-migrates it
+                using var ins = conn.CreateCommand();
+                ins.CommandText = "INSERT INTO ai_backends (name, type, base_url, api_key) VALUES ('LegacyOAI', 'openai', 'https://api.openai.com', 'sk-legacy-plaintext')";
+                ins.ExecuteNonQuery();
+            }
+
+            db.Initialize();
+
+            using (var conn = db.Open())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT api_key FROM ai_backends WHERE name = 'LegacyOAI'";
+                var migratedRaw = (string)cmd.ExecuteScalar()!;
+                Assert.StartsWith(AshServer.Auth.SecretProtector.CipherPrefix, migratedRaw);
+            }
+
+            var all = await db.GetAllBackends();
+            Assert.Equal("sk-legacy-plaintext", all.Single(b => b.Name == "LegacyOAI").ApiKey);
+
+            // AgyPolicyBuilder protects master key & OAuth files
+            var policyJson = AgyPolicyBuilder.BuildPolicySettingsJson("ask", protectHavenFiles: true, null, null, null, [tmpDir]);
+            Assert.Contains(".haven_master.key", policyJson);
+            Assert.Contains("google_oauth_tokens.json", policyJson);
+            Assert.Contains("google_client_secret.json", policyJson);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try { System.IO.Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void BackendManager_IsCloudBackendAndNonChatCloudFiltering_ClassifyAccurately()
+    {
+        // Local / LAN / Mesh VPN backends -> NOT cloud
+        Assert.False(BackendManager.IsCloudBackend("haven_cpp", "http://127.0.0.1:11436"));
+        Assert.False(BackendManager.IsCloudBackend("ollama", "http://localhost:11434"));
+        Assert.False(BackendManager.IsCloudBackend("openai_compat", "http://192.168.1.42:8080"));
+        Assert.False(BackendManager.IsCloudBackend("openai_compat", "http://100.88.24.10:11436")); // NetBird/Tailscale CGNAT
+        Assert.False(BackendManager.IsCloudBackend("openai_compat", "http://gpu-rig.local:8000"));
+
+        // Commercial cloud APIs -> cloud
+        Assert.True(BackendManager.IsCloudBackend("openai", "https://api.openai.com"));
+        Assert.True(BackendManager.IsCloudBackend("anthropic", "https://api.anthropic.com"));
+        Assert.True(BackendManager.IsCloudBackend("gemini", "https://generativelanguage.googleapis.com"));
+        Assert.True(BackendManager.IsCloudBackend("gemini_oauth", "https://generativelanguage.googleapis.com"));
+        Assert.True(BackendManager.IsCloudBackend("azure", "https://my-res.openai.azure.com/openai/v1"));
+        Assert.True(BackendManager.IsCloudBackend("openai_compat", "https://openrouter.ai/api"));
+        Assert.True(BackendManager.IsCloudBackend("openai_compat", "https://api.groq.com/openai"));
+
+        // Non-chat OpenAI utility models filtered; chat models preserved
+        Assert.True(BackendManager.IsNonChatHelperModel("whisper-1"));
+        Assert.True(BackendManager.IsNonChatHelperModel("tts-1-hd"));
+        Assert.True(BackendManager.IsNonChatHelperModel("dall-e-3"));
+        Assert.True(BackendManager.IsNonChatHelperModel("gpt-image-1"));
+        Assert.True(BackendManager.IsNonChatHelperModel("text-embedding-3-large"));
+        Assert.True(BackendManager.IsNonChatHelperModel("omni-moderation-latest"));
+        Assert.False(BackendManager.IsNonChatHelperModel("gpt-4o"));
+        Assert.False(BackendManager.IsNonChatHelperModel("claude-sonnet-4-6"));
+        Assert.False(BackendManager.IsNonChatHelperModel("gemini-2.5-pro"));
+    }
+
+    [Fact]
+    public void SmartAutoRouter_SeparatesCloudApisFromLocalModelsAndRespectsLocalLock()
+    {
+        var mixedInput = new List<ModelDescriptor>
+        {
+            new("4:gemma4.5-e4b-iq4xs-mmproj", "gemma4.5-e4b-iq4xs-mmproj", 4, "Haven C++ Local", "haven_cpp", IsActive: true, IsCloud: false),
+            new("9:gpt-4o", "gpt-4o", 9, "OpenAI", "openai", IsActive: false, IsCloud: true),
+            new("10:claude-sonnet-4-6", "claude-sonnet-4-6", 10, "Anthropic", "anthropic", IsActive: false, IsCloud: true)
+        };
+        var grid = ("grid:rig-1/ava-26b", "Compute Grid (RTX-Node · ava-26b)");
+
+        // DescribeAutoMode advertises Local-First + Cloud API honestly
+        var (expose, label) = SmartAutoRouter.DescribeAutoMode(1, 0, agyAvailable: false, enabled: true, cloudModelCount: 2);
+        Assert.True(expose);
+        Assert.Equal("🧭 Haven Auto (Local-First + Cloud API)", label);
+
+        // 1. Casual chat NEVER burns paid Cloud API credits when a local model exists
+        var casual = SmartAutoRouter.RouteWithCandidates(
+            "Hey, how is your day going?", mixedInput, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.False(casual.IsCloud);
+        Assert.Equal("4:gemma4.5-e4b-iq4xs-mmproj", casual.TargetModelId);
+        Assert.Equal("local_first_default", casual.Reason);
+
+        // 2. Complex prompt escalates to Cloud API when no AGY and no Grid exist
+        var complexCloud = SmartAutoRouter.RouteWithCandidates(
+            "Write a Python script to benchmark SQLite WAL mode", mixedInput, null, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.True(complexCloud.IsCloud);
+        Assert.Equal("10:claude-sonnet-4-6", complexCloud.TargetModelId);
+        Assert.Equal("complex_prompt_cloud_escalation", complexCloud.Reason);
+
+        // 3. Private Compute Grid GPU still takes priority over paid Cloud APIs
+        var complexGrid = SmartAutoRouter.RouteWithCandidates(
+            "Write a Python script to benchmark SQLite WAL mode", mixedInput, grid, null, agyPermitted: false, agyQuotaHealthy: false, configuredDefault: null);
+        Assert.True(complexGrid.IsGrid);
+        Assert.False(complexGrid.IsCloud);
+
+        // 4. Local failover reaches Cloud API when no Grid/AGY, EXCEPT when /local-locked
+        var normalLocal = new AutoRouteDecision("4:gemma4.5-e4b-iq4xs-mmproj", null, "Local", "local_first_default", "hi", false);
+        var failoverCloud = SmartAutoRouter.ResolveFailoverWithCandidates(normalLocal, mixedInput, null, null, agyPermitted: false, configuredDefault: null);
+        Assert.NotNull(failoverCloud);
+        Assert.True(failoverCloud!.IsCloud);
+        Assert.Equal("local_failover_cloud", failoverCloud.Reason);
+
+        var lockedLocal = normalLocal with { Reason = "explicit_local_prefix" };
+        Assert.Null(SmartAutoRouter.ResolveFailoverWithCandidates(lockedLocal, mixedInput, null, null, agyPermitted: false, configuredDefault: null));
+    }
+
+    private sealed class CapturingHttpHandler : System.Net.Http.HttpMessageHandler
+    {
+        public System.Net.Http.HttpRequestMessage? LastRequest { get; private set; }
+        public string? LastBody { get; private set; }
+        private readonly Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> _responder;
+
+        public CapturingHttpHandler(Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> responder)
+            => _responder = responder;
+
+        protected override async System.Threading.Tasks.Task<System.Net.Http.HttpResponseMessage> SendAsync(
+            System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken cancellationToken)
+        {
+            LastRequest = request;
+            LastBody = request.Content != null ? await request.Content.ReadAsStringAsync(cancellationToken) : null;
+            return _responder(request);
+        }
+    }
+
+    [Fact]
+    public async Task CloudBackends_AnthropicToolsVision_GeminiVision_And_AzureAuth_WorkCleanly()
+    {
+        const string png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+        // 1. Anthropic ChatWithTools + Vision + alternating role coalescing
+        var anthHandler = new CapturingHttpHandler(_ => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent(
+                """{"content":[{"type":"text","text":"Checking time."},{"type":"tool_use","id":"toolu_123","name":"get_time","input":{"tz":"UTC"}}]}""",
+                System.Text.Encoding.UTF8, "application/json")
+        });
+        using var anthHttp = new System.Net.Http.HttpClient(anthHandler);
+        var anth = new AnthropicBackend("https://api.anthropic.com", "sk-ant-test", anthHttp);
+        var msgs = new List<AshServer.Models.ChatMessage>
+        {
+            new("system", "You are Haven."),
+            new("user", "Inspect this image and get time.", [$"data:image/png;base64,{png1x1}"]),
+            new("tool", "prev tool output")
+        };
+        var tools = System.Text.Json.JsonDocument.Parse(
+            """[{"type":"function","function":{"name":"get_time","description":"Get current time","parameters":{"type":"object","properties":{"tz":{"type":"string"}}}}}]""").RootElement;
+
+        var toolResp = await anth.ChatWithTools("claude-sonnet-4-6", msgs, tools);
+        Assert.Equal("sk-ant-test", anthHandler.LastRequest!.Headers.GetValues("x-api-key").Single());
+        Assert.Contains("\"input_schema\"", anthHandler.LastBody);
+        Assert.Contains("\"media_type\":\"image/png\"", anthHandler.LastBody);
+        Assert.Equal("Checking time.", toolResp.GetProperty("content").GetString());
+        Assert.Equal("get_time", toolResp.GetProperty("tool_calls")[0].GetProperty("function").GetProperty("name").GetString());
+
+        // 2. Gemini vision parts builder converts base64/data URLs to inlineData
+        var gemPartsJson = System.Text.Json.JsonSerializer.Serialize(GeminiBackend.BuildGeminiParts("What is this?", [$"data:image/png;base64,{png1x1}"]));
+        Assert.Contains("\"inlineData\"", gemPartsJson);
+        Assert.Contains("\"mimeType\":\"image/png\"", gemPartsJson);
+
+        // 3. Azure OpenAI backend sends api-key header + handles both AI Foundry v1 and classic deployment URLs
+        var azureHandler = new CapturingHttpHandler(_ => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent("""{"data":[{"id":"gpt-4o"}]}""", System.Text.Encoding.UTF8, "application/json")
+        });
+        using var azureHttp = new System.Net.Http.HttpClient(azureHandler);
+        var azureV1 = new AzureOpenAiBackend("https://demo.openai.azure.com/openai/v1", "az-secret-key", azureHttp);
+        var v1Models = await azureV1.ListModels();
+        Assert.Equal(["gpt-4o"], v1Models);
+        Assert.Equal("https://demo.openai.azure.com/openai/v1/models", azureHandler.LastRequest!.RequestUri!.ToString());
+        Assert.Equal("az-secret-key", azureHandler.LastRequest!.Headers.GetValues("api-key").Single());
+        Assert.Null(azureHandler.LastRequest!.Headers.Authorization);
+
+        var azureClassic = new AzureOpenAiBackend("https://demo.openai.azure.com/openai/deployments/my-gpt4o?api-version=2024-10-21", "az-secret-key", azureHttp);
+        Assert.Equal(["my-gpt4o"], await azureClassic.ListModels());
+
+        // 4. OpenAiCompatBackend avoids doubling /v1/v1 when user pastes baseUrl ending in /v1
+        var oaiHandler = new CapturingHttpHandler(_ => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent("""{"data":[{"id":"gpt-4o"}]}""", System.Text.Encoding.UTF8, "application/json")
+        });
+        using var oaiHttp = new System.Net.Http.HttpClient(oaiHandler);
+        var oai = new OpenAiCompatBackend("https://openrouter.ai/api/v1", "or-key", oaiHttp);
+        await oai.ListModels();
+        Assert.Equal("https://openrouter.ai/api/v1/models", oaiHandler.LastRequest!.RequestUri!.ToString());
+        Assert.Equal("Haven AI Suite", oaiHandler.LastRequest!.Headers.GetValues("X-Title").Single());
+    }
 }
