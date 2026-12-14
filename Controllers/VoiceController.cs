@@ -18,7 +18,11 @@ public sealed class VoiceController : ControllerBase
 
     [AllowAnonymous]
     [HttpGet("status")]
-    public IActionResult GetStatus() => Ok(_voice.GetStatusSnapshot());
+    public async Task<IActionResult> GetStatus(CancellationToken ct) => Ok(await _voice.GetStatusSnapshotAsync(ct));
+
+    [AllowAnonymous]
+    [HttpGet("voices")]
+    public async Task<IActionResult> GetVoices(CancellationToken ct) => Ok(await _voice.GetAvailableVoicesAsync(ct));
 
     [Authorize]
     [HttpPost("transcribe")]
@@ -58,7 +62,7 @@ public sealed class VoiceController : ControllerBase
         return Ok(new { ok = true, text = res.Text, engine = res.Engine });
     }
 
-    public sealed record SpeakRequest(string Text, string? Format = "wav");
+    public sealed record SpeakRequest(string Text, string? Format = "wav", string? Voice = null, float? Speed = null);
 
     [Authorize]
     [HttpPost("speak")]
@@ -70,10 +74,11 @@ public sealed class VoiceController : ControllerBase
         var wantOpus = string.Equals(req.Format, "ogg", StringComparison.OrdinalIgnoreCase) ||
                        string.Equals(req.Format, "opus", StringComparison.OrdinalIgnoreCase);
 
-        var res = await _voice.SynthesizeAsync(req.Text, preferOpusOgg: wantOpus, ct);
+        var res = await _voice.SynthesizeAsync(req.Text, preferOpusOgg: wantOpus, ct, voice: req.Voice, speed: req.Speed);
         if (!res.Ok || res.AudioBytes == null)
             return StatusCode(503, new { ok = false, engine = res.Engine, error = res.Error ?? "TTS unavailable." });
 
+        Response.Headers["X-Haven-Voice-Engine"] = res.Engine;
         return File(res.AudioBytes, res.MimeType);
     }
 }

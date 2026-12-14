@@ -486,7 +486,10 @@ public class ModelsController : ControllerBase
             return BadRequest(new { error = "Text is required" });
 
         // Delegate safely to VoiceService (zero shell invocation / zero hardcoded host paths)
-        var result = await _voice.SynthesizeAsync(req.Text, preferOpusOgg: false, ct);
+        var requestedVoice = !string.IsNullOrWhiteSpace(req.Voice) && !string.Equals(req.Voice, "en_US-amy-medium", StringComparison.OrdinalIgnoreCase)
+            ? req.Voice.Trim()
+            : null;
+        var result = await _voice.SynthesizeAsync(req.Text, preferOpusOgg: false, ct, voice: requestedVoice);
         if (!result.Ok || result.AudioBytes == null || result.AudioBytes.Length == 0)
             return StatusCode(503, new { error = result.Error ?? "TTS engine unavailable." });
 

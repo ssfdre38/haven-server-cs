@@ -507,11 +507,12 @@
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
           <div class="input-hint">Press <kbd>Enter</kbd> to send · <code>/imagine</code> art · <code>/remind in 30m …</code> · <code>/think</code> frontier</div>
           <div style="display:flex; align-items:center; gap:12px;">
-            <div class="agent-toggle">
-              <label for="voice-speak-toggle" title="Speak assistant replies aloud via local TTS">
+            <div class="agent-toggle" style="display:flex; align-items:center; gap:6px;">
+              <label for="voice-speak-toggle" id="voice-speak-label" title="Speak assistant replies aloud via local TTS">
                 <input type="checkbox" id="voice-speak-toggle" onchange="onVoiceSpeakToggle()">
                 🔊 Voice replies
               </label>
+              <select id="voice-select" onchange="onVoiceSelectChange()" title="Active TTS voice (Vocal Forge Companion Presets &amp; Kokoro-82M)" style="display:none; background:var(--surface2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:2px 6px; font-size:11px; max-width:130px; cursor:pointer;"></select>
             </div>
             <div class="agent-toggle">
               <label for="agent-mode-toggle">
@@ -1065,6 +1066,7 @@ async function commitNewMemory() {
 
 // ── Local Voice Mode (STT <-> TTS) ────────────────────────────────────────
 let _voiceCaps = { stt_available: false, tts_available: false };
+let _selectedVoiceName = localStorage.getItem('haven_voice_name') || '';
 let _mediaRecorder = null;
 let _voiceChunks = [];
 let _speechRec = null;
@@ -1072,9 +1074,54 @@ let _isListening = false;
 
 async function detectVoiceCapabilities() {
   try {
-    const res = await fetch('/api/voice/status');
-    if (res.ok) _voiceCaps = await res.json();
+    const [statusRes, voicesRes] = await Promise.all([
+      fetch('/api/voice/status'),
+      fetch('/api/voice/voices')
+    ]);
+    if (statusRes.ok) _voiceCaps = await statusRes.json();
+    const lbl = document.getElementById('voice-speak-label');
+    if (lbl && _voiceCaps.tts_engine) {
+      const eng = _voiceCaps.tts_engine === 'vocal_forge' ? 'Vocal Forge (Kokoro-82M Neural)' : _voiceCaps.tts_engine;
+      lbl.title = `Speak assistant replies aloud via local TTS (${eng})`;
+    }
+    if (voicesRes.ok) {
+      const catalog = await voicesRes.json();
+      populateVoicePicker(catalog);
+    }
   } catch {}
+}
+function populateVoicePicker(catalog) {
+  const sel = document.getElementById('voice-select');
+  if (!sel || !catalog) return;
+  const voices = Array.isArray(catalog.voices) ? catalog.voices : [];
+  const presets = Array.isArray(catalog.presets) ? catalog.presets : [];
+  const presetNames = new Set(presets.map(p => p.name));
+  if (voices.length <= 1) {
+    sel.style.display = 'none';
+    return;
+  }
+  sel.innerHTML = '';
+  for (const v of voices) {
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = presetNames.has(v) ? `✨ ${v}` : v;
+    sel.appendChild(opt);
+  }
+  const desired = _selectedVoiceName || catalog.default_voice || 'ash';
+  if (voices.includes(desired)) {
+    sel.value = desired;
+    _selectedVoiceName = desired;
+  } else {
+    sel.value = voices[0];
+    _selectedVoiceName = voices[0];
+  }
+  sel.style.display = 'inline-block';
+}
+function onVoiceSelectChange() {
+  const sel = document.getElementById('voice-select');
+  if (!sel) return;
+  _selectedVoiceName = sel.value || '';
+  localStorage.setItem('haven_voice_name', _selectedVoiceName);
 }
 function onVoiceSpeakToggle() {
   const checked = document.getElementById('voice-speak-toggle')?.checked || false;
@@ -1162,10 +1209,12 @@ async function toggleVoiceInput() {
 async function speakAssistantReply(text) {
   try {
     if (_voiceCaps.tts_available) {
+      const payload = { text, format: 'wav' };
+      if (_selectedVoiceName) payload.voice = _selectedVoiceName;
       const res = await fetch('/api/voice/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
-        body: JSON.stringify({ text, format: 'wav' })
+        body: JSON.stringify(payload)
       });
       if (res.ok) {
         const blob = await res.blob();

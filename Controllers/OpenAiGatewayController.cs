@@ -33,7 +33,8 @@ public record OpenAiSpeechRequest(
     [property: JsonPropertyName("model")] string? Model,
     [property: JsonPropertyName("input")] string Input,
     [property: JsonPropertyName("voice")] string? Voice,
-    [property: JsonPropertyName("response_format")] string? ResponseFormat
+    [property: JsonPropertyName("response_format")] string? ResponseFormat,
+    [property: JsonPropertyName("speed")] float? Speed = null
 );
 
 public record OpenAiEmbeddingRequest(
@@ -277,6 +278,11 @@ public class OpenAiGatewayController : ControllerBase
     }
 
     [EnableRateLimiting("api")]
+    [HttpGet("audio/voices")]
+    public async Task<IActionResult> ListVoices(CancellationToken ct) =>
+        Ok(await _voice.GetAvailableVoicesAsync(ct));
+
+    [EnableRateLimiting("api")]
     [HttpPost("audio/speech")]
     public async Task<IActionResult> CreateSpeech([FromBody] OpenAiSpeechRequest req, CancellationToken ct)
     {
@@ -286,10 +292,11 @@ public class OpenAiGatewayController : ControllerBase
         var fmt = (req.ResponseFormat ?? "wav").Trim().ToLowerInvariant();
         var wantOpus = fmt is "opus" or "ogg";
 
-        var res = await _voice.SynthesizeAsync(req.Input, preferOpusOgg: wantOpus, ct);
+        var res = await _voice.SynthesizeAsync(req.Input, preferOpusOgg: wantOpus, ct, voice: req.Voice, speed: req.Speed);
         if (!res.Ok || res.AudioBytes == null)
             return StatusCode(503, new { error = res.Error ?? "TTS engine unavailable." });
 
+        Response.Headers["X-Haven-Voice-Engine"] = res.Engine;
         return File(res.AudioBytes, res.MimeType);
     }
 

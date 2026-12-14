@@ -15,8 +15,9 @@ public sealed record VoiceSpeakResult(bool Ok, byte[]? AudioBytes, string MimeTy
 /// <summary>
 /// 100% Local-First Speech-to-Text (STT) &amp; Text-to-Speech (TTS) engine for haven-server-cs.
 /// - STT priority: configured OpenAI-compatible Voice:SttUrl -> local whisper-cli / whisper binary (auto-transcoding via ffmpeg)
-/// - TTS priority: configured OpenAI-compatible Voice:TtsUrl -> local piper binary -> OS built-in native synthesizer
-///   (Windows SAPI System.Speech, macOS say, Linux espeak-ng) with optional ffmpeg WAV->OGG/Opus conversion for WhatsApp PTT voice notes.
+/// - TTS priority: configured Voice:TtsUrl -> live local Vocal Forge Studio (Kokoro-82M ONNX / custom companion voice blends on :18940)
+///   -> local piper binary -> OS built-in native synthesizer (Windows SAPI, macOS say, Linux espeak-ng),
+///   with optional ffmpeg WAV->OGG/Opus conversion for WhatsApp PTT voice notes.
 /// </summary>
 public sealed class VoiceService
 {
@@ -26,6 +27,9 @@ public sealed class VoiceService
     private readonly IConfiguration _config;
     private readonly ILogger<VoiceService> _log;
     private readonly HttpClient _http;
+    private readonly SemaphoreSlim _vfProbeLock = new(1, 1);
+    private DateTime _vfProbeCheckedUtc = DateTime.MinValue;
+    private bool _vfOnline;
 
     public string? FfmpegPath { get; }
     public string? WhisperCliPath { get; }
@@ -34,9 +38,23 @@ public sealed class VoiceService
     public string? PiperModelPath { get; }
     public string SttUrl => _config["Voice:SttUrl"]?.Trim() ?? "";
     public string TtsUrl => _config["Voice:TtsUrl"]?.Trim() ?? "";
+    public string DefaultTtsVoice => _config["Voice:TtsVoice"]?.Trim() is { Length: > 0 } v ? v : "ash";
+
+    public string VocalForgeUrl
+    {
+        get
+        {
+            var raw = _config["Voice:VocalForgeUrl"]?.Trim();
+            if (string.Equals(raw, "off", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "disabled", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "none", StringComparison.OrdinalIgnoreCase))
+                return "";
+            return string.IsNullOrWhiteSpace(raw) ? "http://127.0.0.1:18940" : raw.TrimEnd('/');
+        }
+    }
 
     public bool HasLocalStt => !string.IsNullOrWhiteSpace(SttUrl) || (!string.IsNullOrWhiteSpace(WhisperCliPath) && !string.IsNullOrWhiteSpace(WhisperModelPath));
-    public bool HasLocalTts => !string.IsNullOrWhiteSpace(TtsUrl) || (!string.IsNullOrWhiteSpace(PiperPath) && !string.IsNullOrWhiteSpace(PiperModelPath)) || HasNativeOsTts;
+    public bool HasLocalTts => !string.IsNullOrWhiteSpace(TtsUrl) || _vfOnline || (!string.IsNullOrWhiteSpace(PiperPath) && !string.IsNullOrWhiteSpace(PiperModelPath)) || HasNativeOsTts;
 
     private bool HasNativeOsTts =>
         RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
@@ -50,6 +68,7 @@ public sealed class VoiceService
 
     public string ActiveTtsEngine =>
         !string.IsNullOrWhiteSpace(TtsUrl) ? "http_tts"
+        : _vfOnline ? "vocal_forge"
         : (!string.IsNullOrWhiteSpace(PiperPath) && !string.IsNullOrWhiteSpace(PiperModelPath)) ? "piper"
         : RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "windows_sapi"
         : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "macos_say"
@@ -123,17 +142,156 @@ public sealed class VoiceService
         return null;
     }
 
+    public async Task<bool> IsVocalForgeOnlineAsync(CancellationToken ct = default, bool forceRefresh = false)
+    {
+        var baseUrl = VocalForgeUrl;
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            _vfOnline = false;
+            return false;
+        }
+
+        if (!forceRefresh && (DateTime.UtcNow - _vfProbeCheckedUtc) < TimeSpan.FromSeconds(15))
+            return _vfOnline;
+
+        await _vfProbeLock.WaitAsync(ct);
+        try
+        {
+            if (!forceRefresh && (DateTime.UtcNow - _vfProbeCheckedUtc) < TimeSpan.FromSeconds(15))
+                return _vfOnline;
+
+            bool reachable = false;
+            try
+            {
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromMilliseconds(650));
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/health");
+                AttachVocalForgeAuth(req);
+                using var resp = await _http.SendAsync(req, probeCts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var body = await resp.Content.ReadAsStringAsync(probeCts.Token);
+                    reachable = body.Contains("vocal-forge", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+                reachable = false;
+            }
+
+            _vfOnline = reachable;
+            _vfProbeCheckedUtc = DateTime.UtcNow;
+            return reachable;
+        }
+        finally
+        {
+            _vfProbeLock.Release();
+        }
+    }
+
+    private void AttachVocalForgeAuth(HttpRequestMessage req)
+    {
+        var apiKey = _config["Voice:VocalForgeApiKey"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(apiKey))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+    }
+
     public object GetStatusSnapshot() => new
     {
         stt_available = HasLocalStt,
         stt_engine = ActiveSttEngine,
         tts_available = HasLocalTts,
         tts_engine = ActiveTtsEngine,
+        default_voice = DefaultTtsVoice,
+        vocal_forge_url = VocalForgeUrl,
+        vocal_forge_online = _vfOnline,
         ffmpeg_available = !string.IsNullOrWhiteSpace(FfmpegPath),
         whisper_cli = WhisperCliPath ?? "",
         whisper_model = WhisperModelPath ?? "",
         piper = PiperPath ?? ""
     };
+
+    public async Task<object> GetStatusSnapshotAsync(CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(TtsUrl))
+            await IsVocalForgeOnlineAsync(ct);
+        return GetStatusSnapshot();
+    }
+
+    public async Task<object> GetAvailableVoicesAsync(CancellationToken ct = default)
+    {
+        bool vfOnline = string.IsNullOrWhiteSpace(TtsUrl) && await IsVocalForgeOnlineAsync(ct);
+        if (vfOnline)
+        {
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(TimeSpan.FromSeconds(3));
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{VocalForgeUrl}/v1/audio/voices");
+                AttachVocalForgeAuth(req);
+                using var resp = await _http.SendAsync(req, cts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var raw = await resp.Content.ReadAsStringAsync(cts.Token);
+                    using var doc = JsonDocument.Parse(raw);
+                    var voices = new List<string>();
+                    if (doc.RootElement.TryGetProperty("voices", out var vArr) && vArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in vArr.EnumerateArray())
+                        {
+                            var s = el.GetString();
+                            if (!string.IsNullOrWhiteSpace(s)) voices.Add(s);
+                        }
+                    }
+
+                    var presets = new List<object>();
+                    if (doc.RootElement.TryGetProperty("presets", out var pArr) && pArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in pArr.EnumerateArray())
+                        {
+                            var name = el.TryGetProperty("Name", out var nEl) ? nEl.GetString()
+                                : (el.TryGetProperty("name", out var n2El) ? n2El.GetString() : null);
+                            if (string.IsNullOrWhiteSpace(name)) continue;
+                            var recipe = el.TryGetProperty("Recipe", out var rEl) ? rEl.GetString()
+                                : (el.TryGetProperty("recipe", out var r2El) ? r2El.GetString() : "");
+                            var notes = el.TryGetProperty("Notes", out var ntEl) ? ntEl.GetString()
+                                : (el.TryGetProperty("notes", out var nt2El) ? nt2El.GetString() : "");
+                            presets.Add(new { name, recipe = recipe ?? "", notes = notes ?? "" });
+                        }
+                    }
+
+                    bool neuralInstalled = doc.RootElement.TryGetProperty("neural_installed", out var ni) && ni.ValueKind == JsonValueKind.True;
+                    return new
+                    {
+                        ok = true,
+                        tts_engine = "vocal_forge",
+                        vocal_forge_online = true,
+                        vocal_forge_url = VocalForgeUrl,
+                        neural_installed = neuralInstalled,
+                        default_voice = DefaultTtsVoice,
+                        voices = voices.Count > 0 ? voices : new List<string> { DefaultTtsVoice },
+                        presets
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.LogDebug(ex, "[voice] Failed to list voices from Vocal Forge at {Url}", VocalForgeUrl);
+            }
+        }
+
+        return new
+        {
+            ok = true,
+            tts_engine = ActiveTtsEngine,
+            vocal_forge_online = false,
+            vocal_forge_url = VocalForgeUrl,
+            neural_installed = false,
+            default_voice = DefaultTtsVoice,
+            voices = new[] { DefaultTtsVoice },
+            presets = Array.Empty<object>()
+        };
+    }
 
     public async Task<VoiceTranscribeResult> TranscribeAsync(byte[] audioBytes, string mimeType, CancellationToken ct = default)
     {
@@ -235,13 +393,21 @@ public sealed class VoiceService
             "No local STT server configured. Set Voice:SttUrl (e.g. whisper.cpp server) or install whisper-cli + ggml model in ~/HavenSuite/models/whisper.");
     }
 
-    public async Task<VoiceSpeakResult> SynthesizeAsync(string text, bool preferOpusOgg = false, CancellationToken ct = default)
+    public async Task<VoiceSpeakResult> SynthesizeAsync(
+        string text,
+        bool preferOpusOgg = false,
+        CancellationToken ct = default,
+        string? voice = null,
+        float? speed = null)
     {
         var clean = CleanTextForSpeech(text);
         if (string.IsNullOrWhiteSpace(clean))
             return new VoiceSpeakResult(false, null, "audio/wav", ActiveTtsEngine, "Empty text.");
 
-        // 1. OpenAI-compatible local TTS HTTP endpoint (e.g. Kokoro-FastAPI)
+        var effectiveVoice = !string.IsNullOrWhiteSpace(voice) ? voice.Trim() : DefaultTtsVoice;
+        var effectiveSpeed = speed.HasValue && float.IsFinite(speed.Value) ? Math.Clamp(speed.Value, 0.5f, 2.0f) : 1.0f;
+
+        // 1. Explicit OpenAI-compatible local TTS HTTP endpoint (e.g. Voice:TtsUrl override)
         if (!string.IsNullOrWhiteSpace(TtsUrl))
         {
             try
@@ -250,8 +416,9 @@ public sealed class VoiceService
                 var payload = JsonSerializer.Serialize(new
                 {
                     model = _config["Voice:TtsModel"] ?? "tts-1",
-                    voice = _config["Voice:TtsVoice"] ?? "af_heart",
+                    voice = effectiveVoice,
                     input = clean,
+                    speed = effectiveSpeed,
                     response_format = fmt
                 });
                 using var resp = await _http.PostAsync(TtsUrl, new StringContent(payload, Encoding.UTF8, "application/json"), ct);
@@ -264,6 +431,52 @@ public sealed class VoiceService
             catch (Exception ex)
             {
                 return new VoiceSpeakResult(false, null, "audio/wav", "http_tts", ex.Message);
+            }
+        }
+
+        // 2. Auto-detected local Vocal Forge Studio (Kokoro-82M ONNX + saved companion voice blends)
+        if (!string.IsNullOrWhiteSpace(VocalForgeUrl) && await IsVocalForgeOnlineAsync(ct))
+        {
+            try
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    model = "vocal-forge-default",
+                    voice = effectiveVoice,
+                    input = clean,
+                    speed = effectiveSpeed,
+                    response_format = "wav"
+                });
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{VocalForgeUrl}/v1/audio/speech")
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                AttachVocalForgeAuth(req);
+                using var resp = await _http.SendAsync(req, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var wavBytes = await resp.Content.ReadAsByteArrayAsync(ct);
+                    if (wavBytes.Length > 44)
+                    {
+                        if (preferOpusOgg && !string.IsNullOrWhiteSpace(FfmpegPath))
+                        {
+                            var oggBytes = await TryTranscodeWavToOpusAsync(wavBytes, ct);
+                            if (oggBytes is { Length: > 0 })
+                                return new VoiceSpeakResult(true, oggBytes, "audio/ogg; codecs=opus", "vocal_forge");
+                        }
+                        return new VoiceSpeakResult(true, wavBytes, "audio/wav", "vocal_forge");
+                    }
+                }
+                else
+                {
+                    _log.LogWarning("[voice] Vocal Forge returned HTTP {Status}; falling back to local OS/Piper TTS.", (int)resp.StatusCode);
+                }
+            }
+            catch (Exception ex)
+            {
+                _vfOnline = false;
+                _vfProbeCheckedUtc = DateTime.UtcNow;
+                _log.LogWarning(ex, "[voice] Vocal Forge unreachable during synthesis; falling back to local OS/Piper TTS.");
             }
         }
 
@@ -324,6 +537,30 @@ public sealed class VoiceService
         {
             _log.LogWarning(ex, "[voice] TTS error");
             return new VoiceSpeakResult(false, null, "audio/wav", ActiveTtsEngine, ex.Message);
+        }
+        finally
+        {
+            try { Directory.Delete(workDir, true); } catch { }
+        }
+    }
+
+    private async Task<byte[]?> TryTranscodeWavToOpusAsync(byte[] wavBytes, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(FfmpegPath)) return null;
+        var workDir = Path.Combine(Path.GetTempPath(), $"haven_opus_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workDir);
+        try
+        {
+            var wavPath = Path.Combine(workDir, "in.wav");
+            var oggPath = Path.Combine(workDir, "out.ogg");
+            await File.WriteAllBytesAsync(wavPath, wavBytes, ct);
+            if (await RunProcessAsync(FfmpegPath, $"-y -i \"{wavPath}\" -c:a libopus -b:a 32k -vbr on \"{oggPath}\"", ct) && File.Exists(oggPath))
+                return await File.ReadAllBytesAsync(oggPath, ct);
+            return null;
+        }
+        catch
+        {
+            return null;
         }
         finally
         {
