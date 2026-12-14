@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Haven Server CS — Admin Control Plane</title>
 <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
 <link rel="apple-touch-icon" href="/static/icon.png">
@@ -38,10 +38,13 @@ html,body{height:100%;font-family:'Inter',sans-serif;background:var(--bg);color:
 ::-webkit-scrollbar-thumb{background:var(--scrollbar);border-radius:3px}
 
 /* Shell */
-.admin-shell{display:flex;height:100vh;overflow:hidden}
+.admin-shell{display:flex;height:100vh;height:100dvh;overflow:hidden}
 
 /* Sidebar */
-.sidebar{width:220px;min-width:220px;background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column}
+.sidebar{width:220px;min-width:220px;background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;transition:transform .2s ease}
+.admin-sidebar-overlay{display:none;position:fixed;inset:0;background:#00000077;z-index:49}
+.admin-menu-btn{display:none;background:none;border:1px solid var(--border);color:var(--text-muted);cursor:pointer;padding:6px;border-radius:8px;flex-shrink:0;align-items:center;justify-content:center}
+.admin-menu-btn:hover{color:var(--text);background:var(--surface2);border-color:var(--border2)}
 .sidebar-head{padding:16px 14px 14px;border-bottom:1px solid var(--border)}
 .logo{display:flex;align-items:center;gap:10px}
 .logo-icon{width:30px;height:30px;border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center;flex-shrink:0}
@@ -189,14 +192,35 @@ select.form-input{cursor:pointer}
 .txt-accent{color:var(--accent)}.txt-muted{color:var(--text-muted)}.txt-error{color:var(--error)}.txt-success{color:var(--success)}
 .mono{font-family:'JetBrains Mono',monospace}
 .row-gap{display:flex;align-items:center;gap:8px}
+
+/* Mobile responsive */
+@media (max-width: 860px) {
+  .sidebar{position:fixed;left:0;top:0;bottom:0;z-index:50;transform:translateX(-100%);height:100dvh;width:248px;min-width:248px}
+  .sidebar.open{transform:none}
+  .admin-sidebar-overlay.show{display:block}
+  .admin-menu-btn{display:inline-flex}
+  .page-header{padding:12px 14px;gap:10px;flex-wrap:wrap}
+  .page-header-left{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+  .page-title{font-size:15.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .page-sub{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .page-actions{flex-wrap:wrap}
+  .page-body{padding:14px 12px calc(18px + env(safe-area-inset-bottom, 0px))}
+  .card{padding:14px;overflow-x:auto}
+  .form-row,.form-row.cols-3{grid-template-columns:1fr}
+  .stats-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .stat-card{padding:12px}
+  .stat-value{font-size:22px}
+  .kv-table td:first-child{width:110px}
+}
 </style>
 </head>
 <body>
 <div id="admin-toast"></div>
+<div class="admin-sidebar-overlay" id="admin-sidebar-overlay" onclick="closeAdminSidebar()"></div>
 <div class="admin-shell">
 
   <!-- Sidebar -->
-  <aside class="sidebar">
+  <aside class="sidebar" id="admin-sidebar">
     <div class="sidebar-head">
       <div class="logo">
         <div class="logo-icon"><img src="/static/icon.png" alt="Haven" style="width:100%;height:100%;object-fit:contain;"></div>
@@ -308,9 +332,14 @@ select.form-input{cursor:pointer}
       </div>
     </div>
     <div class="page-header">
-      <div>
-        <div class="page-title" id="page-title">Overview</div>
-        <div class="page-sub"  id="page-sub">System statistics at a glance</div>
+      <div class="page-header-left" style="display:flex;align-items:center;gap:10px;min-width:0;">
+        <button class="admin-menu-btn" onclick="openAdminSidebar()" aria-label="Open admin menu">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M2 4h14M2 9h14M2 14h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+        <div style="min-width:0;">
+          <div class="page-title" id="page-title">Overview</div>
+          <div class="page-sub"  id="page-sub">System statistics at a glance</div>
+        </div>
       </div>
       <div class="page-actions" id="page-actions"></div>
     </div>
@@ -1888,9 +1917,20 @@ let _channelsById = new Map();
   loadAgyStatus(true); loadHavenStackStatus(true); loadStats(); loadBackends(); loadGoogleOAuthStatus(); loadUsers(); loadAnalytics(); loadPlugins(); loadMcp(); loadConfigToMenu(); loadRoles(); loadAllIdentities(); loadChannels(); loadChatProviders(); loadMeshNetworkStatus(); checkPublicExposure();
 })();
 
+/* Mobile sidebar drawer */
+function openAdminSidebar() {
+  document.getElementById('admin-sidebar')?.classList.add('open');
+  document.getElementById('admin-sidebar-overlay')?.classList.add('show');
+}
+function closeAdminSidebar() {
+  document.getElementById('admin-sidebar')?.classList.remove('open');
+  document.getElementById('admin-sidebar-overlay')?.classList.remove('show');
+}
+
 /* Sidebar navigation */
 document.querySelectorAll('.nav-item').forEach(btn => {
   btn.addEventListener('click', () => {
+    closeAdminSidebar();
     document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
     btn.classList.add('active');
