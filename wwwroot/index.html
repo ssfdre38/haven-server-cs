@@ -533,6 +533,7 @@
             <div style="font-weight:600;font-size:13.5px;margin-bottom:4px;">🚀 No LLM model loaded yet — Ready to get started?</div>
             <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Download Gemma 4.5 Turbo, Ava 4.5 26B MoE, Haven Chat v5.0 &amp; DreamShaper 8 LCM in 1 click.</div>
             <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+              <button id="btn-start-haven-cpp-banner" class="new-chat-btn" style="display:none;width:auto;padding:8px 16px;font-weight:600;background:linear-gradient(135deg,#10b981,#059669);" onclick="startHavenEngineFromChat('llm', this, async () => { await loadModels(); })">▶ Start haven.cpp</button>
               <button class="new-chat-btn" style="width:auto;padding:8px 16px;font-weight:600;" onclick="openModelHub()">📦 Open Sovereign Model Hub</button>
               <a class="icon-btn" href="https://haven.barrersoftware.com/docs/" target="_blank" rel="noopener noreferrer" style="padding:8px 14px;text-decoration:none;">📖 Setup Docs ↗</a>
             </div>
@@ -1070,6 +1071,48 @@ async function refreshMemoryVaultStats() {
     el.textContent = `● Online · ${s.total_memories ?? 0} anchor(s) · ${s.binary_hmb_bytes ?? 0} bytes (.hmb) · auto-recalled across Web, Android, WhatsApp & Discord`;
   } catch {
     el.textContent = '○ 64-bit HMB vault offline (start haven-cpp on :11436 to enable shared memory)';
+    try {
+      const stRes = await fetch('/api/stack/status', { headers: token ? { Authorization: 'Bearer ' + token } : {} });
+      if (stRes.ok) {
+        const st = await stRes.json();
+        if (st.llm && !st.llm.online && st.llm.installed && currentUser?.is_admin) {
+          el.innerHTML = '○ 64-bit HMB vault offline ' +
+            '<button class="icon-btn" style="margin-left:8px;padding:2px 10px;border-color:rgba(16,185,129,0.5);color:#6ee7b7;" ' +
+            'onclick="startHavenEngineFromChat(\'llm\', this, async () => { await refreshMemoryVaultStats(); await searchMemoryVault(); await loadModels(); })">▶ Start haven.cpp</button>';
+        }
+      }
+    } catch {}
+  }
+}
+
+async function startHavenEngineFromChat(engineKey, btn, onReady) {
+  const label = engineKey === 'diffusion' ? 'haven-diffusion' : 'haven.cpp';
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = `⏳ Starting ${label}…`; }
+  try {
+    const resp = await fetch(`/api/stack/engines/${encodeURIComponent(engineKey)}/start`, {
+      method: 'POST',
+      headers: token ? { Authorization: 'Bearer ' + token } : {}
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || data.message || `HTTP ${resp.status}`);
+    if (onReady) await onReady(data);
+  } catch (err) {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+    alert(`Could not start ${label}: ${err.message}`);
+  }
+}
+
+async function checkLlmStartBanner() {
+  const btn = document.getElementById('btn-start-haven-cpp-banner');
+  if (!btn) return;
+  try {
+    const res = await fetch('/api/stack/status', { headers: token ? { Authorization: 'Bearer ' + token } : {} });
+    if (!res.ok) return;
+    const st = await res.json();
+    btn.style.display = (st.llm && !st.llm.online && st.llm.installed && currentUser?.is_admin) ? '' : 'none';
+  } catch {
+    btn.style.display = 'none';
   }
 }
 async function searchMemoryVault() {
@@ -1313,6 +1356,7 @@ async function loadModels() {
     if (!models.length) {
       sel.innerHTML = '<option value="">No models — Open 📦 Model Hub</option>';
       if (noModelsBanner) noModelsBanner.style.display = '';
+      checkLlmStartBanner();
       updateEffortPicker();
       return;
     }
@@ -2574,10 +2618,23 @@ async function openDiffusionStudio() {
   const statusEl = document.getElementById('diff-status');
   statusEl.textContent = 'Querying live haven-diffusion checkpoints & LoRAs…';
   try {
-    const [mRes, lRes] = await Promise.all([
+    const [stRes, mRes, lRes] = await Promise.all([
+      fetch('/api/stack/status', { headers: token ? { Authorization: 'Bearer ' + token } : {} }).catch(() => null),
       fetch('/api/diffusion/models'),
       fetch('/api/diffusion/loras')
     ]);
+    const stData = stRes && stRes.ok ? await stRes.json().catch(() => null) : null;
+    if (stData && stData.diffusion && !stData.diffusion.online) {
+      if (stData.diffusion.installed && currentUser?.is_admin) {
+        statusEl.innerHTML = 'Haven Diffusion (:1235) is currently offline. ' +
+          '<button class="icon-btn" style="margin-left:8px;padding:4px 12px;border-color:rgba(16,185,129,0.55);color:#6ee7b7;font-weight:600;" ' +
+          'onclick="startHavenEngineFromChat(\'diffusion\', this, async () => { await openDiffusionStudio(); })">▶ Start haven-diffusion</button>';
+      } else {
+        const dl = stData.diffusion.download_url || 'https://github.com/ssfdre38/haven-diffusion-cpp/releases';
+        statusEl.innerHTML = `Haven Diffusion offline (not detected locally). <a class="icon-btn" href="${dl}" target="_blank" rel="noopener noreferrer" style="margin-left:6px;padding:3px 10px;text-decoration:none;">⬇ Get haven-diffusion ↗</a>`;
+      }
+      return;
+    }
     const mData = await mRes.json();
     const lData = await lRes.json();
     const mSel = document.getElementById('diff-model');

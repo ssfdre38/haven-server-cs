@@ -24,6 +24,17 @@ public class HardwareProfile
     public int GpuLayers { get; set; }
 }
 
+public sealed record EngineControlResult(
+    bool Ok,
+    bool Online,
+    bool Installed,
+    bool AlreadyRunning,
+    bool Managed,
+    string Engine,
+    string Url,
+    string? BinaryPath,
+    string Message);
+
 public class HardwareProfiler
 {
     private readonly Database _db;
@@ -31,6 +42,10 @@ public class HardwareProfiler
     private readonly BackendManager? _backends;
     private Process? _llmProcess;
     private Process? _diffusionProcess;
+    private bool _llmDetached;
+    private bool _diffusionDetached;
+    private readonly SemaphoreSlim _llmLaunchGate = new(1, 1);
+    private readonly SemaphoreSlim _diffLaunchGate = new(1, 1);
     private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromSeconds(2) };
     private const int DefaultLlmPort = 11436;
     private const int DefaultDiffusionPort = 1235;
@@ -43,6 +58,14 @@ public class HardwareProfiler
     public string ActiveDiffusionEngine { get; private set; } = "offline";
     public string SharedHmbVaultPath { get; private set; } = "";
     public string? InternalApiKey => _config["HavenStack:InternalApiKey"]?.Trim() is { Length: > 0 } k ? k : null;
+    public bool IsLlmManagedRunning => IsProcessAlive(_llmProcess);
+    public bool IsDiffusionManagedRunning => IsProcessAlive(_diffusionProcess);
+
+    private static bool IsProcessAlive(Process? p)
+    {
+        if (p == null) return false;
+        try { return !p.HasExited; } catch { return false; }
+    }
 
     public HardwareProfiler(Database db, IConfiguration config, BackendManager? backends = null)
     {
@@ -214,12 +237,7 @@ public class HardwareProfiler
         var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 
         // 2. Prefer Sovereign Haven C++ (haven-server) first
-        var havenExe = FindExecutable(isWin ? "haven-server.exe" : "haven-server", extraDirs: new[]
-        {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "source", "haven-cpp"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "source", "haven-cpp", "build"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "haven-cpp")
-        });
+        var havenExe = FindHavenCppBinary();
 
         var modelPath = FindLocalGgufModel();
 
@@ -308,14 +326,7 @@ public class HardwareProfiler
 
         // 2. Discover haven-diff-server binary
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-        var diffExe = FindExecutable(isWin ? "haven-diff-server.exe" : "haven-diff-server", extraDirs: new[]
-        {
-            Path.Combine(userProfile, "source", "haven-diffusion-cpp", "build"),
-            Path.Combine(userProfile, "source", "haven-diffusion-cpp"),
-            Path.Combine(userProfile, "source", "haven-diffusion", "build"),
-            Path.Combine(userProfile, "HavenDiffusion")
-        });
+        var diffExe = FindHavenDiffusionBinary();
 
         if (string.IsNullOrEmpty(diffExe))
         {
@@ -649,10 +660,277 @@ public class HardwareProfiler
         return null;
     }
 
+    public string? FindHavenCppBinary()
+    {
+        var configured = _config["HavenStack:LlmBinaryPath"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+            return configured;
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        var extraDirs = new[]
+        {
+            Path.Combine(userProfile, "HavenSuite", "bin"),
+            Path.Combine(localAppData, "Programs", "Haven Suite", "bin"),
+            Path.Combine(localAppData, "Programs", "Haven Server", "bin"),
+            Path.Combine(localAppData, "Programs", "haven-cpp"),
+            Path.Combine(userProfile, "source", "haven-cpp", "build", "Release"),
+            Path.Combine(userProfile, "source", "haven-cpp", "build"),
+            Path.Combine(userProfile, "source", "haven-cpp"),
+            Path.Combine(userProfile, "haven-cpp")
+        };
+
+        return FindExecutable(isWin ? "haven-server.exe" : "haven-server", extraDirs)
+            ?? FindExecutable(isWin ? "haven-cpp.exe" : "haven-cpp", extraDirs);
+    }
+
+    public string? FindHavenDiffusionBinary()
+    {
+        var configured = _config["HavenStack:DiffusionBinaryPath"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+            return configured;
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        var extraDirs = new[]
+        {
+            Path.Combine(userProfile, "HavenSuite", "bin"),
+            Path.Combine(localAppData, "Programs", "Haven Suite", "bin"),
+            Path.Combine(localAppData, "Programs", "Haven Diffusion"),
+            Path.Combine(userProfile, "source", "haven-diffusion-cpp", "build", "Release"),
+            Path.Combine(userProfile, "source", "haven-diffusion-cpp", "build"),
+            Path.Combine(userProfile, "source", "haven-diffusion-cpp"),
+            Path.Combine(userProfile, "source", "haven-diffusion", "build", "Release"),
+            Path.Combine(userProfile, "source", "haven-diffusion", "build"),
+            Path.Combine(userProfile, "HavenDiffusion")
+        };
+
+        return FindExecutable(isWin ? "haven-diff-server.exe" : "haven-diff-server", extraDirs)
+            ?? FindExecutable(isWin ? "haven-diffusion.exe" : "haven-diffusion", extraDirs);
+    }
+
+    public async Task<EngineControlResult> StartLlmEngineAsync(CancellationToken ct = default)
+    {
+        await _llmLaunchGate.WaitAsync(ct);
+        try
+        {
+            var configuredUrl = (_config["HavenStack:LlmUrl"] ?? ActiveLlmUrl ?? $"http://127.0.0.1:{DefaultLlmPort}").TrimEnd('/');
+            ActiveLlmUrl = configuredUrl;
+            if (string.IsNullOrEmpty(SharedHmbVaultPath))
+                SharedHmbVaultPath = ResolveSharedHmbVaultPath();
+
+            var binPath = FindHavenCppBinary();
+            var liveEngine = await ProbeHealthEngineAsync(configuredUrl, ct);
+            if (liveEngine != null)
+            {
+                ActiveLlmEngine = liveEngine;
+                if (liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase))
+                    await SyncHavenCppModelsDirectoryAsync(configuredUrl);
+                await EnsureBackendRegisteredAsync(
+                    liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase) ? "Haven C++ Local" : "Local LLM Engine",
+                    liveEngine.Contains("haven", StringComparison.OrdinalIgnoreCase) ? "haven_cpp" : "openai_compat",
+                    configuredUrl);
+                return new EngineControlResult(true, true, binPath != null, true, IsLlmManagedRunning, liveEngine, configuredUrl, binPath,
+                    $"LLM runtime '{liveEngine}' is already online at {configuredUrl}.");
+            }
+
+            if (string.IsNullOrEmpty(binPath))
+            {
+                return new EngineControlResult(false, false, false, false, false, "haven-cpp", configuredUrl, null,
+                    "haven-cpp binary (haven-server) was not found in HavenSuite/bin, PATH, or build folders.");
+            }
+
+            var profile = ProfileSystem();
+            var port = ExtractPort(configuredUrl, DefaultLlmPort);
+            var modelPath = FindLocalGgufModel();
+            var args = $"--host 127.0.0.1 --port {port}";
+            if (!string.IsNullOrEmpty(modelPath)) args += $" --model \"{modelPath}\"";
+            if (!string.IsNullOrEmpty(SharedHmbVaultPath)) args += $" --hmb \"{SharedHmbVaultPath}\"";
+            if (!string.IsNullOrEmpty(InternalApiKey)) args += $" --api-key \"{InternalApiKey}\"";
+            if (profile.HasCuda) args += " --gpu";
+
+            Console.WriteLine($"[haven-stack] On-demand launch of haven-cpp: {binPath} --host 127.0.0.1 --port {port} ...");
+            if (!TrySpawnProcess(binPath, args, Path.GetDirectoryName(binPath), out var spawned) || spawned == null)
+            {
+                return new EngineControlResult(false, false, true, false, false, "haven-cpp", configuredUrl, binPath,
+                    "Failed to spawn haven-cpp process.");
+            }
+
+            _llmProcess = spawned;
+            _llmDetached = true;
+            ActiveLlmEngine = "haven-cpp";
+
+            // Wait up to 12s for /health readiness
+            string? readyEngine = null;
+            for (int i = 0; i < 30; i++)
+            {
+                if (spawned.HasExited)
+                {
+                    var code = spawned.ExitCode;
+                    _llmProcess = null;
+                    return new EngineControlResult(false, false, true, false, false, "haven-cpp", configuredUrl, binPath,
+                        $"haven-cpp exited immediately with code {code}.");
+                }
+                readyEngine = await ProbeHealthEngineAsync(configuredUrl, ct);
+                if (readyEngine != null) break;
+                await Task.Delay(400, ct);
+            }
+
+            if (readyEngine != null)
+            {
+                ActiveLlmEngine = readyEngine;
+                await SyncHavenCppModelsDirectoryAsync(configuredUrl);
+                await EnsureBackendRegisteredAsync("Haven C++ Local", "haven_cpp", configuredUrl);
+                return new EngineControlResult(true, true, true, false, true, readyEngine, configuredUrl, binPath,
+                    $"Started haven-cpp ({readyEngine}) on {configuredUrl}.");
+            }
+
+            await EnsureBackendRegisteredAsync("Haven C++ Local", "haven_cpp", configuredUrl);
+            return new EngineControlResult(true, false, true, false, true, "haven-cpp", configuredUrl, binPath,
+                $"Launched haven-cpp (PID {spawned.Id}) — still loading weights on {configuredUrl}. Refresh in a moment.");
+        }
+        finally
+        {
+            _llmLaunchGate.Release();
+        }
+    }
+
+    public async Task<EngineControlResult> StartDiffusionEngineAsync(CancellationToken ct = default)
+    {
+        await _diffLaunchGate.WaitAsync(ct);
+        try
+        {
+            var configuredUrl = _config["HavenStack:DiffusionUrl"]?.Trim().TrimEnd('/');
+            var candidateUrls = new List<string>();
+            if (!string.IsNullOrWhiteSpace(configuredUrl)) candidateUrls.Add(configuredUrl);
+            foreach (var p in new[] { DefaultDiffusionPort, 1234, 8085 })
+            {
+                var u = $"http://127.0.0.1:{p}";
+                if (!candidateUrls.Contains(u, StringComparer.OrdinalIgnoreCase))
+                    candidateUrls.Add(u);
+            }
+
+            var binPath = FindHavenDiffusionBinary();
+            foreach (var url in candidateUrls)
+            {
+                var engine = await ProbeHealthEngineAsync(url, ct);
+                if (engine != null && engine.Contains("diffusion", StringComparison.OrdinalIgnoreCase))
+                {
+                    ActiveDiffusionUrl = url;
+                    ActiveDiffusionEngine = engine;
+                    return new EngineControlResult(true, true, binPath != null, true, IsDiffusionManagedRunning, engine, url, binPath,
+                        $"Diffusion runtime '{engine}' is already online at {url}.");
+                }
+            }
+
+            var port = _config.GetValue("HavenStack:DiffusionPort", ExtractPort(configuredUrl ?? "", DefaultDiffusionPort));
+            var targetUrl = $"http://127.0.0.1:{port}";
+            ActiveDiffusionUrl = targetUrl;
+
+            if (string.IsNullOrEmpty(binPath))
+            {
+                return new EngineControlResult(false, false, false, false, false, "haven-diffusion", targetUrl, null,
+                    "haven-diff-server binary was not found in HavenSuite/bin, PATH, or build folders.");
+            }
+
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrEmpty(SharedHmbVaultPath))
+                SharedHmbVaultPath = ResolveSharedHmbVaultPath();
+
+            var args = $"--host 127.0.0.1 --port {port}";
+            var modelsDir = ResolveFirstExistingDir(
+                _config["HavenStack:DiffusionModelsDir"],
+                Path.Combine(userProfile, "HavenSuite", "models", "diffusion"),
+                Path.Combine(userProfile, "stable-diffusion-cpp", "models"),
+                Path.Combine(userProfile, "HavenDiffusion", "models"));
+            var lorasDir = ResolveFirstExistingDir(
+                _config["HavenStack:DiffusionLorasDir"],
+                Path.Combine(userProfile, "HavenSuite", "models", "loras"),
+                Path.Combine(userProfile, "stable-diffusion-cpp", "models", "lora-models"),
+                Path.Combine(userProfile, "HavenDiffusion", "loras"));
+
+            if (!string.IsNullOrEmpty(modelsDir)) args += $" --models-dir \"{modelsDir}\"";
+            if (!string.IsNullOrEmpty(lorasDir)) args += $" --loras-dir \"{lorasDir}\"";
+            if (!string.IsNullOrEmpty(SharedHmbVaultPath)) args += $" --hmb \"{SharedHmbVaultPath}\"";
+
+            Console.WriteLine($"[haven-stack] On-demand launch of haven-diff-server: {binPath} {args}");
+            if (!TrySpawnProcess(binPath, args, Path.GetDirectoryName(binPath), out var spawned) || spawned == null)
+            {
+                return new EngineControlResult(false, false, true, false, false, "haven-diffusion", targetUrl, binPath,
+                    "Failed to spawn haven-diff-server process.");
+            }
+
+            _diffusionProcess = spawned;
+            _diffusionDetached = true;
+            ActiveDiffusionEngine = "haven-diffusion";
+
+            string? readyEngine = null;
+            for (int i = 0; i < 30; i++)
+            {
+                if (spawned.HasExited)
+                {
+                    var code = spawned.ExitCode;
+                    _diffusionProcess = null;
+                    return new EngineControlResult(false, false, true, false, false, "haven-diffusion", targetUrl, binPath,
+                        $"haven-diff-server exited immediately with code {code}.");
+                }
+                readyEngine = await ProbeHealthEngineAsync(targetUrl, ct);
+                if (readyEngine != null) break;
+                await Task.Delay(400, ct);
+            }
+
+            if (readyEngine != null)
+            {
+                ActiveDiffusionEngine = readyEngine;
+                return new EngineControlResult(true, true, true, false, true, readyEngine, targetUrl, binPath,
+                    $"Started haven-diffusion ({readyEngine}) on {targetUrl}.");
+            }
+
+            return new EngineControlResult(true, false, true, false, true, "haven-diffusion", targetUrl, binPath,
+                $"Launched haven-diff-server (PID {spawned.Id}) — still initializing on {targetUrl}. Refresh in a moment.");
+        }
+        finally
+        {
+            _diffLaunchGate.Release();
+        }
+    }
+
+    public EngineControlResult StopLlmEngine()
+    {
+        var binPath = FindHavenCppBinary();
+        if (!IsLlmManagedRunning)
+        {
+            return new EngineControlResult(false, false, binPath != null, false, false, ActiveLlmEngine, ActiveLlmUrl, binPath,
+                "haven-cpp is not managed by this Haven Server instance (externally running or already stopped).");
+        }
+        StopManagedProcess(ref _llmProcess, "LLM");
+        _llmDetached = false;
+        ActiveLlmEngine = "offline";
+        return new EngineControlResult(true, false, binPath != null, false, false, "haven-cpp", ActiveLlmUrl, binPath,
+            "Stopped managed haven-cpp runtime.");
+    }
+
+    public EngineControlResult StopDiffusionEngine()
+    {
+        var binPath = FindHavenDiffusionBinary();
+        if (!IsDiffusionManagedRunning)
+        {
+            return new EngineControlResult(false, false, binPath != null, false, false, ActiveDiffusionEngine, ActiveDiffusionUrl, binPath,
+                "haven-diff-server is not managed by this Haven Server instance (externally running or already stopped).");
+        }
+        StopManagedProcess(ref _diffusionProcess, "Diffusion");
+        _diffusionDetached = false;
+        ActiveDiffusionEngine = "offline";
+        return new EngineControlResult(true, false, binPath != null, false, false, "haven-diffusion", ActiveDiffusionUrl, binPath,
+            "Stopped managed haven-diff-server runtime.");
+    }
+
     public void StopLocalBackend()
     {
-        StopManagedProcess(ref _llmProcess, "LLM");
-        StopManagedProcess(ref _diffusionProcess, "Diffusion");
+        if (!_llmDetached) StopManagedProcess(ref _llmProcess, "LLM");
+        if (!_diffusionDetached) StopManagedProcess(ref _diffusionProcess, "Diffusion");
     }
 
     private static void StopManagedProcess(ref Process? proc, string label)

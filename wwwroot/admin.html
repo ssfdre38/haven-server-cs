@@ -382,11 +382,21 @@ select.form-input{cursor:pointer}
           <table class="kv-table">
             <tr>
               <td>LLM Runtime (haven-cpp)</td>
-              <td><span id="stack-llm-badge" class="badge badge-muted">Checking…</span> <span id="stack-llm-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
+              <td>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <div><span id="stack-llm-badge" class="badge badge-muted">Checking…</span> <span id="stack-llm-detail" class="mono txt-muted" style="margin-left:8px;">—</span></div>
+                  <div id="stack-llm-actions" style="display:flex;gap:6px;align-items:center;"></div>
+                </div>
+              </td>
             </tr>
             <tr>
               <td>Diffusion Runtime (haven-diffusion)</td>
-              <td><span id="stack-diff-badge" class="badge badge-muted">Checking…</span> <span id="stack-diff-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
+              <td>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <div><span id="stack-diff-badge" class="badge badge-muted">Checking…</span> <span id="stack-diff-detail" class="mono txt-muted" style="margin-left:8px;">—</span></div>
+                  <div id="stack-diff-actions" style="display:flex;gap:6px;align-items:center;"></div>
+                </div>
+              </td>
             </tr>
             <tr>
               <td>64-Bit HMB Memory Vault</td>
@@ -2215,10 +2225,17 @@ async function loadHavenStackStatus(syncFormInputs = false) {
     const llm = st.llm || {};
     const diff = st.diffusion || {};
     const hmb = st.hmb || {};
-    setStatusBadge('stack-llm-badge', llm.online ? 'success' : 'muted', llm.online ? 'ONLINE' : 'OFFLINE');
-    document.getElementById('stack-llm-detail').textContent = `${llm.engine || 'haven-cpp'} · ${llm.url || ''} · ${llm.model_count ?? 0} model(s)`;
-    setStatusBadge('stack-diff-badge', diff.online ? 'success' : 'muted', diff.online ? 'ONLINE' : 'OFFLINE');
-    document.getElementById('stack-diff-detail').textContent = `${diff.engine || 'haven-diffusion'} · ${diff.url || ''} · ${diff.model_count ?? 0} ckpt(s), ${diff.lora_count ?? 0} LoRA(s)`;
+    setStatusBadge('stack-llm-badge', llm.online ? 'success' : (llm.installed ? 'warn' : 'muted'), llm.online ? 'ONLINE' : (llm.installed ? 'OFFLINE' : 'NOT INSTALLED'));
+    document.getElementById('stack-llm-detail').textContent = llm.online
+      ? `${llm.engine || 'haven-cpp'} · ${llm.url || ''} · ${llm.model_count ?? 0} model(s)`
+      : (llm.installed ? `Installed locally · ${llm.url || ':11436'} standby` : 'Binary not detected in HavenSuite/bin or PATH');
+    renderStackEngineActions('stack-llm-actions', 'llm', 'haven.cpp', llm);
+
+    setStatusBadge('stack-diff-badge', diff.online ? 'success' : (diff.installed ? 'warn' : 'muted'), diff.online ? 'ONLINE' : (diff.installed ? 'OFFLINE' : 'NOT INSTALLED'));
+    document.getElementById('stack-diff-detail').textContent = diff.online
+      ? `${diff.engine || 'haven-diffusion'} · ${diff.url || ''} · ${diff.model_count ?? 0} ckpt(s), ${diff.lora_count ?? 0} LoRA(s)`
+      : (diff.installed ? `Installed locally · ${diff.url || ':1235'} standby` : 'Binary not detected in HavenSuite/bin or PATH');
+    renderStackEngineActions('stack-diff-actions', 'diffusion', 'haven-diffusion', diff);
     setStatusBadge('stack-hmb-badge', hmb.online ? 'success' : 'muted', hmb.online ? 'ONLINE' : 'OFFLINE');
     const hs = hmb.stats || {};
     document.getElementById('stack-hmb-detail').textContent = hmb.online
@@ -2236,6 +2253,46 @@ async function loadHavenStackStatus(syncFormInputs = false) {
     setStatusBadge('stack-diff-badge', 'warn', 'RETRY');
     setStatusBadge('stack-hmb-badge', 'warn', 'RETRY');
     loadAgyStatus(syncFormInputs);
+  }
+}
+
+function renderStackEngineActions(containerId, engineKey, label, info) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (info.online) {
+    el.innerHTML = info.managed
+      ? `<button class="btn btn-sm" onclick="controlHavenStackEngine('${engineKey}','stop',this,'${label}')">⏹ Stop</button>`
+      : `<span class="txt-muted" style="font-size:11px;">Shared daemon</span>`;
+    return;
+  }
+  if (info.can_start || info.installed) {
+    el.innerHTML = `<button class="btn btn-primary btn-sm" onclick="controlHavenStackEngine('${engineKey}','start',this,'${label}')">▶ Start ${label}</button>`;
+    return;
+  }
+  const url = info.download_url || 'https://github.com/ssfdre38';
+  el.innerHTML = `<a class="btn btn-sm" href="${url}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">⬇ Get ${label} ↗</a>`;
+}
+
+async function controlHavenStackEngine(engineKey, action, btn, label) {
+  const orig = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = action === 'start' ? `⏳ Starting ${label}…` : `⏳ Stopping ${label}…`;
+  }
+  try {
+    const resp = await fetch(`/api/stack/engines/${encodeURIComponent(engineKey)}/${action}`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {}
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || data.message || `HTTP ${resp.status}`);
+    }
+    if (typeof toast === 'function') toast(data.message || `${label} ${action} complete`);
+    await loadHavenStackStatus(false);
+  } catch (err) {
+    if (typeof toast === 'function') toast(`Failed to ${action} ${label}: ${err.message}`, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
   }
 }
 

@@ -78,6 +78,10 @@ public class HavenStackController : ControllerBase
         var llmOnline = llmEngineTask.Result != null;
         var diffOnline = diffHealthTask.Result != null;
         var hmbOnline = hmbStatsTask.Result != null;
+        var llmBinPath = _profiler.FindHavenCppBinary();
+        var diffBinPath = _profiler.FindHavenDiffusionBinary();
+        var llmInstalled = !string.IsNullOrEmpty(llmBinPath);
+        var diffInstalled = !string.IsNullOrEmpty(diffBinPath);
 
         return Ok(new
         {
@@ -91,15 +95,25 @@ public class HavenStackController : ControllerBase
             llm = new
             {
                 online = llmOnline,
+                installed = llmInstalled,
+                can_start = !llmOnline && llmInstalled,
+                managed = _profiler.IsLlmManagedRunning,
                 engine = llmEngineTask.Result ?? _profiler.ActiveLlmEngine,
                 url = IsAdmin ? _profiler.ActiveLlmUrl : "",
+                binary_path = IsAdmin ? llmBinPath : null,
+                download_url = "https://github.com/ssfdre38/haven-cpp/releases",
                 model_count = llmModelCountTask.Result
             },
             diffusion = new
             {
                 online = diffOnline,
+                installed = diffInstalled,
+                can_start = !diffOnline && diffInstalled,
+                managed = _profiler.IsDiffusionManagedRunning,
                 engine = diffOnline ? "haven-diffusion" : _profiler.ActiveDiffusionEngine,
                 url = IsAdmin ? _profiler.ActiveDiffusionUrl : "",
+                binary_path = IsAdmin ? diffBinPath : null,
+                download_url = "https://github.com/ssfdre38/haven-diffusion-cpp/releases",
                 model_count = diffModelsTask.Result.Count,
                 lora_count = diffLorasTask.Result.Count,
                 health = IsAdmin ? diffHealthTask.Result : null
@@ -110,6 +124,67 @@ public class HavenStackController : ControllerBase
                 stats = IsAdmin ? hmbStatsTask.Result : null
             },
             agy = IsAdmin ? _agy.GetStatusSnapshot() : _agy.GetPublicStatusSnapshot()
+        });
+    }
+
+    [Authorize]
+    [HttpPost("stack/engines/{engine}/start")]
+    public async Task<IActionResult> StartStackEngine(string engine, CancellationToken ct)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges are required to start local AI engines." });
+
+        var key = (engine ?? "").Trim().ToLowerInvariant();
+        EngineControlResult result = key switch
+        {
+            "llm" or "haven-cpp" or "haven_cpp" or "haven-server" => await _profiler.StartLlmEngineAsync(ct),
+            "diffusion" or "haven-diffusion" or "haven_diffusion" or "haven-diff-server" => await _profiler.StartDiffusionEngineAsync(ct),
+            _ => new EngineControlResult(false, false, false, false, false, key, "", null,
+                $"Unknown engine '{engine}'. Expected 'llm' (haven-cpp) or 'diffusion' (haven-diffusion).")
+        };
+
+        var statusCode = result.Ok ? 200 : (!result.Installed && key is "llm" or "haven-cpp" or "haven_cpp" or "haven-server" or "diffusion" or "haven-diffusion" or "haven_diffusion" or "haven-diff-server" ? 404 : 400);
+        return StatusCode(statusCode, new
+        {
+            ok = result.Ok,
+            online = result.Online,
+            installed = result.Installed,
+            already_running = result.AlreadyRunning,
+            managed = result.Managed,
+            engine = result.Engine,
+            url = result.Url,
+            binary_path = result.BinaryPath,
+            message = result.Message,
+            error = result.Ok ? null : result.Message
+        });
+    }
+
+    [Authorize]
+    [HttpPost("stack/engines/{engine}/stop")]
+    public IActionResult StopStackEngine(string engine)
+    {
+        if (!IsAdmin)
+            return StatusCode(403, new { ok = false, error = "Administrator privileges are required to stop local AI engines." });
+
+        var key = (engine ?? "").Trim().ToLowerInvariant();
+        EngineControlResult result = key switch
+        {
+            "llm" or "haven-cpp" or "haven_cpp" or "haven-server" => _profiler.StopLlmEngine(),
+            "diffusion" or "haven-diffusion" or "haven_diffusion" or "haven-diff-server" => _profiler.StopDiffusionEngine(),
+            _ => new EngineControlResult(false, false, false, false, false, key, "", null,
+                $"Unknown engine '{engine}'. Expected 'llm' (haven-cpp) or 'diffusion' (haven-diffusion).")
+        };
+
+        return StatusCode(result.Ok ? 200 : 409, new
+        {
+            ok = result.Ok,
+            online = result.Online,
+            installed = result.Installed,
+            managed = result.Managed,
+            engine = result.Engine,
+            url = result.Url,
+            message = result.Message,
+            error = result.Ok ? null : result.Message
         });
     }
 
