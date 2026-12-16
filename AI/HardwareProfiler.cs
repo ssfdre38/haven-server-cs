@@ -42,13 +42,17 @@ public class HardwareProfiler
     private readonly BackendManager? _backends;
     private Process? _llmProcess;
     private Process? _diffusionProcess;
+    private Process? _voiceProcess;
     private bool _llmDetached;
     private bool _diffusionDetached;
+    private bool _voiceDetached;
     private readonly SemaphoreSlim _llmLaunchGate = new(1, 1);
     private readonly SemaphoreSlim _diffLaunchGate = new(1, 1);
+    private readonly SemaphoreSlim _voiceLaunchGate = new(1, 1);
     private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromSeconds(2) };
     private const int DefaultLlmPort = 11436;
     private const int DefaultDiffusionPort = 1235;
+    private const int DefaultVoicePort = 11440;
 
     public HardwareProfile? LastProfile { get; private set; }
     private DateTimeOffset _lastProfiledAt = DateTimeOffset.MinValue;
@@ -56,10 +60,13 @@ public class HardwareProfiler
     public string ActiveLlmEngine { get; private set; } = "offline";
     public string ActiveDiffusionUrl { get; private set; } = $"http://127.0.0.1:{DefaultDiffusionPort}";
     public string ActiveDiffusionEngine { get; private set; } = "offline";
+    public string ActiveVoiceUrl { get; private set; } = $"http://127.0.0.1:{DefaultVoicePort}";
+    public string ActiveVoiceEngine { get; private set; } = "offline";
     public string SharedHmbVaultPath { get; private set; } = "";
     public string? InternalApiKey => _config["HavenStack:InternalApiKey"]?.Trim() is { Length: > 0 } k ? k : null;
     public bool IsLlmManagedRunning => IsProcessAlive(_llmProcess);
     public bool IsDiffusionManagedRunning => IsProcessAlive(_diffusionProcess);
+    public bool IsVoiceManagedRunning => IsProcessAlive(_voiceProcess);
 
     private static bool IsProcessAlive(Process? p)
     {
@@ -711,6 +718,116 @@ public class HardwareProfiler
             ?? FindExecutable(isWin ? "haven-diffusion.exe" : "haven-diffusion", extraDirs);
     }
 
+    public string? FindHavenVoiceBinary()
+    {
+        var configured = _config["HavenStack:VoiceBinaryPath"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+            return configured;
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        var extraDirs = new[]
+        {
+            Path.Combine(userProfile, "HavenSuite", "bin"),
+            Path.Combine(localAppData, "Programs", "Haven Suite", "bin"),
+            Path.Combine(localAppData, "Programs", "Haven Voice"),
+            Path.Combine(userProfile, "source", "haven-voice-cpp", "build", "Release"),
+            Path.Combine(userProfile, "source", "haven-voice-cpp", "build"),
+            Path.Combine(userProfile, "source", "haven-voice-cpp"),
+            Path.Combine(userProfile, "HavenVoice")
+        };
+
+        return FindExecutable(isWin ? "haven-voice-server.exe" : "haven-voice-server", extraDirs)
+            ?? FindExecutable(isWin ? "haven-voice.exe" : "haven-voice", extraDirs);
+    }
+
+    public async Task<EngineControlResult> StartVoiceEngineAsync(CancellationToken ct = default)
+    {
+        await _voiceLaunchGate.WaitAsync(ct);
+        try
+        {
+            var configuredUrl = (_config["Voice:HavenVoiceUrl"] ?? _config["HavenStack:VoiceUrl"] ?? ActiveVoiceUrl ?? $"http://127.0.0.1:{DefaultVoicePort}").TrimEnd('/');
+            ActiveVoiceUrl = configuredUrl;
+
+            var binPath = FindHavenVoiceBinary();
+            var liveEngine = await ProbeHealthEngineAsync(configuredUrl, ct);
+            if (liveEngine != null)
+            {
+                ActiveVoiceEngine = liveEngine;
+                return new EngineControlResult(true, true, binPath != null, true, IsVoiceManagedRunning, liveEngine, configuredUrl, binPath,
+                    $"Voice runtime '{liveEngine}' is already online at {configuredUrl}.");
+            }
+
+            if (string.IsNullOrEmpty(binPath))
+            {
+                return new EngineControlResult(false, false, false, false, false, "haven-voice", configuredUrl, null,
+                    "haven-voice-server binary was not found in HavenSuite/bin, PATH, or build folders.");
+            }
+
+            var port = ExtractPort(configuredUrl, DefaultVoicePort);
+            var args = $"--host 127.0.0.1 --port {port}";
+            var voiceDir = _config["HavenStack:VoiceModelsDir"]?.Trim();
+            if (!string.IsNullOrWhiteSpace(voiceDir) && Directory.Exists(voiceDir))
+                args += $" --models-dir \"{voiceDir}\"";
+
+            Console.WriteLine($"[haven-stack] On-demand launch of haven-voice-server: {binPath} {args}");
+            if (!TrySpawnProcess(binPath, args, Path.GetDirectoryName(binPath), out var spawned) || spawned == null)
+            {
+                return new EngineControlResult(false, false, true, false, false, "haven-voice", configuredUrl, binPath,
+                    "Failed to spawn haven-voice-server process.");
+            }
+
+            _voiceProcess = spawned;
+            _voiceDetached = true;
+            ActiveVoiceEngine = "haven-voice";
+
+            string? readyEngine = null;
+            for (int i = 0; i < 30; i++)
+            {
+                if (spawned.HasExited)
+                {
+                    var code = spawned.ExitCode;
+                    _voiceProcess = null;
+                    return new EngineControlResult(false, false, true, false, false, "haven-voice", configuredUrl, binPath,
+                        $"haven-voice-server exited immediately with code {code}.");
+                }
+                readyEngine = await ProbeHealthEngineAsync(configuredUrl, ct);
+                if (readyEngine != null) break;
+                await Task.Delay(350, ct);
+            }
+
+            if (readyEngine != null)
+            {
+                ActiveVoiceEngine = readyEngine;
+                return new EngineControlResult(true, true, true, false, true, readyEngine, configuredUrl, binPath,
+                    $"Started haven-voice ({readyEngine}) on {configuredUrl}.");
+            }
+
+            return new EngineControlResult(true, false, true, false, true, "haven-voice", configuredUrl, binPath,
+                $"Launched haven-voice-server (PID {spawned.Id}) — initializing Kokoro-82M weights on {configuredUrl}.");
+        }
+        finally
+        {
+            _voiceLaunchGate.Release();
+        }
+    }
+
+    public EngineControlResult StopVoiceEngine()
+    {
+        var binPath = FindHavenVoiceBinary();
+        if (!IsVoiceManagedRunning)
+        {
+            return new EngineControlResult(false, false, binPath != null, false, false, ActiveVoiceEngine, ActiveVoiceUrl, binPath,
+                "haven-voice-server is not managed by this Haven Server instance (externally running or already stopped).");
+        }
+        StopManagedProcess(ref _voiceProcess, "Voice");
+        _voiceDetached = false;
+        ActiveVoiceEngine = "offline";
+        return new EngineControlResult(true, false, binPath != null, false, false, "haven-voice", ActiveVoiceUrl, binPath,
+            "Stopped managed haven-voice-server runtime.");
+    }
+
     public async Task<EngineControlResult> StartLlmEngineAsync(CancellationToken ct = default)
     {
         await _llmLaunchGate.WaitAsync(ct);
@@ -931,6 +1048,7 @@ public class HardwareProfiler
     {
         if (!_llmDetached) StopManagedProcess(ref _llmProcess, "LLM");
         if (!_diffusionDetached) StopManagedProcess(ref _diffusionProcess, "Diffusion");
+        if (!_voiceDetached) StopManagedProcess(ref _voiceProcess, "Voice");
     }
 
     private static void StopManagedProcess(ref Process? proc, string label)

@@ -65,6 +65,10 @@ public sealed class VoiceServiceTests
                         {
                             respBody = Encoding.UTF8.GetBytes("{\"ok\":true,\"service\":\"vocal-forge\",\"version\":\"0.3.0\"}");
                         }
+                        else if (path == "/health")
+                        {
+                            respBody = Encoding.UTF8.GetBytes("{\"ok\":true,\"engine\":\"haven-voice\",\"model_loaded\":true,\"voices_count\":54,\"custom_presets_count\":5}");
+                        }
                         else if (path == "/v1/audio/voices")
                         {
                             respBody = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
@@ -112,6 +116,7 @@ public sealed class VoiceServiceTests
         var cfg = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
+                ["Voice:HavenVoiceUrl"] = "off",
                 ["Voice:VocalForgeUrl"] = $"http://127.0.0.1:{mock.Port}",
                 ["Voice:TtsVoice"] = "ash"
             })
@@ -142,17 +147,56 @@ public sealed class VoiceServiceTests
     }
 
     [Fact]
+    public async Task VoiceService_AutoDetectsHavenVoice_Priority1_ListsVoices_AndSynthesizes()
+    {
+        await using var mock = new MockVocalForgeServer();
+        var cfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Voice:HavenVoiceUrl"] = $"http://127.0.0.1:{mock.Port}",
+                ["Voice:VocalForgeUrl"] = "off",
+                ["Voice:TtsVoice"] = "ash"
+            })
+            .Build();
+
+        var svc = new VoiceService(cfg, NullLogger<VoiceService>.Instance, new SimpleHttpClientFactory());
+
+        var statusJson = JsonSerializer.Serialize(await svc.GetStatusSnapshotAsync());
+        Assert.Contains("\"haven_voice_online\":true", statusJson);
+        Assert.Contains("\"tts_engine\":\"haven_voice\"", statusJson);
+
+        var voicesJson = JsonSerializer.Serialize(await svc.GetAvailableVoicesAsync());
+        Assert.Contains("\"ash\"", voicesJson);
+        Assert.Contains("\"af_heart\"", voicesJson);
+
+        var res = await svc.SynthesizeAsync("Hello Daniel, Haven Voice C++20 online!", preferOpusOgg: false, voice: "ash", speed: 1.05f);
+        Assert.True(res.Ok);
+        Assert.Equal("haven_voice", res.Engine);
+        Assert.Equal("audio/wav", res.MimeType);
+        Assert.NotNull(res.AudioBytes);
+        Assert.True(res.AudioBytes!.Length >= 64);
+
+        Assert.NotNull(mock.LastSpeechBody);
+        using var reqDoc = JsonDocument.Parse(mock.LastSpeechBody!);
+        Assert.Equal("ash", reqDoc.RootElement.GetProperty("voice").GetString());
+        Assert.InRange(reqDoc.RootElement.GetProperty("speed").GetSingle(), 1.04f, 1.06f);
+    }
+
+    [Fact]
     public async Task VoiceService_DisabledVocalForgeUrl_SkipsProbeCleanly()
     {
         var cfg = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
+                ["Voice:HavenVoiceUrl"] = "off",
                 ["Voice:VocalForgeUrl"] = "off"
             })
             .Build();
 
         var svc = new VoiceService(cfg, NullLogger<VoiceService>.Instance, new SimpleHttpClientFactory());
+        Assert.Equal("", svc.HavenVoiceUrl);
         Assert.Equal("", svc.VocalForgeUrl);
+        Assert.False(await svc.IsHavenVoiceOnlineAsync());
         Assert.False(await svc.IsVocalForgeOnlineAsync());
     }
 }

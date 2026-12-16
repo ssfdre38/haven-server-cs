@@ -1086,7 +1086,7 @@ async function refreshMemoryVaultStats() {
 }
 
 async function startHavenEngineFromChat(engineKey, btn, onReady) {
-  const label = engineKey === 'diffusion' ? 'haven-diffusion' : 'haven.cpp';
+  const label = engineKey === 'diffusion' ? 'haven-diffusion' : (engineKey === 'voice' ? 'haven-voice' : 'haven.cpp');
   const orig = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = `⏳ Starting ${label}…`; }
   try {
@@ -1182,7 +1182,9 @@ async function detectVoiceCapabilities() {
     if (statusRes.ok) _voiceCaps = await statusRes.json();
     const lbl = document.getElementById('voice-speak-label');
     if (lbl && _voiceCaps.tts_engine) {
-      const eng = _voiceCaps.tts_engine === 'vocal_forge' ? 'Vocal Forge (Kokoro-82M Neural)' : _voiceCaps.tts_engine;
+      const eng = _voiceCaps.tts_engine === 'haven_voice'
+        ? 'Haven Voice C++20 (Kokoro-82M Neural)'
+        : (_voiceCaps.tts_engine === 'vocal_forge' ? 'Vocal Forge (Kokoro-82M Neural)' : _voiceCaps.tts_engine);
       lbl.title = `Speak assistant replies aloud via local TTS (${eng})`;
     }
     if (voicesRes.ok) {

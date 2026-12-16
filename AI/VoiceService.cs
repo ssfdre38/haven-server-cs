@@ -30,6 +30,9 @@ public sealed class VoiceService
     private readonly SemaphoreSlim _vfProbeLock = new(1, 1);
     private DateTime _vfProbeCheckedUtc = DateTime.MinValue;
     private bool _vfOnline;
+    private readonly SemaphoreSlim _hvProbeLock = new(1, 1);
+    private DateTime _hvProbeCheckedUtc = DateTime.MinValue;
+    private bool _hvOnline;
 
     public string? FfmpegPath { get; }
     public string? WhisperCliPath { get; }
@@ -39,6 +42,19 @@ public sealed class VoiceService
     public string SttUrl => _config["Voice:SttUrl"]?.Trim() ?? "";
     public string TtsUrl => _config["Voice:TtsUrl"]?.Trim() ?? "";
     public string DefaultTtsVoice => _config["Voice:TtsVoice"]?.Trim() is { Length: > 0 } v ? v : "ash";
+
+    public string HavenVoiceUrl
+    {
+        get
+        {
+            var raw = (_config["Voice:HavenVoiceUrl"] ?? _config["HavenStack:VoiceUrl"])?.Trim();
+            if (string.Equals(raw, "off", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "disabled", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "none", StringComparison.OrdinalIgnoreCase))
+                return "";
+            return string.IsNullOrWhiteSpace(raw) ? "http://127.0.0.1:11440" : raw.TrimEnd('/');
+        }
+    }
 
     public string VocalForgeUrl
     {
@@ -54,7 +70,7 @@ public sealed class VoiceService
     }
 
     public bool HasLocalStt => !string.IsNullOrWhiteSpace(SttUrl) || (!string.IsNullOrWhiteSpace(WhisperCliPath) && !string.IsNullOrWhiteSpace(WhisperModelPath));
-    public bool HasLocalTts => !string.IsNullOrWhiteSpace(TtsUrl) || _vfOnline || (!string.IsNullOrWhiteSpace(PiperPath) && !string.IsNullOrWhiteSpace(PiperModelPath)) || HasNativeOsTts;
+    public bool HasLocalTts => !string.IsNullOrWhiteSpace(TtsUrl) || _hvOnline || _vfOnline || (!string.IsNullOrWhiteSpace(PiperPath) && !string.IsNullOrWhiteSpace(PiperModelPath)) || HasNativeOsTts;
 
     private bool HasNativeOsTts =>
         RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
@@ -68,6 +84,7 @@ public sealed class VoiceService
 
     public string ActiveTtsEngine =>
         !string.IsNullOrWhiteSpace(TtsUrl) ? "http_tts"
+        : _hvOnline ? "haven_voice"
         : _vfOnline ? "vocal_forge"
         : (!string.IsNullOrWhiteSpace(PiperPath) && !string.IsNullOrWhiteSpace(PiperModelPath)) ? "piper"
         : RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "windows_sapi"
@@ -142,6 +159,60 @@ public sealed class VoiceService
         return null;
     }
 
+    public async Task<bool> IsHavenVoiceOnlineAsync(CancellationToken ct = default, bool forceRefresh = false)
+    {
+        var baseUrl = HavenVoiceUrl;
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            _hvOnline = false;
+            return false;
+        }
+
+        if (!forceRefresh && (DateTime.UtcNow - _hvProbeCheckedUtc) < TimeSpan.FromSeconds(10))
+            return _hvOnline;
+
+        await _hvProbeLock.WaitAsync(ct);
+        try
+        {
+            if (!forceRefresh && (DateTime.UtcNow - _hvProbeCheckedUtc) < TimeSpan.FromSeconds(10))
+                return _hvOnline;
+
+            bool reachable = false;
+            try
+            {
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromMilliseconds(650));
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/health");
+                AttachHavenVoiceAuth(req);
+                using var resp = await _http.SendAsync(req, probeCts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var body = await resp.Content.ReadAsStringAsync(probeCts.Token);
+                    reachable = body.Contains("haven-voice", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+                reachable = false;
+            }
+
+            _hvOnline = reachable;
+            _hvProbeCheckedUtc = DateTime.UtcNow;
+            return reachable;
+        }
+        finally
+        {
+            _hvProbeLock.Release();
+        }
+    }
+
+    private void AttachHavenVoiceAuth(HttpRequestMessage req)
+    {
+        var apiKey = _config["Voice:HavenVoiceApiKey"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(apiKey))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+    }
+
     public async Task<bool> IsVocalForgeOnlineAsync(CancellationToken ct = default, bool forceRefresh = false)
     {
         var baseUrl = VocalForgeUrl;
@@ -203,6 +274,8 @@ public sealed class VoiceService
         tts_available = HasLocalTts,
         tts_engine = ActiveTtsEngine,
         default_voice = DefaultTtsVoice,
+        haven_voice_url = HavenVoiceUrl,
+        haven_voice_online = _hvOnline,
         vocal_forge_url = VocalForgeUrl,
         vocal_forge_online = _vfOnline,
         ffmpeg_available = !string.IsNullOrWhiteSpace(FfmpegPath),
@@ -214,12 +287,72 @@ public sealed class VoiceService
     public async Task<object> GetStatusSnapshotAsync(CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(TtsUrl))
-            await IsVocalForgeOnlineAsync(ct);
+        {
+            await IsHavenVoiceOnlineAsync(ct);
+            if (!_hvOnline) await IsVocalForgeOnlineAsync(ct);
+        }
         return GetStatusSnapshot();
     }
 
     public async Task<object> GetAvailableVoicesAsync(CancellationToken ct = default)
     {
+        // Priority 1: Bare-metal standalone haven-voice-server (:11440)
+        bool hvOnline = string.IsNullOrWhiteSpace(TtsUrl) && await IsHavenVoiceOnlineAsync(ct);
+        if (hvOnline)
+        {
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(TimeSpan.FromSeconds(3));
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{HavenVoiceUrl}/v1/audio/voices");
+                AttachHavenVoiceAuth(req);
+                using var resp = await _http.SendAsync(req, cts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var raw = await resp.Content.ReadAsStringAsync(cts.Token);
+                    using var doc = JsonDocument.Parse(raw);
+                    var voices = new List<string>();
+                    if (doc.RootElement.TryGetProperty("voices", out var vArr) && vArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in vArr.EnumerateArray())
+                        {
+                            var s = el.GetString();
+                            if (!string.IsNullOrWhiteSpace(s)) voices.Add(s);
+                        }
+                    }
+                    var presets = new List<object>();
+                    if (doc.RootElement.TryGetProperty("presets", out var pArr) && pArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in pArr.EnumerateArray())
+                        {
+                            var name = el.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                            if (string.IsNullOrWhiteSpace(name)) continue;
+                            var recipe = el.TryGetProperty("recipe", out var rEl) ? rEl.GetString() : "";
+                            var notes = el.TryGetProperty("notes", out var ntEl) ? ntEl.GetString() : "";
+                            presets.Add(new { name, recipe = recipe ?? "", notes = notes ?? "" });
+                        }
+                    }
+                    return new
+                    {
+                        ok = true,
+                        tts_engine = "haven_voice",
+                        haven_voice_online = true,
+                        haven_voice_url = HavenVoiceUrl,
+                        vocal_forge_online = _vfOnline,
+                        vocal_forge_url = VocalForgeUrl,
+                        neural_installed = true,
+                        default_voice = DefaultTtsVoice,
+                        voices = voices.Count > 0 ? voices : new List<string> { DefaultTtsVoice },
+                        presets
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.LogDebug(ex, "[voice] Failed to list voices from haven-voice at {Url}", HavenVoiceUrl);
+            }
+        }
+
         bool vfOnline = string.IsNullOrWhiteSpace(TtsUrl) && await IsVocalForgeOnlineAsync(ct);
         if (vfOnline)
         {
@@ -434,7 +567,53 @@ public sealed class VoiceService
             }
         }
 
-        // 2. Auto-detected local Vocal Forge Studio (Kokoro-82M ONNX + saved companion voice blends)
+        // 2. Bare-metal standalone haven-voice-server (:11440, ISO C++20 Kokoro-82M + Vocal Forge presets)
+        if (!string.IsNullOrWhiteSpace(HavenVoiceUrl) && await IsHavenVoiceOnlineAsync(ct))
+        {
+            try
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    model = "haven-voice",
+                    voice = effectiveVoice,
+                    input = clean,
+                    speed = effectiveSpeed,
+                    response_format = "wav"
+                });
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{HavenVoiceUrl}/v1/audio/speech")
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                AttachHavenVoiceAuth(req);
+                using var resp = await _http.SendAsync(req, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var wavBytes = await resp.Content.ReadAsByteArrayAsync(ct);
+                    if (wavBytes.Length > 44)
+                    {
+                        if (preferOpusOgg && !string.IsNullOrWhiteSpace(FfmpegPath))
+                        {
+                            var oggBytes = await TryTranscodeWavToOpusAsync(wavBytes, ct);
+                            if (oggBytes is { Length: > 0 })
+                                return new VoiceSpeakResult(true, oggBytes, "audio/ogg; codecs=opus", "haven_voice");
+                        }
+                        return new VoiceSpeakResult(true, wavBytes, "audio/wav", "haven_voice");
+                    }
+                }
+                else
+                {
+                    _log.LogWarning("[voice] haven-voice returned HTTP {Status}; falling back.", (int)resp.StatusCode);
+                }
+            }
+            catch (Exception ex)
+            {
+                _hvOnline = false;
+                _hvProbeCheckedUtc = DateTime.UtcNow;
+                _log.LogWarning(ex, "[voice] haven-voice unreachable during synthesis; falling back.");
+            }
+        }
+
+        // 3. Auto-detected local Vocal Forge Studio (Kokoro-82M ONNX + saved companion voice blends)
         if (!string.IsNullOrWhiteSpace(VocalForgeUrl) && await IsVocalForgeOnlineAsync(ct))
         {
             try

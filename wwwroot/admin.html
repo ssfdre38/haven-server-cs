@@ -399,6 +399,15 @@ select.form-input{cursor:pointer}
               </td>
             </tr>
             <tr>
+              <td>Voice Runtime (haven-voice)</td>
+              <td>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <div><span id="stack-voice-badge" class="badge badge-muted">Checking…</span> <span id="stack-voice-detail" class="mono txt-muted" style="margin-left:8px;">—</span></div>
+                  <div id="stack-voice-actions" style="display:flex;gap:6px;align-items:center;"></div>
+                </div>
+              </td>
+            </tr>
+            <tr>
               <td>64-Bit HMB Memory Vault</td>
               <td><span id="stack-hmb-badge" class="badge badge-muted">Checking…</span> <span id="stack-hmb-detail" class="mono txt-muted" style="margin-left:8px;">—</span></td>
             </tr>
@@ -2224,6 +2233,7 @@ async function loadHavenStackStatus(syncFormInputs = false) {
     const st = await resp.json();
     const llm = st.llm || {};
     const diff = st.diffusion || {};
+    const voice = st.voice || {};
     const hmb = st.hmb || {};
     setStatusBadge('stack-llm-badge', llm.online ? 'success' : (llm.installed ? 'warn' : 'muted'), llm.online ? 'ONLINE' : (llm.installed ? 'OFFLINE' : 'NOT INSTALLED'));
     document.getElementById('stack-llm-detail').textContent = llm.online
@@ -2236,6 +2246,15 @@ async function loadHavenStackStatus(syncFormInputs = false) {
       ? `${diff.engine || 'haven-diffusion'} · ${diff.url || ''} · ${diff.model_count ?? 0} ckpt(s), ${diff.lora_count ?? 0} LoRA(s)`
       : (diff.installed ? `Installed locally · ${diff.url || ':1235'} standby` : 'Binary not detected in HavenSuite/bin or PATH');
     renderStackEngineActions('stack-diff-actions', 'diffusion', 'haven-diffusion', diff);
+
+    setStatusBadge('stack-voice-badge', voice.online ? 'success' : (voice.installed ? 'warn' : 'muted'), voice.online ? 'ONLINE' : (voice.installed ? 'OFFLINE' : 'NOT INSTALLED'));
+    const vDetail = document.getElementById('stack-voice-detail');
+    if (vDetail) {
+      vDetail.textContent = voice.online
+        ? `${voice.engine || 'haven-voice'} · ${voice.url || ':11440'} · 24 kHz Neural Kokoro-82M`
+        : (voice.installed ? `Installed locally · ${voice.url || ':11440'} standby` : 'Binary not detected in HavenSuite/bin or PATH');
+    }
+    renderStackEngineActions('stack-voice-actions', 'voice', 'haven-voice', voice);
     setStatusBadge('stack-hmb-badge', hmb.online ? 'success' : 'muted', hmb.online ? 'ONLINE' : 'OFFLINE');
     const hs = hmb.stats || {};
     document.getElementById('stack-hmb-detail').textContent = hmb.online

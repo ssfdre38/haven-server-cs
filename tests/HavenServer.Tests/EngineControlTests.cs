@@ -32,7 +32,8 @@ public sealed class EngineControlTests
             ["Database:Path"] = Path.Combine(tempDir, "test.db"),
             ["HavenStack:AutoStart"] = "false",
             ["HavenStack:LlmUrl"] = "http://127.0.0.1:19991",
-            ["HavenStack:DiffusionUrl"] = "http://127.0.0.1:19992"
+            ["HavenStack:DiffusionUrl"] = "http://127.0.0.1:19992",
+            ["HavenStack:VoiceUrl"] = "http://127.0.0.1:19993"
         };
         if (extraConfig != null)
         {
@@ -74,20 +75,25 @@ public sealed class EngineControlTests
         {
             var fakeLlm = Path.Combine(tempDir, "haven-server-custom.exe");
             var fakeDiff = Path.Combine(tempDir, "haven-diff-custom.exe");
+            var fakeVoice = Path.Combine(tempDir, "haven-voice-custom.exe");
             File.WriteAllText(fakeLlm, "stub");
             File.WriteAllText(fakeDiff, "stub");
+            File.WriteAllText(fakeVoice, "stub");
 
             var (profiler, _, stackDir) = CreateTestStack(new Dictionary<string, string?>
             {
                 ["HavenStack:LlmBinaryPath"] = fakeLlm,
-                ["HavenStack:DiffusionBinaryPath"] = fakeDiff
+                ["HavenStack:DiffusionBinaryPath"] = fakeDiff,
+                ["HavenStack:VoiceBinaryPath"] = fakeVoice
             });
             try
             {
                 Assert.Equal(fakeLlm, profiler.FindHavenCppBinary());
                 Assert.Equal(fakeDiff, profiler.FindHavenDiffusionBinary());
+                Assert.Equal(fakeVoice, profiler.FindHavenVoiceBinary());
                 Assert.False(profiler.IsLlmManagedRunning);
                 Assert.False(profiler.IsDiffusionManagedRunning);
+                Assert.False(profiler.IsVoiceManagedRunning);
             }
             finally
             {
@@ -132,6 +138,9 @@ public sealed class EngineControlTests
 
             var stopDiffRes = Assert.IsType<ObjectResult>(controller.StopStackEngine("diffusion"));
             Assert.Equal(409, stopDiffRes.StatusCode);
+
+            var stopVoiceRes = Assert.IsType<ObjectResult>(controller.StopStackEngine("voice"));
+            Assert.Equal(409, stopVoiceRes.StatusCode);
         }
         finally
         {
@@ -150,6 +159,7 @@ public sealed class EngineControlTests
             using var doc = JsonDocument.Parse(json);
             var llm = doc.RootElement.GetProperty("llm");
             var diff = doc.RootElement.GetProperty("diffusion");
+            var voice = doc.RootElement.GetProperty("voice");
 
             Assert.True(llm.TryGetProperty("installed", out _));
             Assert.True(llm.TryGetProperty("can_start", out _));
@@ -160,6 +170,11 @@ public sealed class EngineControlTests
             Assert.True(diff.TryGetProperty("can_start", out _));
             Assert.True(diff.TryGetProperty("managed", out _));
             Assert.True(diff.TryGetProperty("download_url", out _));
+
+            Assert.True(voice.TryGetProperty("installed", out _));
+            Assert.True(voice.TryGetProperty("can_start", out _));
+            Assert.True(voice.TryGetProperty("managed", out _));
+            Assert.True(voice.TryGetProperty("download_url", out _));
         }
         finally
         {

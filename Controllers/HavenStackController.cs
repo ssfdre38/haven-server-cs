@@ -68,20 +68,24 @@ public class HavenStackController : ControllerBase
     {
         var llmEngineTask = SafeProbeAsync(() => _profiler.ProbeHealthEngineAsync(_profiler.ActiveLlmUrl, ct), null);
         var diffHealthTask = SafeProbeAsync(() => _diffusion.GetHealthAsync(ct), null);
+        var voiceEngineTask = SafeProbeAsync(() => _profiler.ProbeHealthEngineAsync(_profiler.ActiveVoiceUrl, ct), null);
         var hmbStatsTask = SafeProbeAsync(() => _hmb.GetStatsAsync(ct), null);
         var llmModelCountTask = SafeProbeAsync(async () => (await _backends.ListAllModels(perBackendTimeoutMs: 1200, wakeAgy: false)).Count, 0);
         var diffModelsTask = SafeProbeAsync(() => _diffusion.ListModelsAsync(ct), new List<string>());
         var diffLorasTask = SafeProbeAsync(() => _diffusion.ListLorasAsync(ct), new List<string>());
 
-        await Task.WhenAll(llmEngineTask, diffHealthTask, hmbStatsTask, llmModelCountTask, diffModelsTask, diffLorasTask);
+        await Task.WhenAll(llmEngineTask, diffHealthTask, voiceEngineTask, hmbStatsTask, llmModelCountTask, diffModelsTask, diffLorasTask);
 
         var llmOnline = llmEngineTask.Result != null;
         var diffOnline = diffHealthTask.Result != null;
+        var voiceOnline = voiceEngineTask.Result != null;
         var hmbOnline = hmbStatsTask.Result != null;
         var llmBinPath = _profiler.FindHavenCppBinary();
         var diffBinPath = _profiler.FindHavenDiffusionBinary();
+        var voiceBinPath = _profiler.FindHavenVoiceBinary();
         var llmInstalled = !string.IsNullOrEmpty(llmBinPath);
         var diffInstalled = !string.IsNullOrEmpty(diffBinPath);
+        var voiceInstalled = !string.IsNullOrEmpty(voiceBinPath);
 
         return Ok(new
         {
@@ -118,6 +122,17 @@ public class HavenStackController : ControllerBase
                 lora_count = diffLorasTask.Result.Count,
                 health = IsAdmin ? diffHealthTask.Result : null
             },
+            voice = new
+            {
+                online = voiceOnline,
+                installed = voiceInstalled,
+                can_start = !voiceOnline && voiceInstalled,
+                managed = _profiler.IsVoiceManagedRunning,
+                engine = voiceEngineTask.Result ?? _profiler.ActiveVoiceEngine,
+                url = IsAdmin ? _profiler.ActiveVoiceUrl : "",
+                binary_path = IsAdmin ? voiceBinPath : null,
+                download_url = "https://github.com/ssfdre38/haven-voice-cpp/releases"
+            },
             hmb = new
             {
                 online = hmbOnline,
@@ -139,11 +154,15 @@ public class HavenStackController : ControllerBase
         {
             "llm" or "haven-cpp" or "haven_cpp" or "haven-server" => await _profiler.StartLlmEngineAsync(ct),
             "diffusion" or "haven-diffusion" or "haven_diffusion" or "haven-diff-server" => await _profiler.StartDiffusionEngineAsync(ct),
+            "voice" or "haven-voice" or "haven_voice" or "haven-voice-server" => await _profiler.StartVoiceEngineAsync(ct),
             _ => new EngineControlResult(false, false, false, false, false, key, "", null,
-                $"Unknown engine '{engine}'. Expected 'llm' (haven-cpp) or 'diffusion' (haven-diffusion).")
+                $"Unknown engine '{engine}'. Expected 'llm' (haven-cpp), 'diffusion' (haven-diffusion), or 'voice' (haven-voice).")
         };
 
-        var statusCode = result.Ok ? 200 : (!result.Installed && key is "llm" or "haven-cpp" or "haven_cpp" or "haven-server" or "diffusion" or "haven-diffusion" or "haven_diffusion" or "haven-diff-server" ? 404 : 400);
+        bool known = key is "llm" or "haven-cpp" or "haven_cpp" or "haven-server"
+            or "diffusion" or "haven-diffusion" or "haven_diffusion" or "haven-diff-server"
+            or "voice" or "haven-voice" or "haven_voice" or "haven-voice-server";
+        var statusCode = result.Ok ? 200 : (!result.Installed && known ? 404 : 400);
         return StatusCode(statusCode, new
         {
             ok = result.Ok,
@@ -171,8 +190,9 @@ public class HavenStackController : ControllerBase
         {
             "llm" or "haven-cpp" or "haven_cpp" or "haven-server" => _profiler.StopLlmEngine(),
             "diffusion" or "haven-diffusion" or "haven_diffusion" or "haven-diff-server" => _profiler.StopDiffusionEngine(),
+            "voice" or "haven-voice" or "haven_voice" or "haven-voice-server" => _profiler.StopVoiceEngine(),
             _ => new EngineControlResult(false, false, false, false, false, key, "", null,
-                $"Unknown engine '{engine}'. Expected 'llm' (haven-cpp) or 'diffusion' (haven-diffusion).")
+                $"Unknown engine '{engine}'. Expected 'llm' (haven-cpp), 'diffusion' (haven-diffusion), or 'voice' (haven-voice).")
         };
 
         return StatusCode(result.Ok ? 200 : 409, new
