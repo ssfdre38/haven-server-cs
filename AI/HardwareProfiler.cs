@@ -805,7 +805,7 @@ public class HardwareProfiler
             }
 
             return new EngineControlResult(true, false, true, false, true, "haven-voice", configuredUrl, binPath,
-                $"Launched haven-voice-server (PID {spawned.Id}) — initializing Kokoro-82M weights on {configuredUrl}.");
+                $"Launched haven-voice-server (PID {spawned.Id}) — initializing multi-model neural voice weights (Phonon / Kokoro / Piper) on {configuredUrl}.");
         }
         finally
         {
