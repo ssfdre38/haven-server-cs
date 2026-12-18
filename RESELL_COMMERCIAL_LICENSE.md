@@ -49,7 +49,7 @@ Authorized partners with an executed Resell Commercial License may select from:
 To apply for commercial resale, white-label hosting, marketplace listing, or OEM redistribution rights, contact:
 
 - **Licensor:** Daniel Elliott (Barrer Software)
-- **Email:** `ssfdre38@gmail.com` (Subject: `Haven Server CS Resell Commercial License Inquiry`)
+- **Email:** `sales@barrersoftware.com` (Subject: `Haven Server CS Resell Commercial License Inquiry`)
 - **Repository:** https://github.com/ssfdre38/haven-server-cs
 
 Include your legal entity name, product/platform URL, exact distribution mechanism, proposed pricing model, and projected customer scale. **No resale or proprietary redistribution rights are granted until a written agreement is countersigned by Daniel Elliott.**

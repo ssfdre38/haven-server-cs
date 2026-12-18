@@ -32,4 +32,4 @@ Full texts installed in your application folder:
   - COMMERCIAL_LICENSE.md
   - RESELL_COMMERCIAL_LICENSE.md
 
-Commercial / OEM inquiries: ssfdre38@gmail.com | https://barrersoftware.com/products.html#licensing
+Commercial / OEM inquiries: sales@barrersoftware.com | https://barrersoftware.com/products.html#licensing

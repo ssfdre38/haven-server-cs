@@ -48,7 +48,7 @@ Organizations purchasing a Haven Server CS Commercial License receive:
 To request commercial pricing, evaluation terms, or an enterprise licensing agreement, contact:
 
 - **Copyright Holder:** Daniel Elliott (Barrer Software)
-- **Email:** `ssfdre38@gmail.com` (Subject: `Haven Server CS Commercial License Inquiry`)
+- **Email:** `sales@barrersoftware.com` (Subject: `Haven Server CS Commercial License Inquiry`)
 - **Repository:** https://github.com/ssfdre38/haven-server-cs
 
 Please include a brief description of your deployment model (internal enterprise, closed-source desktop bundle, or hosted SaaS/bot platform), expected user/cluster scale, and whether you require bundled commercial rights for `haven-cpp` and `haven-diffusion`.
