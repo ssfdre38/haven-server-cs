@@ -1183,7 +1183,7 @@ async function detectVoiceCapabilities() {
     const lbl = document.getElementById('voice-speak-label');
     if (lbl && _voiceCaps.tts_engine) {
       const eng = _voiceCaps.tts_engine === 'haven_voice'
-        ? 'Haven Voice C++20 (Kokoro-82M Neural)'
+        ? 'Haven Voice C++20 (Phonon + Kokoro-82M Neural)'
         : (_voiceCaps.tts_engine === 'vocal_forge' ? 'Vocal Forge (Kokoro-82M Neural)' : _voiceCaps.tts_engine);
       lbl.title = `Speak assistant replies aloud via local TTS (${eng})`;
     }
@@ -1309,30 +1309,122 @@ async function toggleVoiceInput() {
   btn.textContent = '⏹️';
   btn.style.color = '#f87171';
 }
+let _havenSpeakSeq = 0;
+let _havenSpeakAbort = null;
+let _havenActiveAudio = null;
+
+function stopAssistantSpeech() {
+  _havenSpeakSeq++;
+  if (_havenSpeakAbort) {
+    try { _havenSpeakAbort.abort(); } catch {}
+    _havenSpeakAbort = null;
+  }
+  if (_havenActiveAudio) {
+    try {
+      _havenActiveAudio.onended = null;
+      _havenActiveAudio.onerror = null;
+      _havenActiveAudio.pause();
+    } catch {}
+    _havenActiveAudio = null;
+  }
+  if ('speechSynthesis' in window) {
+    try { window.speechSynthesis.cancel(); } catch {}
+  }
+}
+
+function splitHavenSpeechChunks(text, maxChars = 240) {
+  const clean = String(text || '').replace(/[*`#_~]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+  const sentences = clean.match(/[^.!?]+(?:[.!?]+["”’)]*|\s*$)/g) || [clean];
+  const chunks = [];
+  let cur = '';
+  for (const rawS of sentences) {
+    const s = rawS.trim();
+    if (!s) continue;
+    if (!cur && s.length <= maxChars) { cur = s; continue; }
+    if (cur && (cur.length + 1 + s.length) <= maxChars) { cur += ' ' + s; continue; }
+    if (cur) { chunks.push(cur); cur = ''; }
+    let rest = s;
+    while (rest.length > maxChars) {
+      let cut = rest.lastIndexOf(', ', maxChars);
+      if (cut < 100) cut = rest.lastIndexOf(' ', maxChars);
+      if (cut < 40) cut = maxChars; else cut += 1;
+      chunks.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) cur = rest;
+  }
+  if (cur) chunks.push(cur);
+  return chunks.filter(Boolean);
+}
+
 async function speakAssistantReply(text) {
+  const chunks = splitHavenSpeechChunks(text, 240);
+  if (chunks.length === 0) return;
+
+  stopAssistantSpeech();
+  const mySeq = _havenSpeakSeq;
+  const ctrl = new AbortController();
+  _havenSpeakAbort = ctrl;
+
+  const fetchChunkBlob = async (chunk) => {
+    const payload = { text: chunk, format: 'wav' };
+    if (_selectedVoiceName) payload.voice = _selectedVoiceName;
+    const res = await fetch('/api/voice/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      signal: ctrl.signal,
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const eng = res.headers.get('X-Voice-Engine') || '';
+    if (eng && !_voiceCaps.tts_available) {
+      _voiceCaps.tts_available = true;
+      _voiceCaps.tts_engine = eng;
+      detectVoiceCapabilities();
+    }
+    return await res.blob();
+  };
+
+  const playBlob = (blob) => new Promise((resolve, reject) => {
+    if (mySeq !== _havenSpeakSeq) { resolve(false); return; }
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    _havenActiveAudio = audio;
+    const cleanup = () => {
+      if (_havenActiveAudio === audio) _havenActiveAudio = null;
+      URL.revokeObjectURL(url);
+    };
+    audio.onended = () => { cleanup(); resolve(true); };
+    audio.onerror = () => { cleanup(); reject(new Error('Audio playback failed')); };
+    const p = audio.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(err => { cleanup(); reject(err); });
+    }
+  });
+
+  let playedServerAudio = false;
   try {
-    if (_voiceCaps.tts_available) {
-      const payload = { text, format: 'wav' };
-      if (_selectedVoiceName) payload.voice = _selectedVoiceName;
-      const res = await fetch('/api/voice/speak', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
-        body: JSON.stringify(payload)
-      });
-      if (res.ok) {
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const audio = new Audio(url);
-        audio.onended = () => URL.revokeObjectURL(url);
-        audio.play().catch(() => {});
-        return;
-      }
+    // Always attempt local neural /api/voice/speak live (even if haven-voice started after page load)
+    let nextBlobPromise = fetchChunkBlob(chunks[0]);
+    for (let i = 0; i < chunks.length; i++) {
+      if (mySeq !== _havenSpeakSeq) return;
+      const blob = await nextBlobPromise;
+      if (mySeq !== _havenSpeakSeq) return;
+      nextBlobPromise = (i + 1 < chunks.length) ? fetchChunkBlob(chunks[i + 1]) : null;
+      playedServerAudio = true;
+      await playBlob(blob);
     }
-    if ('speechSynthesis' in window) {
-      const utt = new SpeechSynthesisUtterance(text.replace(/[*`#_~]/g, '').slice(0, 600));
-      window.speechSynthesis.speak(utt);
-    }
-  } catch {}
+    return;
+  } catch (err) {
+    if (mySeq !== _havenSpeakSeq || err?.name === 'AbortError' || playedServerAudio) return;
+  }
+
+  if (mySeq === _havenSpeakSeq && 'speechSynthesis' in window) {
+    const utt = new SpeechSynthesisUtterance(chunks.join(' ').slice(0, 600));
+    window.speechSynthesis.speak(utt);
+  }
 }
 
 function onAgentModeChange() {

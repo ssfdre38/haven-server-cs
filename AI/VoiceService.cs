@@ -97,7 +97,7 @@ public sealed class VoiceService
         _config = config;
         _log = log;
         _http = httpFactory.CreateClient("voice");
-        _http.Timeout = TimeSpan.FromSeconds(60);
+        _http.Timeout = TimeSpan.FromSeconds(180);
 
         var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
         FfmpegPath = FindExecutable(isWin ? ["ffmpeg.exe"] : ["ffmpeg"]);
@@ -181,7 +181,7 @@ public sealed class VoiceService
             try
             {
                 using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                probeCts.CancelAfter(TimeSpan.FromMilliseconds(650));
+                probeCts.CancelAfter(TimeSpan.FromMilliseconds(1800));
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/health");
                 AttachHavenVoiceAuth(req);
                 using var resp = await _http.SendAsync(req, probeCts.Token);
@@ -235,7 +235,7 @@ public sealed class VoiceService
             try
             {
                 using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                probeCts.CancelAfter(TimeSpan.FromMilliseconds(650));
+                probeCts.CancelAfter(TimeSpan.FromMilliseconds(1800));
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/health");
                 AttachVocalForgeAuth(req);
                 using var resp = await _http.SendAsync(req, probeCts.Token);
@@ -567,14 +567,14 @@ public sealed class VoiceService
             }
         }
 
-        // 2. Bare-metal standalone haven-voice-server (:11440, ISO C++20 Kokoro-82M + Vocal Forge presets)
+        // 2. Bare-metal standalone haven-voice-server (:11440, ISO C++20 Phonon + Kokoro-82M + Piper VITS)
         if (!string.IsNullOrWhiteSpace(HavenVoiceUrl) && await IsHavenVoiceOnlineAsync(ct))
         {
             try
             {
                 var payload = JsonSerializer.Serialize(new
                 {
-                    model = "haven-voice",
+                    model = "auto",
                     voice = effectiveVoice,
                     input = clean,
                     speed = effectiveSpeed,
@@ -602,8 +602,12 @@ public sealed class VoiceService
                 }
                 else
                 {
-                    _log.LogWarning("[voice] haven-voice returned HTTP {Status}; falling back.", (int)resp.StatusCode);
+                    _log.LogWarning("[voice] haven-voice returned HTTP {Status} for voice '{Voice}'; falling back.", (int)resp.StatusCode, effectiveVoice);
                 }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return new VoiceSpeakResult(false, null, "audio/wav", "haven_voice", "Canceled");
             }
             catch (Exception ex)
             {
