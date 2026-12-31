@@ -126,6 +126,17 @@ foreach ($extra in @("haven-cli.exe", "haven-bake.exe")) {
     $ep = Join-Path $HavenCppDir "build\$extra"
     if (Test-Path $ep) { Copy-Item $ep $BinDir -Force }
 }
+$cppModulesSrc = Join-Path $HavenCppDir "build\modules"
+if (Test-Path $cppModulesSrc) {
+    foreach ($sub in @("arch", "backend", "cap")) {
+        $subSrc = Join-Path $cppModulesSrc $sub
+        if (Test-Path $subSrc) {
+            $subDst = Join-Path $BinDir "modules\$sub"
+            New-Item -ItemType Directory -Force -Path $subDst | Out-Null
+            Get-ChildItem -Path $subSrc -Filter "*.dll" -File | ForEach-Object { Copy-Item $_.FullName $subDst -Force }
+        }
+    }
+}
 
 $cppWwwSrc = Join-Path $HavenCppDir "wwwroot"
 $cppWwwDst = Join-Path $BinDir "wwwroot"
