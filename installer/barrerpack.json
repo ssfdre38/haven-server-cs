@@ -1,0 +1,143 @@
+{
+  "productId": "BarrerSoftware.HavenAISuite",
+  "packageName": "haven-suite",
+  "displayName": "Haven AI Suite",
+  "version": "2.1.3",
+  "publisher": "Barrer Software",
+  "maintainer": "Barrer Software <support@barrersoftware.com>",
+  "homepage": "https://haven.barrersoftware.com",
+  "supportUrl": "https://github.com/ssfdre38/haven-server-cs/issues",
+  "description": "Sovereign Full-Stack Local AI Suite (Control Plane + LLM + Diffusion + Voice)",
+  "longDescription": "Haven AI Suite is Barrer Software's all-in-one sovereign local AI platform.\nBundles haven-server-cs (Unified Web UI, Model Hub, Image Studio, Admin Panel, RBAC, Compute Grid, Discord/Telegram/WhatsApp, Hybrid RAG, MCP & AGY CLI), haven-cpp (bare-metal ISO C++20 LLM, Vision & 64-bit HMB), haven-diffusion (clean-room SD1.5/SDXL/FLUX + Multi-LoRA), and haven-voice (neural speech synthesis).",
+  "licenseFile": "INSTALLER_LICENSE.txt",
+  "accentColorHex": "#F59E0B",
+  "excludeGlobs": [
+    "*.pdb",
+    "*.hmb",
+    "*.db",
+    "*.db-wal",
+    "*.db-shm"
+  ],
+  "windows": {
+    "defaultInstallDir": "%ProgramFiles%\\Barrer Software\\Haven AI Suite",
+    "dataDir": "%ProgramData%\\BarrerSoftware\\HavenAISuite",
+    "primaryExe": "Start_Haven_Suite.bat",
+    "serverExe": "haven-server-cs.exe",
+    "defaultPort": 18799,
+    "portEnvVar": "Port",
+    "dataDirEnvVar": "HAVEN_DATA_DIR",
+    "launchArgsTemplate": "",
+    "autoStartArgsTemplate": "--Port={port}",
+    "serviceArgsTemplate": "--Port={port}",
+    "autoStartRegistryName": "BarrerSoftwareHavenAISuite",
+    "firewallRuleName": "Haven AI Suite (TCP 18799)",
+    "serviceName": "HavenAISuite",
+    "serviceDisplayName": "Haven AI Suite Control Plane (Barrer Software)",
+    "serviceDescription": "Haven Sovereign Full-Stack AI Suite Control Plane & Local Engine Orchestrator.",
+    "startMenuFolder": "Haven AI Suite",
+    "browserUrlTemplate": "http://127.0.0.1:{port}",
+    "launchLabel": "Launch Haven AI Suite now (starts installed engines & opens Web UI)",
+    "userDataDescription": "saved chats, HMB memory vault, models, and server configuration",
+    "enablePortPicker": true,
+    "enableAutoStartOption": true,
+    "enableFirewallOption": true,
+    "enableDesktopShortcutOption": true,
+    "enableAddToPathOption": true,
+    "enableServiceOption": true,
+    "enableLaunchAfterInstall": true,
+    "checkDockerAndJava": false,
+    "pathSubDirs": [
+      "",
+      "bin"
+    ],
+    "createDirectories": [
+      "{installDir}\\data",
+      "%USERPROFILE%\\HavenSuite\\models\\llm",
+      "%USERPROFILE%\\HavenSuite\\models\\diffusion",
+      "%USERPROFILE%\\HavenSuite\\models\\loras",
+      "%USERPROFILE%\\HavenSuite\\gallery",
+      "%USERPROFILE%\\HavenSuite\\agy-workspace"
+    ],
+    "preserveFilesOnUpgrade": [
+      "config.json",
+      "bin/models_config.json"
+    ],
+    "processesToStop": [
+      "haven-server-cs",
+      "haven-server",
+      "haven-diff-server",
+      "haven-voice-server"
+    ],
+    "shortcuts": [
+      {
+        "name": "Launch Haven AI Suite",
+        "target": "Start_Haven_Suite.bat",
+        "arguments": "",
+        "description": "Start haven-cpp, haven-diffusion, haven-voice, and haven-server-cs and open the Web UI",
+        "iconTarget": "haven-suite.ico",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Haven Admin Control Plane",
+        "target": "http://127.0.0.1:{port}/admin.html",
+        "arguments": "",
+        "description": "Open the Haven AI Suite Admin Control Plane",
+        "iconTarget": "haven-suite.ico",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Open Models Folder",
+        "target": "%USERPROFILE%\\HavenSuite\\models",
+        "arguments": "",
+        "description": "Open your local LLM, Diffusion, and LoRA models folder",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Stop Haven AI Suite",
+        "target": "Stop_Haven_Suite.bat",
+        "arguments": "",
+        "description": "Stop all running Haven AI Suite engines",
+        "iconTarget": "haven-suite.ico",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Uninstall Haven AI Suite",
+        "target": "Uninstall.exe",
+        "arguments": "--uninstall",
+        "description": "Uninstall Haven AI Suite",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Haven AI Suite",
+        "target": "Start_Haven_Suite.bat",
+        "arguments": "",
+        "description": "Launch Haven AI Suite Control Plane & Local AI Engines",
+        "iconTarget": "haven-suite.ico",
+        "location": "Desktop"
+      }
+    ]
+  },
+  "linux": {
+    "installPrefix": "/opt/haven-suite",
+    "configDir": "/etc/haven-suite",
+    "configFileName": "haven-suite.env",
+    "dataDir": "/var/lib/haven-suite",
+    "cliSymlink": "/usr/bin/haven-server-cs",
+    "cliTarget": "haven-server-cs",
+    "additionalCliSymlinks": [],
+    "serviceUser": "havensuite",
+    "serviceName": "haven-suite",
+    "systemdUnitFile": "linux/haven-suite.service",
+    "defaultPort": 18799,
+    "section": "net",
+    "priority": "optional",
+    "depends": "ca-certificates, curl, libicu78 | libicu76 | libicu74 | libicu72 | libicu70 | libicu-dev, libssl3t64 | libssl3 | libssl1.1, zlib1g",
+    "recommends": "ufw, ffmpeg",
+    "executables": [
+      "haven-server-cs"
+    ],
+    "addUserToDockerGroup": false,
+    "openUfwPort": true,
+    "envFileTemplate": "# Haven AI Suite Configuration (managed by BarrerPack)\nPort={port}\nHost=0.0.0.0\nDatabasePath={dataDir}/haven_server.db\n"
+  }
+}

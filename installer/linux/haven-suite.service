@@ -1,0 +1,20 @@
+[Unit]
+Description=Haven AI Suite - Sovereign Full-Stack AI Control Plane (Barrer Software)
+Documentation=https://haven.barrersoftware.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=havensuite
+Group=havensuite
+WorkingDirectory=/opt/haven-suite
+EnvironmentFile=-/etc/haven-suite/haven-suite.env
+ExecStart=/opt/haven-suite/haven-server-cs
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
