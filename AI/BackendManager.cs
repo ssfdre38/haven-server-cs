@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AshServer.Data;
 using AshServer.Models;
 
@@ -40,6 +41,8 @@ public class OllamaBackend : IAiBackend
     {
         _baseUrl = baseUrl.TrimEnd('/');
     }
+
+    public string BaseUrl => _baseUrl;
 
     public async Task<List<string>> ListModels(CancellationToken ct = default)
     {
@@ -134,6 +137,7 @@ public class OpenAiCompatBackend : IAiBackend
     }
 
     public string? ActiveModel => _activeModel;
+    public string BaseUrl => _baseUrl;
 
     protected virtual string BuildEndpointUrl(string v1RelativePath)
     {
@@ -419,11 +423,182 @@ public class AzureOpenAiBackend : OpenAiCompatBackend
 
 // ── Sovereign Haven C++ backend (OpenAI + Vision + Live Model Hot-Swap) ───────
 
+public sealed record HavenCppRuntimeInfo(
+    string Engine,
+    string HardwareBackend,
+    bool VisionEnabled,
+    string? ActiveModelId,
+    string? ActiveModelFilename,
+    long ActiveModelSizeBytes,
+    string BaseUrl,
+    bool CudaNative = false,
+    bool TpuOnChip = false);
+
+public sealed record ParsedPromptToolCall(
+    string Name,
+    string ArgumentsJson);
+
 public class HavenCppBackend : OpenAiCompatBackend
 {
     private readonly SemaphoreSlim _swapLock = new(1, 1);
+    private HavenCppRuntimeInfo? _cachedRuntimeInfo;
+    private DateTime _runtimeInfoExpiresUtc = DateTime.MinValue;
 
-    public HavenCppBackend(string baseUrl, string? apiKey) : base(baseUrl, apiKey) { }
+    private static readonly Regex TagToolCallRegex = new(
+        @"(?:<tool_call>|<\|tool_call\|?>)\s*(?<body>[\s\S]*?)\s*(?:</tool_call>|<\|/tool_call\|?>|</\|tool_call\|>|<tool_call\|>|<\|tool_call\|>)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex UnclosedTagToolCallRegex = new(
+        @"<\|?tool_call\|?>\s*(?<body>\{[\s\S]*\})\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex GemmaNativeCallRegex = new(
+        @"(?:<\|tool_call>)?\s*call:(?<name>[A-Za-z_][A-Za-z0-9_.-]*)\s*\{(?<args>[^}]*)\}\s*(?:<tool_call\|>)?",
+        RegexOptions.Compiled);
+
+    private static readonly Regex FencedToolCallRegex = new(
+        @"```(?<lang>tool_call|json)?\s*\r?\n(?<body>\{[\s\S]*?\})\s*\r?\n```",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex BadJsonEscapeRegex = new(
+        @"(?<!\\)\\(?![\\""/bfnrt]|u[0-9a-fA-F]{4})",
+        RegexOptions.Compiled);
+
+    // Matches a JSON string literal containing an unescaped Windows drive path like "C:\Users\admin\temp.gguf"
+    // Does NOT match properly JSON-escaped paths like "C:\\Users\\admin\\temp.gguf".
+    private static readonly Regex UnescapedWinPathJsonStringRegex = new(
+        @"""(?<path>[A-Za-z]:\\(?!\\)[^""\r\n]*)""",
+        RegexOptions.Compiled);
+
+    private static string RepairUnescapedWindowsPathsInJson(string json)
+    {
+        return UnescapedWinPathJsonStringRegex.Replace(json, m =>
+        {
+            var rawPath = m.Groups["path"].Value;
+            // Double any single backslashes (leave already-doubled \\ intact)
+            var fixedPath = Regex.Replace(rawPath, @"(?<!\\)\\(?!\\)", @"\\");
+            return "\"" + fixedPath + "\"";
+        });
+    }
+
+    public HavenCppBackend(string baseUrl, string? apiKey, HttpClient? httpClient = null)
+        : base(baseUrl, apiKey, httpClient) { }
+
+    private string BuildRootUrl(string relativePath)
+    {
+        var root = _baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
+            ? _baseUrl[..^3].TrimEnd('/')
+            : _baseUrl;
+        return $"{root}{relativePath}";
+    }
+
+    public async Task<HavenCppRuntimeInfo?> ProbeRuntimeInfoAsync(CancellationToken ct = default, bool forceRefresh = false)
+    {
+        var cached = _cachedRuntimeInfo;
+        if (!forceRefresh && cached != null && DateTime.UtcNow < _runtimeInfoExpiresUtc)
+            return cached;
+
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        probeCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+
+        string? engine = null;
+        string? hwBackend = null;
+        bool vision = false;
+        bool cudaNative = false;
+        bool tpuOnChip = false;
+        string? activeId = _activeModel;
+        string? activeFilename = null;
+        long activeSizeBytes = 0;
+        bool anySuccess = false;
+
+        var healthTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, BuildRootUrl("/health"));
+                ApplyAuthHeaders(req);
+                using var resp = await _http.SendAsync(req, probeCts.Token);
+                if (!resp.IsSuccessStatusCode) return;
+                var json = await resp.Content.ReadAsStringAsync(probeCts.Token);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("engine", out var engEl) && engEl.ValueKind == JsonValueKind.String)
+                    engine = engEl.GetString();
+                if (root.TryGetProperty("backend", out var beEl) && beEl.ValueKind == JsonValueKind.String)
+                    hwBackend = beEl.GetString();
+                if (root.TryGetProperty("vision", out var visEl))
+                    vision = visEl.ValueKind == JsonValueKind.True;
+                if (root.TryGetProperty("cuda_native", out var cudaEl))
+                    cudaNative = cudaEl.ValueKind == JsonValueKind.True;
+                if (root.TryGetProperty("tpu_onchip", out var tpuEl))
+                    tpuOnChip = tpuEl.ValueKind == JsonValueKind.True;
+                anySuccess = true;
+            }
+            catch { }
+        }, probeCts.Token);
+
+        var modelsTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, BuildEndpointUrl("/models"));
+                ApplyAuthHeaders(req);
+                using var resp = await _http.SendAsync(req, probeCts.Token);
+                if (!resp.IsSuccessStatusCode) return;
+                var json = await resp.Content.ReadAsStringAsync(probeCts.Token);
+                using var doc = JsonDocument.Parse(json);
+                if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                    return;
+
+                anySuccess = true;
+                JsonElement? fallbackFirst = null;
+                foreach (var item in data.EnumerateArray())
+                {
+                    fallbackFirst ??= item;
+                    if (item.TryGetProperty("active", out var actEl) && actEl.ValueKind == JsonValueKind.True)
+                    {
+                        ExtractModelMeta(item, ref activeId, ref activeFilename, ref activeSizeBytes);
+                        if (!string.IsNullOrWhiteSpace(activeId))
+                            _activeModel = activeId;
+                        return;
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(activeId) && fallbackFirst.HasValue)
+                    ExtractModelMeta(fallbackFirst.Value, ref activeId, ref activeFilename, ref activeSizeBytes);
+            }
+            catch { }
+        }, probeCts.Token);
+
+        try { await Task.WhenAll(healthTask, modelsTask); } catch { }
+
+        if (!anySuccess)
+            return cached;
+
+        var info = new HavenCppRuntimeInfo(
+            Engine: string.IsNullOrWhiteSpace(engine) ? "haven-cpp" : engine,
+            HardwareBackend: string.IsNullOrWhiteSpace(hwBackend) ? "local_cpu" : hwBackend,
+            VisionEnabled: vision,
+            ActiveModelId: activeId,
+            ActiveModelFilename: activeFilename,
+            ActiveModelSizeBytes: activeSizeBytes,
+            BaseUrl: _baseUrl,
+            CudaNative: cudaNative,
+            TpuOnChip: tpuOnChip);
+
+        _cachedRuntimeInfo = info;
+        _runtimeInfoExpiresUtc = DateTime.UtcNow.AddSeconds(15);
+        return info;
+    }
+
+    private static void ExtractModelMeta(JsonElement item, ref string? id, ref string? filename, ref long sizeBytes)
+    {
+        if (item.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+            id = idEl.GetString();
+        if (item.TryGetProperty("filename", out var fnEl) && fnEl.ValueKind == JsonValueKind.String)
+            filename = fnEl.GetString();
+        if (item.TryGetProperty("size_bytes", out var szEl) && szEl.ValueKind == JsonValueKind.Number)
+            szEl.TryGetInt64(out sizeBytes);
+    }
 
     public override async Task<List<string>> ListModels(CancellationToken ct = default)
     {
@@ -472,6 +647,8 @@ public class HavenCppBackend : OpenAiCompatBackend
             if (resp.IsSuccessStatusCode)
             {
                 _activeModel = model;
+                _cachedRuntimeInfo = null;
+                _runtimeInfoExpiresUtc = DateTime.MinValue;
                 Console.WriteLine($"[haven-cpp] Hot-swapped active model -> {model}");
                 return (true, body);
             }
@@ -505,6 +682,350 @@ public class HavenCppBackend : OpenAiCompatBackend
             yield return tok;
     }
 
+    internal static (string PromptBlock, HashSet<string> AllowedNames) BuildPromptToolInstructions(JsonElement tools)
+    {
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sb = new StringBuilder();
+        sb.AppendLine("[LOCAL TOOL EXECUTION PROTOCOL]");
+        sb.AppendLine("You have live, executable local tools on this host machine. When asked to inspect a .gguf model, compare GGUF headers, read a local file, list a directory, recall/save memory, search the web, calculate, or check the time, DO NOT guess and DO NOT claim you lack file access — invoke the tool immediately.");
+        sb.AppendLine("To call a tool, respond ONLY with a <tool_call> tag containing valid JSON (escape Windows backslashes as \\\\):");
+        sb.AppendLine("<tool_call>{\"name\": \"tool_name\", \"arguments\": {\"param\": \"value\"}}</tool_call>");
+        sb.AppendLine("Wait for the [Tool Result] message before writing your final answer. If no tool is needed, reply normally without <tool_call> tags.");
+        sb.AppendLine();
+        sb.AppendLine("Available tools (* = required parameter):");
+
+        if (tools.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var tool in tools.EnumerateArray())
+            {
+                if (!tool.TryGetProperty("function", out var func)) continue;
+                var name = func.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                allowed.Add(name);
+
+                var desc = func.TryGetProperty("description", out var dEl) ? dEl.GetString() ?? "" : "";
+                if (desc.Length > 200) desc = desc[..200] + "...";
+
+                var reqSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var paramNames = new List<string>();
+                if (func.TryGetProperty("parameters", out var pEl) && pEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (pEl.TryGetProperty("required", out var reqEl) && reqEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var r in reqEl.EnumerateArray())
+                            if (r.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(r.GetString()))
+                                reqSet.Add(r.GetString()!);
+                    }
+                    if (pEl.TryGetProperty("properties", out var propsEl) && propsEl.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in propsEl.EnumerateObject())
+                            paramNames.Add(reqSet.Contains(prop.Name) ? $"{prop.Name}*" : prop.Name);
+                    }
+                }
+
+                sb.AppendLine($"- {name}({string.Join(", ", paramNames)}): {desc}");
+            }
+        }
+
+        return (sb.ToString().TrimEnd(), allowed);
+    }
+
+    internal static List<object> BuildPromptToolMessages(List<ChatMessage> messages, string toolBlock)
+    {
+        var systemParts = new List<string>();
+        var rawTurns = new List<(string Role, string Text, List<string>? Images)>();
+
+        foreach (var m in messages)
+        {
+            if (string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(m.Content))
+                    systemParts.Add(m.Content.Trim());
+                continue;
+            }
+
+            if (string.Equals(m.Role, "tool", StringComparison.OrdinalIgnoreCase))
+            {
+                var toolBody = $"[Tool Result]\n{m.Content}\n\nUse the real tool output above to answer the user directly and accurately. Only emit another <tool_call> if you still need additional information.";
+                rawTurns.Add(("user", toolBody, null));
+                continue;
+            }
+
+            if (m.ToolCalls.HasValue && m.ToolCalls.Value.ValueKind == JsonValueKind.Array)
+            {
+                var sb = new StringBuilder();
+                if (!string.IsNullOrWhiteSpace(m.Content))
+                    sb.AppendLine(m.Content.Trim());
+
+                foreach (var tc in m.ToolCalls.Value.EnumerateArray())
+                {
+                    if (!tc.TryGetProperty("function", out var fn)) continue;
+                    var fnName = fn.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "unknown" : "unknown";
+                    var argsRaw = "{}";
+                    if (fn.TryGetProperty("arguments", out var aEl))
+                    {
+                        if (aEl.ValueKind == JsonValueKind.String)
+                            argsRaw = string.IsNullOrWhiteSpace(aEl.GetString()) ? "{}" : aEl.GetString()!;
+                        else if (aEl.ValueKind != JsonValueKind.Null && aEl.ValueKind != JsonValueKind.Undefined)
+                            argsRaw = aEl.GetRawText();
+                    }
+                    // Render in the exact tag format the model was prompted to emit
+                    sb.Append("<tool_call>{\"name\":");
+                    sb.Append(JsonSerializer.Serialize(fnName));
+                    sb.Append(",\"arguments\":");
+                    sb.Append(argsRaw);
+                    sb.AppendLine("}</tool_call>");
+                }
+
+                rawTurns.Add(("assistant", sb.ToString().Trim(), null));
+                continue;
+            }
+
+            var role = string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
+            var text = m.Content ?? "";
+            if (string.IsNullOrWhiteSpace(text) && (m.Images == null || m.Images.Count == 0))
+                continue;
+            rawTurns.Add((role, text, m.Images));
+        }
+
+        if (!string.IsNullOrWhiteSpace(toolBlock))
+            systemParts.Add(toolBlock);
+
+        // Merge consecutive same-role text turns (e.g., multiple [Tool Result] turns) for clean Gemma alternation
+        var merged = new List<(string Role, string Text, List<string>? Images)>();
+        foreach (var turn in rawTurns)
+        {
+            if (merged.Count > 0 &&
+                merged[^1].Role == turn.Role &&
+                (merged[^1].Images == null || merged[^1].Images!.Count == 0) &&
+                (turn.Images == null || turn.Images.Count == 0))
+            {
+                merged[^1] = (turn.Role, $"{merged[^1].Text}\n\n{turn.Text}", null);
+            }
+            else
+            {
+                merged.Add(turn);
+            }
+        }
+
+        var output = new List<object>(merged.Count + 1);
+        if (systemParts.Count > 0)
+            output.Add(new { role = "system", content = string.Join("\n\n", systemParts) });
+
+        foreach (var t in merged)
+        {
+            if (t.Images is { Count: > 0 })
+            {
+                var parts = new List<object>();
+                if (!string.IsNullOrEmpty(t.Text))
+                    parts.Add(new { type = "text", text = t.Text });
+                foreach (var img in t.Images)
+                {
+                    if (string.IsNullOrWhiteSpace(img)) continue;
+                    var parsed = ParseImageInput(img);
+                    var url = parsed.IsUrl ? parsed.DataOrUrl : $"data:{parsed.MimeType};base64,{parsed.DataOrUrl}";
+                    parts.Add(new { type = "image_url", image_url = new { url } });
+                }
+                output.Add(new { role = t.Role, content = parts });
+            }
+            else
+            {
+                output.Add(new { role = t.Role, content = t.Text });
+            }
+        }
+
+        return output;
+    }
+
+    public static (string CleanContent, List<ParsedPromptToolCall> ToolCalls) ParsePromptToolCalls(
+        string? rawContent,
+        IReadOnlySet<string>? allowedToolNames = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawContent))
+            return ("", new List<ParsedPromptToolCall>());
+
+        var calls = new List<ParsedPromptToolCall>();
+        var spansToStrip = new List<(int Start, int Length)>();
+
+        // 1. Explicit <tool_call>...</tool_call> or <|tool_call|>...<|/tool_call|> tags
+        foreach (Match m in TagToolCallRegex.Matches(rawContent))
+        {
+            var body = m.Groups["body"].Value.Trim();
+            if (TryParseToolCallBody(body, allowedToolNames, requireAllowedName: false, out var call))
+            {
+                calls.Add(call);
+                spansToStrip.Add((m.Index, m.Length));
+            }
+        }
+
+        // 2. Unclosed <tool_call>{...} truncated by stop token at end of generation
+        if (calls.Count == 0)
+        {
+            var unclosed = UnclosedTagToolCallRegex.Match(rawContent);
+            if (unclosed.Success &&
+                TryParseToolCallBody(unclosed.Groups["body"].Value.Trim(), allowedToolNames, requireAllowedName: false, out var call))
+            {
+                calls.Add(call);
+                spansToStrip.Add((unclosed.Index, unclosed.Length));
+            }
+        }
+
+        // 3. Gemma 4 native call:tool_name{key:"val"} syntax
+        if (calls.Count == 0)
+        {
+            foreach (Match m in GemmaNativeCallRegex.Matches(rawContent))
+            {
+                var fnName = m.Groups["name"].Value.Trim();
+                if (allowedToolNames != null && !allowedToolNames.Contains(fnName))
+                    continue;
+                var argsJson = ConvertGemmaCallArgsToJson(m.Groups["args"].Value);
+                calls.Add(new ParsedPromptToolCall(fnName, argsJson));
+                spansToStrip.Add((m.Index, m.Length));
+            }
+        }
+
+        // 4. Fenced ```tool_call or ```json blocks (strictly guarded by allowedToolNames for plain ```json)
+        if (calls.Count == 0)
+        {
+            foreach (Match m in FencedToolCallRegex.Matches(rawContent))
+            {
+                var lang = m.Groups["lang"].Value.Trim();
+                var isExplicitToolFence = lang.Equals("tool_call", StringComparison.OrdinalIgnoreCase);
+                var body = m.Groups["body"].Value.Trim();
+                if (TryParseToolCallBody(body, allowedToolNames, requireAllowedName: !isExplicitToolFence, out var call))
+                {
+                    calls.Add(call);
+                    spansToStrip.Add((m.Index, m.Length));
+                }
+            }
+        }
+
+        if (spansToStrip.Count == 0)
+            return (rawContent.Trim(), calls);
+
+        var sb = new StringBuilder(rawContent.Length);
+        int cursor = 0;
+        foreach (var (start, len) in spansToStrip.OrderBy(s => s.Start))
+        {
+            if (start < cursor) continue;
+            if (start > cursor)
+                sb.Append(rawContent, cursor, start - cursor);
+            cursor = start + len;
+        }
+        if (cursor < rawContent.Length)
+            sb.Append(rawContent, cursor, rawContent.Length - cursor);
+
+        return (sb.ToString().Trim(), calls);
+    }
+
+    private static bool TryParseToolCallBody(
+        string body,
+        IReadOnlySet<string>? allowedToolNames,
+        bool requireAllowedName,
+        out ParsedPromptToolCall call)
+    {
+        call = default!;
+        if (string.IsNullOrWhiteSpace(body)) return false;
+
+        // Also handle Gemma call:name{...} wrapped inside <tool_call>...</tool_call>
+        var nativeMatch = GemmaNativeCallRegex.Match(body);
+        if (nativeMatch.Success && !body.TrimStart().StartsWith('{'))
+        {
+            var fn = nativeMatch.Groups["name"].Value.Trim();
+            if (requireAllowedName && allowedToolNames != null && !allowedToolNames.Contains(fn))
+                return false;
+            call = new ParsedPromptToolCall(fn, ConvertGemmaCallArgsToJson(nativeMatch.Groups["args"].Value));
+            return true;
+        }
+
+        // Extract JSON object bounds in case of minor surrounding noise
+        var firstBrace = body.IndexOf('{');
+        var lastBrace = body.LastIndexOf('}');
+        if (firstBrace < 0 || lastBrace <= firstBrace) return false;
+        var jsonCandidate = RepairUnescapedWindowsPathsInJson(body[firstBrace..(lastBrace + 1)]);
+
+        JsonDocument? doc = null;
+        try
+        {
+            doc = JsonDocument.Parse(jsonCandidate);
+        }
+        catch
+        {
+            // Repair any remaining unescaped backslashes in relative paths
+            try
+            {
+                var repaired = BadJsonEscapeRegex.Replace(jsonCandidate, @"\\");
+                doc = JsonDocument.Parse(repaired);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+
+            string? name = null;
+            if (root.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String)
+                name = nEl.GetString()?.Trim();
+            else if (root.TryGetProperty("tool", out var tEl) && tEl.ValueKind == JsonValueKind.String)
+                name = tEl.GetString()?.Trim();
+
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            if (requireAllowedName && (allowedToolNames == null || !allowedToolNames.Contains(name)))
+                return false;
+            if (allowedToolNames != null && allowedToolNames.Count > 0 && !allowedToolNames.Contains(name))
+                return false;
+
+            string argsJson = "{}";
+            if (root.TryGetProperty("arguments", out var argsEl) || root.TryGetProperty("parameters", out argsEl) || root.TryGetProperty("args", out argsEl))
+            {
+                if (argsEl.ValueKind == JsonValueKind.Object)
+                    argsJson = argsEl.GetRawText();
+                else if (argsEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(argsEl.GetString()))
+                    argsJson = argsEl.GetString()!;
+            }
+            else if (requireAllowedName)
+            {
+                // Avoid false positives on plain JSON objects that only happen to have a "name" field
+                return false;
+            }
+
+            call = new ParsedPromptToolCall(name, argsJson);
+            return true;
+        }
+    }
+
+    private static string ConvertGemmaCallArgsToJson(string rawArgs)
+    {
+        if (string.IsNullOrWhiteSpace(rawArgs)) return "{}";
+        var cleaned = rawArgs.Replace("<|\"|>", "\"").Trim();
+        // Quote unquoted object keys: key:"val" -> "key":"val"
+        var jsonCandidate = RepairUnescapedWindowsPathsInJson(
+            "{" + Regex.Replace(cleaned, @"(^|,)\s*([A-Za-z_][A-Za-z0-9_]*)\s*:", "$1\"$2\":") + "}");
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonCandidate);
+            return doc.RootElement.GetRawText();
+        }
+        catch
+        {
+            try
+            {
+                var repaired = BadJsonEscapeRegex.Replace(jsonCandidate, @"\\");
+                using var doc = JsonDocument.Parse(repaired);
+                return doc.RootElement.GetRawText();
+            }
+            catch
+            {
+                return "{}";
+            }
+        }
+    }
+
     public override async Task<JsonElement> ChatWithTools(string model, List<ChatMessage> messages, JsonElement tools, CancellationToken ct = default)
     {
         if (!string.IsNullOrWhiteSpace(model) && !model.Equals("default", StringComparison.OrdinalIgnoreCase))
@@ -519,7 +1040,69 @@ public class HavenCppBackend : OpenAiCompatBackend
                 catch (Exception ex) { Console.Error.WriteLine($"[haven-cpp] Hot-swap warning for '{model}': {ex.Message}"); }
             }
         }
-        return await base.ChatWithTools(model, messages, tools, ct);
+
+        if (tools.ValueKind != JsonValueKind.Array || tools.GetArrayLength() == 0)
+            return await base.ChatWithTools(model, messages, tools, ct);
+
+        var (toolPromptBlock, allowedToolNames) = BuildPromptToolInstructions(tools);
+        var promptMessages = BuildPromptToolMessages(messages, toolPromptBlock);
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            model,
+            messages = promptMessages,
+            stream = false,
+            enable_tools = false
+        });
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUrl("/chat/completions"))
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json")
+        };
+        ApplyAuthHeaders(req);
+
+        using var resp = await _http.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+
+        var jsonStr = await resp.Content.ReadAsStringAsync(ct);
+        using var doc = JsonDocument.Parse(jsonStr);
+        var messageEl = doc.RootElement.GetProperty("choices")[0].GetProperty("message");
+
+        // If haven-cpp ever returns native OpenAI tool_calls directly, honor them verbatim
+        if (messageEl.TryGetProperty("tool_calls", out var nativeCalls) &&
+            nativeCalls.ValueKind == JsonValueKind.Array &&
+            nativeCalls.GetArrayLength() > 0)
+        {
+            return messageEl.Clone();
+        }
+
+        var rawContent = messageEl.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.String
+            ? contentEl.GetString() ?? ""
+            : "";
+
+        var (cleanContent, parsedCalls) = ParsePromptToolCalls(rawContent, allowedToolNames);
+        if (parsedCalls.Count == 0)
+            return messageEl.Clone();
+
+        var toolCallsOut = parsedCalls.Select(tc => new
+        {
+            id = $"call_{Guid.NewGuid().ToString("N")[..8]}",
+            type = "function",
+            function = new
+            {
+                name = tc.Name,
+                arguments = tc.ArgumentsJson
+            }
+        }).ToList();
+
+        var synthetic = JsonSerializer.Serialize(new
+        {
+            role = "assistant",
+            content = cleanContent,
+            tool_calls = toolCallsOut
+        });
+        using var outDoc = JsonDocument.Parse(synthetic);
+        return outDoc.RootElement.Clone();
     }
 }
 

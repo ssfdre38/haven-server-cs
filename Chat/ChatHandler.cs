@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using AshServer.Agent;
@@ -40,6 +41,26 @@ public class ChatHandler
     private const int MaxWsPayloadBytes = 20 * 1024 * 1024; // 20 MB cap (supports up to 4 base64 vision images safely)
     private sealed record ActiveSocketEntry(int UserId, SemaphoreSlim SendLock);
     private readonly ConcurrentDictionary<WebSocket, ActiveSocketEntry> _activeSockets = new();
+
+    private static readonly Regex WindowsPathRegex = new(
+        @"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s""'<>|]{2,}",
+        RegexOptions.Compiled);
+
+    private static readonly Regex GgufFilenameRegex = new(
+        @"\b[A-Za-z0-9_.\-]+\.gguf\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex LocalInspectIntentRegex = new(
+        @"\b(inspect|read|check|compare|diff|open|look\s+at|look\s+inside|list|browse|scan|examine|show\s+me)\b[^\n]{0,55}\b(gguf|local\s+files?|folder|directory|hard\s+drive|file\s*system|your\s+headers?|your\s+math|your\s+own\s+model|model\s+files?|weights|tensors?)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static bool ShouldAutoEnableLocalAgent(string? prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt)) return false;
+        return WindowsPathRegex.IsMatch(prompt)
+            || GgufFilenameRegex.IsMatch(prompt)
+            || LocalInspectIntentRegex.IsMatch(prompt);
+    }
 
     public ChatHandler(Database db, BackendManager backends, PersonalityLoader personality,
         IConfiguration config, PluginManager plugins, McpManager mcp, IMemoryCache convCache,
@@ -367,8 +388,25 @@ public class ChatHandler
                         }, cts.Token);
                     }
 
-                    // Shared 64-bit HMB Memory Auto-Recall across all channels
+                    // Smart Admin Auto-Agent promotion: when an admin references a local file path,
+                    // .gguf model, or local header inspection in regular chat, automatically activate
+                    // Agent Mode for this turn so Haven can invoke inspect_gguf / read_local_file / list_local_dir.
+                    if (!agentMode &&
+                        isAdmin &&
+                        HasPerm(AshServer.Auth.Permissions.AgentMode) &&
+                        !BackendManager.IsAgyModel(effectiveModelId) &&
+                        ShouldAutoEnableLocalAgent(effectivePrompt))
+                    {
+                        agentMode = true;
+                        _log.LogInformation("[chat] Auto-enabled local Agent Mode for admin {User} (local file/GGUF reference detected)", username);
+                    }
+
+                    // Live runtime self-awareness + Shared 64-bit HMB Memory Auto-Recall across all channels
                     var systemPrompt = _personality.GetSystemPrompt(username);
+                    var runtimeBlock = await BuildRuntimeContextBlockAsync(effectiveModelId, isAdmin, agentMode, cts.Token);
+                    if (!string.IsNullOrWhiteSpace(runtimeBlock))
+                        systemPrompt = $"{systemPrompt}\n\n{runtimeBlock}";
+
                     if (_hmb != null && _config.GetValue("HavenStack:HmbAutoRecall", true))
                     {
                         var recallBlock = await _hmb.BuildRecallPromptBlockAsync(effectivePrompt, 4, cts.Token);
@@ -652,6 +690,100 @@ public class ChatHandler
             }
             sendLock.Dispose();
         }
+    }
+
+    private async Task<string?> BuildRuntimeContextBlockAsync(
+        string effectiveModelId,
+        bool isAdmin,
+        bool agentMode,
+        CancellationToken ct)
+    {
+        if (BackendManager.IsAgyModel(effectiveModelId))
+            return null;
+
+        try
+        {
+            using var resolveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            resolveCts.CancelAfter(TimeSpan.FromSeconds(3));
+            var (backend, modelName) = await _backends.Resolve(effectiveModelId, resolveCts.Token);
+
+            var sb = new StringBuilder();
+            var hostName = Environment.MachineName;
+
+            if (backend is HavenCppBackend havenCpp)
+            {
+                var info = await havenCpp.ProbeRuntimeInfoAsync(resolveCts.Token);
+                var engineName = info?.Engine ?? "haven-cpp";
+                var hwBackend = info?.HardwareBackend ?? "local";
+                var visionStr = info?.VisionEnabled == true ? "Enabled" : "Disabled";
+                var activeModelLabel = !string.IsNullOrWhiteSpace(info?.ActiveModelId) ? info!.ActiveModelId! : modelName;
+                var fileCandidate = !string.IsNullOrWhiteSpace(info?.ActiveModelFilename) ? info!.ActiveModelFilename : activeModelLabel;
+
+                sb.AppendLine("[Live Sovereign Runtime Context]");
+                sb.AppendLine($"- Deployment: 100% LOCAL on host machine '{hostName}' via Haven Server (haven-server-cs) -> {engineName} ({havenCpp.BaseUrl}).");
+                sb.AppendLine("- IMPORTANT: You are running locally on the user's own machine right alongside their local model files. You are NOT running on remote Google servers or a cloud API. Never claim to be hosted remotely.");
+                sb.AppendLine($"- Compute Backend: {hwBackend} | Native Vision: {visionStr} | Active Loaded Model: {activeModelLabel}");
+
+                var ggufPath = GgufInspector.FindModelFile(fileCandidate)
+                    ?? GgufInspector.FindModelFile(modelName);
+                if (ggufPath != null)
+                {
+                    try
+                    {
+                        sb.AppendLine(GgufInspector.FormatCompactSelfAwarenessBlock(ggufPath));
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.LogDebug(ex, "[chat] Could not inspect active GGUF header at {Path}", ggufPath);
+                    }
+                }
+
+                if (isAdmin)
+                {
+                    sb.AppendLine(agentMode
+                        ? "- Admin Local Tools Active: inspect_gguf (inspect/diff binary .gguf headers, custom math/RoPE/SWA/KV tags, and tensor quantizations), read_local_file (read local files/code), list_local_dir (browse local folders). Use these tools directly whenever asked about local files or models."
+                        : "- Admin Local Access: Your own loaded GGUF header specs are already injected above. When the user references another local file path or .gguf file, Haven Server automatically activates local inspection tools for that turn.");
+                }
+                return sb.ToString().TrimEnd();
+            }
+
+            bool isLocalBackend = backend is OllamaBackend ||
+                (backend is OpenAiCompatBackend oai && !BackendManager.IsCloudBackend("openai_compat", oai.BaseUrl));
+
+            if (isLocalBackend)
+            {
+                var endpoint = backend is OllamaBackend ol ? ol.BaseUrl : ((OpenAiCompatBackend)backend).BaseUrl;
+                var engineLabel = backend is OllamaBackend ? "Ollama (Local)" : "Local OpenAI-Compatible Engine";
+                sb.AppendLine("[Live Sovereign Runtime Context]");
+                sb.AppendLine($"- Deployment: 100% LOCAL on host machine '{hostName}' via Haven Server (haven-server-cs) -> {engineLabel} ({endpoint}).");
+                sb.AppendLine("- IMPORTANT: You are running locally on the user's own hardware, NOT on remote cloud servers.");
+                sb.AppendLine($"- Active Model: {modelName}");
+
+                var ggufPath = GgufInspector.FindModelFile(modelName);
+                if (ggufPath != null)
+                {
+                    try { sb.AppendLine(GgufInspector.FormatCompactSelfAwarenessBlock(ggufPath)); }
+                    catch { }
+                }
+
+                if (isAdmin && agentMode)
+                    sb.AppendLine("- Admin Local Tools Active: inspect_gguf, read_local_file, list_local_dir. Use them directly for local file or GGUF inspection requests.");
+
+                return sb.ToString().TrimEnd();
+            }
+
+            if (isAdmin && agentMode)
+            {
+                sb.AppendLine("[Haven Server Local Tools Context]");
+                sb.AppendLine($"- Connected to Haven Server (haven-server-cs) on host machine '{hostName}' with Admin Local Tools enabled: inspect_gguf, read_local_file, list_local_dir.");
+                return sb.ToString().TrimEnd();
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "[chat] Runtime context probe skipped for model {Model}", effectiveModelId);
+        }
+        return null;
     }
 
     private async Task LoadConvToCache(string conversationId)

@@ -1,5 +1,7 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AshServer.AI;
 using AshServer.Auth;
 
 namespace AshServer.Agent;
@@ -65,21 +67,195 @@ public static class AgentTools
         ]
         """);
 
+    public static readonly JsonElement AdminLocalToolDefinitions = JsonSerializer.Deserialize<JsonElement>("""
+        [
+          {
+            "type": "function",
+            "function": {
+              "name": "inspect_gguf",
+              "description": "Inspect a local GGUF model file's binary header, architecture, custom math/RoPE/SWA/KV metadata, tensor quantization mix, and optional side-by-side comparison with a second GGUF file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": { "type": "string", "description": "Full path or filename of the .gguf file (e.g. C:\\Users\\admin\\gemma4-turbo-family\\gemma4.5-e4b-iq4xs-mmproj.gguf)" },
+                  "compare_with": { "type": "string", "description": "Optional second .gguf path or filename to diff metadata and quantization mix against" }
+                },
+                "required": ["path"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "read_local_file",
+              "description": "Read a local text, source code, markdown, or configuration file from this host machine. For binary .gguf models, automatically delegates to inspect_gguf.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": { "type": "string", "description": "Full path to the local file to read" },
+                  "start_line": { "type": "integer", "description": "Optional 1-indexed start line (default 1)" },
+                  "max_lines": { "type": "integer", "description": "Optional max lines to return (default 150, max 300)" }
+                },
+                "required": ["path"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "list_local_dir",
+              "description": "List files and folders inside a local directory on this host machine with sizes and timestamps.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": { "type": "string", "description": "Directory path on this machine (e.g. C:\\Users\\admin\\gemma4-turbo-family)" },
+                  "pattern": { "type": "string", "description": "Optional wildcard filter such as '*.gguf' or '*.cs' (default '*')" }
+                },
+                "required": ["path"]
+              }
+            }
+          }
+        ]
+        """);
+
     private static readonly HashSet<string> BuiltinToolNames =
-        ["web_search", "fetch_url", "calculate", "get_time"];
+        ["web_search", "fetch_url", "calculate", "get_time", "inspect_gguf", "read_local_file", "list_local_dir"];
+
+    private static readonly HashSet<string> AdminOnlyToolNames =
+        ["inspect_gguf", "read_local_file", "list_local_dir"];
 
     public static bool IsBuiltinTool(string name) => BuiltinToolNames.Contains(name);
+    public static bool IsAdminOnlyTool(string name) => AdminOnlyToolNames.Contains(name);
 
-    public static async Task<string> Execute(string toolName, JsonElement args, CancellationToken ct = default)
+    public static async Task<string> Execute(string toolName, JsonElement args, CancellationToken ct = default, bool isAdmin = false)
     {
+        if (IsAdminOnlyTool(toolName) && !isAdmin)
+            return $"Tool '{toolName}' requires Administrator privileges.";
+
         return toolName switch
         {
-            "web_search" => await WebSearch(args.TryGetProperty("query", out var q) && q.ValueKind == JsonValueKind.String ? q.GetString()! : "", ct),
-            "fetch_url"  => await FetchUrl(args.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString()! : "", ct),
-            "calculate"  => Calculate(args.TryGetProperty("expression", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString()! : ""),
-            "get_time"   => GetTime(),
-            _            => $"Unknown tool: {toolName}"
+            "web_search"      => await WebSearch(args.TryGetProperty("query", out var q) && q.ValueKind == JsonValueKind.String ? q.GetString()! : "", ct),
+            "fetch_url"       => await FetchUrl(args.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString()! : "", ct),
+            "calculate"       => Calculate(args.TryGetProperty("expression", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString()! : ""),
+            "get_time"        => GetTime(),
+            "inspect_gguf"    => InspectGgufTool(args),
+            "read_local_file" => ReadLocalFileTool(args),
+            "list_local_dir"  => ListLocalDirTool(args),
+            _                 => $"Unknown tool: {toolName}"
         };
+    }
+
+    private static string InspectGgufTool(JsonElement args)
+    {
+        var path = args.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
+        var compareWith = args.TryGetProperty("compare_with", out var cw) && cw.ValueKind == JsonValueKind.String ? cw.GetString() : null;
+        if (string.IsNullOrWhiteSpace(path)) return "Missing required 'path' argument.";
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(compareWith))
+                return GgufInspector.CompareFiles(path, compareWith);
+            return GgufInspector.FormatDetailedReport(path);
+        }
+        catch (Exception ex)
+        {
+            return $"Failed to inspect GGUF '{path}': {ex.Message}";
+        }
+    }
+
+    private static string ReadLocalFileTool(JsonElement args)
+    {
+        var rawPath = args.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
+        if (string.IsNullOrWhiteSpace(rawPath)) return "Missing required 'path' argument.";
+
+        var cleaned = rawPath.Trim().Trim('"');
+        if (cleaned.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+        {
+            try { return GgufInspector.FormatDetailedReport(cleaned); }
+            catch (Exception ex) { return $"Failed to inspect GGUF '{cleaned}': {ex.Message}"; }
+        }
+
+        try
+        {
+            var fullPath = Path.GetFullPath(cleaned);
+            if (!File.Exists(fullPath)) return $"File not found: {fullPath}";
+
+            var startLine = args.TryGetProperty("start_line", out var sl) && sl.ValueKind == JsonValueKind.Number ? Math.Max(1, sl.GetInt32()) : 1;
+            var maxLines = args.TryGetProperty("max_lines", out var ml) && ml.ValueKind == JsonValueKind.Number ? Math.Clamp(ml.GetInt32(), 1, 300) : 150;
+
+            var fi = new FileInfo(fullPath);
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var probe = new byte[Math.Min(512, (int)Math.Min(fs.Length, 512))];
+            var probeRead = fs.Read(probe, 0, probe.Length);
+            if (probeRead >= 4 && probe[0] == 'G' && probe[1] == 'G' && probe[2] == 'U' && probe[3] == 'F')
+                return GgufInspector.FormatDetailedReport(fullPath);
+            if (probe.Take(probeRead).Any(b => b == 0))
+                return $"Binary file detected: {fullPath} ({fi.Length:N0} bytes). Cannot display raw binary bytes as text.";
+
+            fs.Position = 0;
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var sb = new StringBuilder();
+            sb.AppendLine($"File: {fullPath} ({fi.Length:N0} bytes)");
+            int lineNo = 0;
+            int emitted = 0;
+            const int maxChars = 14000;
+            string? line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                lineNo++;
+                if (lineNo < startLine) continue;
+                if (emitted >= maxLines || sb.Length + line.Length > maxChars)
+                {
+                    sb.AppendLine($"[... truncated at line {lineNo}; pass start_line={lineNo} to continue ...]");
+                    break;
+                }
+                sb.AppendLine($"{lineNo,5}: {line}");
+                emitted++;
+            }
+            return sb.ToString().TrimEnd();
+        }
+        catch (Exception ex)
+        {
+            return $"Failed to read file '{rawPath}': {ex.Message}";
+        }
+    }
+
+    private static string ListLocalDirTool(JsonElement args)
+    {
+        var rawPath = args.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
+        var pattern = args.TryGetProperty("pattern", out var pat) && pat.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(pat.GetString())
+            ? pat.GetString()!.Trim() : "*";
+        if (string.IsNullOrWhiteSpace(rawPath)) return "Missing required 'path' argument.";
+
+        try
+        {
+            var fullPath = Path.GetFullPath(rawPath.Trim().Trim('"'));
+            if (!Directory.Exists(fullPath)) return $"Directory not found: {fullPath}";
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"Directory: {fullPath} (filter: {pattern})");
+
+            var dirs = Directory.GetDirectories(fullPath).OrderBy(d => d, StringComparer.OrdinalIgnoreCase).Take(40).ToList();
+            foreach (var d in dirs)
+                sb.AppendLine($"  [DIR]  {Path.GetFileName(d)}/");
+
+            var files = Directory.GetFiles(fullPath, pattern).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).Take(80).ToList();
+            foreach (var f in files)
+            {
+                var fi = new FileInfo(f);
+                var sizeStr = fi.Length >= 1024L * 1024 * 1024
+                    ? $"{fi.Length / (1024.0 * 1024 * 1024):F2} GB"
+                    : fi.Length >= 1024 * 1024
+                        ? $"{fi.Length / (1024.0 * 1024):F1} MB"
+                        : $"{fi.Length:N0} B";
+                sb.AppendLine($"  [FILE] {fi.Name,-46} {sizeStr,10}  {fi.LastWriteTime:yyyy-MM-dd HH:mm}");
+            }
+            sb.AppendLine($"Total shown: {dirs.Count} dirs, {files.Count} files.");
+            return sb.ToString().TrimEnd();
+        }
+        catch (Exception ex)
+        {
+            return $"Failed to list directory '{rawPath}': {ex.Message}";
+        }
     }
 
     private static async Task<string> WebSearch(string query, CancellationToken ct = default)

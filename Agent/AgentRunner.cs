@@ -71,6 +71,13 @@ public class AgentRunner
         var builtins = JsonSerializer.Deserialize<List<JsonElement>>(
             AgentTools.ToolDefinitions.GetRawText())!;
 
+        if (_isAdmin)
+        {
+            var adminLocalTools = JsonSerializer.Deserialize<List<JsonElement>>(
+                AgentTools.AdminLocalToolDefinitions.GetRawText())!;
+            builtins.AddRange(adminLocalTools);
+        }
+
         if (_rag != null)
         {
             var searchDocTool = JsonSerializer.Deserialize<JsonElement>("""
@@ -268,7 +275,7 @@ public class AgentRunner
         if (_plugins != null && _plugins.IsPluginTool(name))
             return await _plugins.ExecuteTool(name, args);
 
-        return await AgentTools.Execute(name, args, ct);
+        return await AgentTools.Execute(name, args, ct, isAdmin: _isAdmin);
     }
 
     public async IAsyncEnumerable<AgentEvent> Run(
