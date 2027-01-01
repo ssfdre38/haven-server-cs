@@ -46,6 +46,32 @@ public class AuthController : ControllerBase
         if (!_config.GetValue("AllowRegistration", true))
             return BadRequest(new { error = "Registration is disabled" });
 
+        // Prevent remote first-user Admin takeover on fresh 0.0.0.0 installs
+        if ((await _db.CountUsers()) == 0)
+        {
+            var remoteIp = HttpContext.Connection.RemoteIpAddress;
+            if (remoteIp != null && remoteIp.IsIPv4MappedToIPv6)
+                remoteIp = remoteIp.MapToIPv4();
+            var isLoopback = remoteIp != null && System.Net.IPAddress.IsLoopback(remoteIp);
+            var expectedToken = Environment.GetEnvironmentVariable("HAVEN_BOOTSTRAP_TOKEN")
+                ?? _config["BootstrapToken"]
+                ?? "";
+            var suppliedToken = Request.Headers["X-Bootstrap-Token"].FirstOrDefault() ?? "";
+            var tokenValid = !string.IsNullOrWhiteSpace(expectedToken)
+                && expectedToken.Length == suppliedToken.Length
+                && CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(expectedToken),
+                    Encoding.UTF8.GetBytes(suppliedToken));
+
+            if (!isLoopback && !tokenValid)
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    error = "Initial administrator setup must come from localhost or provide a valid X-Bootstrap-Token (or use --create-admin CLI)."
+                });
+            }
+        }
+
         var (user, error) = await _auth.Register(req.Username, req.Password, req.Email);
         if (error != null) return BadRequest(new { error });
 
